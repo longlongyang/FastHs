@@ -73,6 +73,15 @@ for src in ok/*.hs; do
         fail "class specialization" "unexpected method definitions in emitted LLVM"
       fi
     fi
+    if [ "$base" = "deriving" ] && [ "$opt" = "O0" ]; then
+      eq_defs="$(grep -Ec '^define .*@fh[0-9]+_FastPrelude____inst__DerivingSupport_Models_Tree_a_\(' "$ll")"
+      if [ "$eq_defs" -eq 1 ] && ! grep -Eq 'Dormant|HiddenConstructor|show(Prec)?_inst_Deriving_Singleton' "$ll" &&
+         grep -Eq '^define internal i64 @fh[0-9]+_FastPrelude_maxBound_inst_DerivingSupport_Models_Age\(\)' "$ll"; then
+        pass "derived instances share reachable methods and erase newtype wrappers"
+      else
+        fail "derived specialization" "unexpected derived methods or newtype representation in LLVM"
+      fi
+    fi
     if [ "$base" = "float" ] && [ "$opt" = "O0" ]; then
       if grep -q 'fdiv float ' "$ll" && grep -q 'fadd double ' "$ll" &&
          grep -q 'fcmp une double ' "$ll" &&

@@ -30,12 +30,15 @@ Stage responsibilities:
 2. **Parser (`Fhs.Syntax`, `Fhs.Parser`)** reads class and instance declarations and qualified signatures. It keeps operator chains flat for fixity resolution.
 3. **Loader & Renamer (`Fhs.Loader`, `Fhs.Rename`)**: topologically loads modules, injects `FastPrelude`, resolves expression/pattern operator precedence via shunting-yard, and distinguishes local vs. canonical qualified global names.
 4. **Desugaring (`Fhs.Desugar`)**:
+   - `Fhs.Derive` expands a renamed `deriving` clause into ordinary instance methods. Derived methods can share a single constructor-tag function.
    - Lowers `do`, operator sections, guards, lists, and tuples into Core AST;
    - Computes Kosaraju SCCs (`stronglyConnCompInt`) to mark recursive boxed `data` types and split local `let`/`where` bindings (rejecting recursive non-function values);
    - Implements sequential pattern-match compilation with **join-point sharing**: when a row has > 1 failure points and the fall-through exceeds 40 AST nodes, emits `let $fail = \($u :: ()) -> tail`, reducing multi-row nested pattern compilation from exponential to linear while keeping small fall-throughs inline so simple self-tail-recursive loops remain `SLoop`s.
 5. **Type inference (`Fhs.Types`, `Fhs.Classes`, `Fhs.Infer`)** checks each method implementation against its instance signature. It reduces class constraints through the instance and superclass declarations before generalizing each group of top-level bindings. Local bindings remain monomorphic.
+   - After collecting all instance heads, the compiler starts derived contexts empty and reduces field and superclass constraints until no new constraints appear. This handles mutually recursive types and fields with handwritten instances.
 6. **Static Closure Elimination & Monomorphization (`Fhs.Spec`)**:
    - Starting at `main`, resolve each method to its implementation or default using the concrete class argument. The resolved function enters the ordinary specialization cache, including when passed to a higher-order function.
+   - A `newtype` with derived instances retains its type identity through instance selection. Construction and pattern matching then use its single field directly, preserving the field's MIR layout and region properties.
    - Round decimal literals once after selecting the built-in `Float` or `Double` instance. MIR carries the width and exact bits, and LLVM emits typed constants, arithmetic instructions, and IEEE comparisons.
    - Tracks compile-time values `Val = VAtom Atom | VClo Clo` in direct style (zero nested recursive CPS closures) with `StrMap`-indexed memoization;
    - Lifts local lambdas and recursive lambda groups (`LamGroup`) to top-level first-order functions with captured variables flattened into ordinary parameters;

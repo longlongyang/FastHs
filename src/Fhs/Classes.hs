@@ -3,6 +3,7 @@ import Fhs.Util
 import Fhs.StrMap
 import Fhs.Syntax
 import Fhs.Types
+import Fhs.Derive (DerivedInstance)
 
 -- Method names are canonical. The first quantified variable of a method
 -- scheme is always the class parameter, even for result-only methods.
@@ -101,24 +102,49 @@ closeClass raw path done cls =
              supers = nubStr (parents ++ concatMap ancestors parents)
          in smInsert cls (ClassInfo loc supers sigs defs) done1
 
-buildClassEnv :: TypeEnv -> StrMap DataInfo -> [Decl] -> ClassEnv
-buildClassEnv te datas ds =
+buildClassEnv :: TypeEnv -> StrMap DataInfo -> [Decl] -> [DerivedInstance] -> ClassEnv
+buildClassEnv te datas ds derived =
   let raw = foldl (collectClass te) smEmpty ds
       classes = foldl (closeClass raw []) smEmpty (smKeys raw)
       addOwners m (cls, ClassInfo loc _ sigs _) =
         foldl (\acc nm -> if smMember nm acc then dieLoc loc (strAppend "duplicate method: " nm)
                           else smInsert nm cls acc) m (smKeys sigs)
       owners = foldl addOwners smEmpty (smToList classes)
-      instances = foldl (collectInstance te datas classes) smEmpty ds
-      env = ClassEnv classes instances owners
+      instances = foldl (collectInstance te datas classes) smEmpty (ds ++ map fst derived)
+      fieldEntry (DInstance l _ q pt _, fields) =
+        (instanceName (showQName q) (expandTy l te (ptypeToTy pt)), fields)
+      fieldEntry _ = die "internal error: invalid derived instance"
+      env@(ClassEnv _ solved _) = inferDerivedContexts (smFromList (map fieldEntry derived)) (ClassEnv classes instances owners)
       missingSupers (cls, is) =
         let ClassInfo _ supers _ _ = getClass noLoc cls classes
             missing (InstanceInfo loc ty ctx _) =
               map (\p -> (loc, p)) (concatMap (\s -> reducePred env loc ctx (IsIn s ty)) supers)
         in concatMap missing is
-  in case concatMap missingSupers (smToList instances) of
+  in case concatMap missingSupers (smToList solved) of
        [] -> env
        (loc, p) : _ -> dieLoc loc (strAppend "missing superclass constraint: " (showPred p))
+
+-- Start derived instances with empty contexts. Each round propagates field
+-- requirements through manual and derived heads, including mutual recursion.
+-- Only constraints on a head variable survive reduction, a finite set.
+inferDerivedContexts :: StrMap [Ty] -> ClassEnv -> ClassEnv
+inferDerivedContexts fields env@(ClassEnv classes instances owners) =
+  let add acc p = if any (\q -> impliesPred env q p) acc then acc
+                  else p : filter (\q -> not (impliesPred env p q)) acc
+      refine cls i@(InstanceInfo loc hd ctx defs) =
+        case smLookup (instanceName cls hd) fields of
+          Nothing -> (False, i)
+          Just fs ->
+            let ClassInfo _ supers _ _ = getClass loc cls classes
+                needs = map (IsIn cls) fs ++ map (\s -> IsIn s hd) supers
+                wanted = concatMap (reducePred env loc ctx) needs
+            in (not (null wanted), InstanceInfo loc hd (foldl add ctx wanted) defs)
+      group (cls, is) =
+        let rows = map (refine cls) is
+        in (any fst rows, (cls, map snd rows))
+      groups = map group (smToList instances)
+  in if any fst groups then inferDerivedContexts fields (ClassEnv classes (smFromList (map snd groups)) owners)
+     else env
 
 -- One-way matching. Only variables belonging to the instance can bind.
 matchHead :: Ty -> Ty -> [(Str, Ty)] -> Maybe [(Str, Ty)]

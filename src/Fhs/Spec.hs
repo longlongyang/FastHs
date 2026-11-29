@@ -264,7 +264,17 @@ mtyOf loc ty st =
 mtyOfData :: SLoc -> Ty -> Str -> [Ty] -> SpecState -> (MTy, SpecState)
 mtyOfData loc ty d args st =
   let tbl = spTables st
-  in case lookupDataInfo tbl d of
+      te = tblTypeEnv tbl
+      unwrap depth name fields =
+        case smLookup name (newtypeReps te) of
+          Nothing -> TCon name fields
+          Just (vs, rep) ->
+            if depth > 50 then dieLoc loc (strAppend "recursive newtype: " name)
+            else case expandTy loc te (substTy (zip vs fields) rep) of
+                   TCon c ts -> unwrap (depth + 1) c ts
+                   t -> t
+  in if smMember d (newtypeReps te) then mtyOf loc (unwrap 0 d args) st
+     else case lookupDataInfo tbl d of
        Nothing -> dieLoc loc (strAppend "unknown data type: " d)
        Just di ->
          let dloc = orLoc (diLoc di) loc
@@ -346,13 +356,7 @@ headType tbl h =
         Nothing -> die (strAppend "internal error: missing sig for " g)
     HCon c ts ->
       case lookupConInfo tbl c of
-        Just ci ->
-          let s = zip (ciTyVars ci) ts
-          in if ciNewtype ci then
-               case ciFields ci of
-                 [ft] -> let rep = substTy s ft in TFun rep rep
-                 _    -> die "internal error: invalid newtype"
-             else mkTFun (map (substTy s) (ciFields ci)) (TCon (ciType ci) ts)
+        Just ci -> constructorType (tblTypeEnv tbl) ci ts
         Nothing -> die (strAppend "internal error: missing con " c)
     HPrim _ ty _ -> ty
     HLam lg j _ _ -> eTy (nth (lgLams lg) j)
@@ -485,13 +489,22 @@ transApp env e0@(Exp ty loc node) vs st =
               VClo _ -> dieLoc loc "internal error: function value in if condition"
        CCase scrut scrutVar alts mdef ->
          let (sv, binds, st1) = transVal env scrut st
-         in case sv of
-              VClo _ -> dieLoc loc "internal error: case on function value"
-              VAtom a ->
-                let envS = extendEnv scrutVar (VAtom a) env
-                    (scMTy, st2) = mtyOf (eLoc scrut) (eTy scrut) st1
-                    (res, st3) = transCaseScrut loc envS a scMTy alts mdef vs st2
-                in (wrapFLets binds res, st3)
+             envS = extendEnv scrutVar sv env
+             unwrapped = case alts of
+                           [(c, [(field, _)], body)] -> case lookupConInfo tbl c of
+                             Just ci -> if ciNewtype ci then Just (field, body) else Nothing
+                             Nothing -> Nothing
+                           _ -> Nothing
+         in case unwrapped of
+              Just (field, body) ->
+                let (res, st2) = transApp (extendEnv field sv envS) body vs st1
+                in (wrapFLets binds res, st2)
+              Nothing -> case sv of
+                VClo _ -> dieLoc loc "internal error: case on function value"
+                VAtom a ->
+                  let (scMTy, st2) = mtyOf (eLoc scrut) (eTy scrut) st1
+                      (res, st3) = transCaseScrut loc envS a scMTy alts mdef vs st2
+                  in (wrapFLets binds res, st3)
        CTrap msg -> (FTrap msg, st)
        CAnn _ inner -> transApp env inner vs st
 

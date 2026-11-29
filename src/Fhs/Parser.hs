@@ -220,8 +220,8 @@ parseDataDecl loc (Token _ (TkCon nm) : r) =
         case r1 of
           (Token _ TkEq : rEq) -> parseConDecls rEq []
           _                    -> ([], r1)
-      r3 = parseOptDeriving r2
-  in (DData loc nm vs cons, r3)
+      (ds, r3) = parseOptDeriving r2
+  in (DData loc nm vs cons ds, r3)
 parseDataDecl _ ts = parseErr ts "expected type constructor name after 'data'"
 
 parseConDecls :: [Token] -> [ConDecl] -> ([ConDecl], [Token])
@@ -263,15 +263,25 @@ parseNewtypeDecl loc (Token _ (TkCon nm) : r) =
                          (Token _ (TkSym s) : rr) -> if strEq s "!" then rr else r2
                          _                        -> r2
                  (fty, r3) = parseTypeAtom r2'
-                 r4 = parseOptDeriving r3
-             in (DNewtype loc nm vs (ConDecl cloc cnm [fty]), r4)
+                 (ds, r4) = parseOptDeriving r3
+             in (DNewtype loc nm vs (ConDecl cloc cnm [fty]) ds, r4)
        _ -> parseErr r1 "expected '= Con Type' in newtype declaration"
 parseNewtypeDecl _ ts = parseErr ts "expected type constructor name after 'newtype'"
 
-parseOptDeriving :: [Token] -> [Token]
-parseOptDeriving (Token loc TkDeriving : Token _ TkLParen : Token _ TkRParen : r) = r
-parseOptDeriving (Token loc TkDeriving : _) = dieLoc loc "deriving is not supported"
-parseOptDeriving ts = ts
+parseOptDeriving :: [Token] -> (Deriving, [Token])
+parseOptDeriving (Token _ TkDeriving : ts) =
+  let name (Token l (TkCon c) : r) = ((l, QName Nothing c), r)
+      name (Token l (TkQCon m c) : r) = ((l, QName (Just m) c), r)
+      name r = parseErr r "expected class name in deriving clause"
+      names r acc =
+        case name r of
+          (entry, Token _ TkComma : more) -> names more (entry : acc)
+          (entry, end) -> (reverse (entry : acc), expectRParen end)
+  in case ts of
+       Token _ TkLParen : Token _ TkRParen : r -> ([], r)
+       Token _ TkLParen : r -> names r []
+       _ -> case name ts of { (entry, r) -> ([entry], r) }
+parseOptDeriving ts = ([], ts)
 
 -- Try to parse a var name (x or (op))
 tryParseVarName :: [Token] -> Maybe (SLoc, Str, [Token])
@@ -923,10 +933,18 @@ parseExprList ts acc =
        (Token _ TkComma : r) -> parseExprList r acc1
        _                     -> (reverse acc1, ts1)
 
+-- At the start of a list item, Red.. is a constructor and range delimiter.
+-- In operator position the same spelling can be a qualified (.) operator.
+parseRangeStart :: [Token] -> (Expr, [Token])
+parseRangeStart ts@(Token loc (TkQSym name op) : r) =
+  if strEq op "." then (ECon loc (splitCanonQName name), Token loc TkDotDot : r)
+  else parseExpr ts
+parseRangeStart ts = parseExpr ts
+
 parseBracketExpr :: SLoc -> [Token] -> (Expr, [Token])
 parseBracketExpr loc (Token _ TkRBrack : r) = (EList loc [], r)
 parseBracketExpr loc r =
-  let (e1, r1) = parseExpr r
+  let (e1, r1) = parseRangeStart r
   in case r1 of
        (Token _ TkRBrack : r2) -> (EList loc [e1], r2)
        (Token l TkPipe : _)    -> dieLoc l "list comprehensions are not supported"
@@ -936,7 +954,7 @@ parseBracketExpr loc r =
          let (e2, r3) = parseExpr r2
          in (EEnumFromTo loc e1 e2, expectRBrack r3)
        (Token _ TkComma : r2) ->
-         let (e2, r3) = parseExpr r2
+         let (e2, r3) = parseRangeStart r2
          in case r3 of
               (Token _ TkDotDot : Token l TkRBrack : _) ->
                 dieLoc l "infinite list ranges are not supported"

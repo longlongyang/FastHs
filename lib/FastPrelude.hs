@@ -17,9 +17,9 @@ type Char = Int
 data World = World
 newtype IO a = IO (World -> a)
 
-data Maybe a = Nothing | Just a
-data Either a b = Left a | Right b
-data Ordering = LT | EQ | GT
+data Maybe a = Nothing | Just a deriving (Eq, Ord, Show)
+data Either a b = Left a | Right b deriving (Eq, Ord, Show)
+data Ordering = LT | EQ | GT deriving (Eq, Ord, Show, Enum, Bounded)
 
 unIO :: IO a -> World -> a
 unIO (IO f) = f
@@ -27,23 +27,36 @@ unIO (IO f) = f
 fromString :: Str -> Str
 fromString s = s
 
-enumFromTo :: Int -> Int -> [Int]
-enumFromTo lo hi =
-  let go i acc = if i < lo then acc else go (i - 1) (i : acc)
-  in go hi []
+class Enum a where
+  fromEnum :: a -> Int
+  toEnum :: Int -> a
+  succ, pred :: a -> a
+  succ x = let n = fromEnum x in if n == maxBound then panic "succ out of range" else toEnum (n + 1)
+  pred x = let n = fromEnum x in if n == minBound then panic "pred out of range" else toEnum (n - 1)
 
-enumFromThenTo :: Int -> Int -> Int -> [Int]
+class Bounded a where
+  minBound, maxBound :: a
+
+enumFromTo :: Enum a => a -> a -> [a]
+enumFromTo lo hi =
+  let start = fromEnum lo
+      end = fromEnum hi
+      go i acc = if i == start then lo : acc else go (i - 1) (toEnum i : acc)
+  in if end < start then [] else go end []
+
+enumFromThenTo :: Enum a => a -> a -> a -> [a]
 enumFromThenTo lo next hi =
-  let step = next - lo
-  in if step == 0
-     then if lo <= hi then [lo] else []
-     else if step > 0
-          then
-            let go cur acc = if cur > hi then reverse acc else go (cur + step) (cur : acc)
-            in go lo []
-          else
-            let go cur acc = if cur < hi then reverse acc else go (cur + step) (cur : acc)
-            in go lo []
+  let start = fromEnum lo
+      second = fromEnum next
+      end = fromEnum hi
+      step = second - start
+      ascending = second >= start
+      go cur acc =
+        let after = cur + step
+            acc1 = toEnum cur : acc
+            more = if ascending then after > cur && after <= end else after < cur && after >= end
+        in if more then go after acc1 else reverse acc1
+  in if (if ascending then start > end else start < end) then [] else go start []
 
 class Num a where
   (+), (-), (*) :: a -> a -> a
@@ -59,7 +72,77 @@ class Eq a where
   x /= y = not (x == y)
 
 class Eq a => Ord a where
+  compare :: a -> a -> Ordering
   (<), (<=), (>), (>=) :: a -> a -> Bool
+  compare x y = if x == y then EQ else if x <= y then LT else GT
+  x <  y = case compare x y of { LT -> True; _ -> False }
+  x <= y = case compare x y of { GT -> False; _ -> True }
+  x >  y = case compare x y of { GT -> True; _ -> False }
+  x >= y = case compare x y of { LT -> False; _ -> True }
+
+class Show a where
+  show :: a -> Str
+  showPrec :: Int -> a -> Str
+  showPrec _ x = show x
+
+showParen :: Bool -> Str -> Str
+showParen enclose s = if enclose then strConcat ["(", s, ")"] else s
+
+showNumberPrec :: Int -> Str -> Str
+showNumberPrec p s = showParen (p > 6 && strAt s 0 == '-') s
+
+instance Show Int where
+  show = showInt
+  showPrec p x = showNumberPrec p (showInt x)
+
+instance Show Float where
+  show = showFloat
+  showPrec p x = showNumberPrec p (showFloat x)
+
+instance Show Double where
+  show = showDouble
+  showPrec p x = showNumberPrec p (showDouble x)
+
+instance Bounded Int where
+  minBound = -9223372036854775808
+  maxBound = 9223372036854775807
+
+instance Enum Int where
+  fromEnum x = x
+  toEnum x = x
+
+instance Eq Str where
+  (==) = strEq
+
+instance Ord Str where
+  compare = strCmp
+
+instance Show Str where
+  show s =
+    let hex n = if n < 10 then '0' + n else 'a' + n - 10
+        escape '"'  = "\\\""
+        escape '\\' = "\\\\"
+        escape '\n' = "\\n"
+        escape '\r' = "\\r"
+        escape '\t' = "\\t"
+        escape c = if c >= 32 && c <= 126 then strFromChars [c]
+                   else strFromChars ['\\', 'x', hex (c `quot` 16), hex (c `rem` 16), '\\', '&']
+    in strConcat ("\"" : map escape (strToChars s) ++ ["\""])
+
+instance Eq a => Eq [a] where
+  (==) [] [] = True
+  (==) (x:xs) (y:ys) = if x == y then xs == ys else False
+  (==) _ _ = False
+
+instance Ord a => Ord [a] where
+  compare [] [] = EQ
+  compare [] _ = LT
+  compare _ [] = GT
+  compare (x:xs) (y:ys) = case compare x y of { EQ -> compare xs ys; order -> order }
+
+instance Show a => Show [a] where
+  show [] = "[]"
+  show (x:xs) = strConcat ("[" : show x : concatMap (\y -> [",", show y]) xs ++ ["]"])
 
 instance Num Int where
   (+) = _primitive "+"

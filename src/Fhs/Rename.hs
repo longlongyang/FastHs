@@ -61,11 +61,11 @@ collectExports (Module _ mname _ decls) =
             in go ds ts cs vs fx1
           DType _ nm _ _ ->
             go ds (smInsert nm (qualName mname nm) ts) cs vs fx
-          DData _ nm _ cons ->
+          DData _ nm _ cons _ ->
             let ts1 = smInsert nm (qualName mname nm) ts
                 cs1 = foldl (\m (ConDecl _ c _) -> smInsert c (qualName mname c) m) cs cons
             in go ds ts1 cs1 vs fx
-          DNewtype _ nm _ (ConDecl _ c _) ->
+          DNewtype _ nm _ (ConDecl _ c _) _ ->
             let ts1 = smInsert nm (qualName mname nm) ts
                 cs1 = smInsert c (qualName mname c) cs
             in go ds ts1 cs1 vs fx
@@ -156,23 +156,6 @@ buildScope expMap (Module _ mname imps _) =
 -- =========================================================================
 -- Name Resolution Helpers
 -- =========================================================================
-
-splitCanonQName :: Str -> QName
-splitCanonQName s =
-  let n = strLen s
-      isModCont c = isAlphaNum c || c == '_' || c == '\''
-      scanIdent i = if i < n && isModCont (strAt s i) then scanIdent (i + 1) else i
-      go i lastDot =
-        if i < n && isUpper (strAt s i)
-        then let j = scanIdent (i + 1)
-             in if j + 1 < n && strAt s j == '.'
-                then go (j + 1) j
-                else lastDot
-        else lastDot
-      dot = go 0 (-1)
-  in if dot < 0
-     then QName Nothing s
-     else QName (Just (strTake dot s)) (strDrop (dot + 1) s)
 
 lookupScopeName :: SLoc -> Str -> StrMap [Str] -> QName -> Str
 lookupScopeName loc kind m q =
@@ -356,11 +339,11 @@ renameTopDecl sc mname d =
     DFixity _ _ _ _ -> []
     DType loc nm vs ty ->
       [DType loc (qualName mname nm) vs (renameType sc (Just vs) ty)]
-    DData loc nm vs cons ->
+    DData loc nm vs cons ds ->
       let cons1 = map (\(ConDecl cloc c fts) -> ConDecl cloc (qualName mname c) (map (renameType sc (Just vs)) fts)) cons
-      in [DData loc (qualName mname nm) vs cons1]
-    DNewtype loc nm vs (ConDecl cloc c fts) ->
-      [DNewtype loc (qualName mname nm) vs (ConDecl cloc (qualName mname c) (map (renameType sc (Just vs)) fts))]
+      in [DData loc (qualName mname nm) vs cons1 (renameDeriving sc ds)]
+    DNewtype loc nm vs (ConDecl cloc c fts) ds ->
+      [DNewtype loc (qualName mname nm) vs (ConDecl cloc (qualName mname c) (map (renameType sc (Just vs)) fts)) (renameDeriving sc ds)]
     DClass loc ctx nm v members ->
       [DClass loc (map (renameConstraint sc) ctx) (qualName mname nm) v
          (concatMap (renameClassMember sc mname) members)]
@@ -385,6 +368,15 @@ renameConstraint :: Scope -> PConstraint -> PConstraint
 renameConstraint sc (PConstraint loc q v) =
   PConstraint loc (splitCanonQName (lookupScopeName loc "class" (scClasses sc) q)) v
 
+renameDeriving :: Scope -> Deriving -> Deriving
+renameDeriving sc = go []
+  where
+    go _ [] = []
+    go seen ((loc, q):rest) =
+      let cls = lookupScopeName loc "class" (scClasses sc) q
+      in if elemStr cls seen then dieLoc loc (strAppend "duplicate class in deriving clause: " cls)
+         else (loc, splitCanonQName cls) : go (cls : seen) rest
+
 renameClassMember :: Scope -> Str -> Decl -> [Decl]
 renameClassMember sc owner d =
   case d of
@@ -402,8 +394,8 @@ renameLocalDecl sc locals d =
   case d of
     DFixity loc _ _ _ -> dieLoc loc "local fixity declarations are not supported"
     DType loc _ _ _   -> dieLoc loc "local type declarations are not supported"
-    DData loc _ _ _   -> dieLoc loc "local data declarations are not supported"
-    DNewtype loc _ _ _ -> dieLoc loc "local newtype declarations are not supported"
+    DData loc _ _ _ _   -> dieLoc loc "local data declarations are not supported"
+    DNewtype loc _ _ _ _ -> dieLoc loc "local newtype declarations are not supported"
     DClass loc _ _ _ _ -> dieLoc loc "local class declarations are not supported"
     DInstance loc _ _ _ _ -> dieLoc loc "local instance declarations are not supported"
     DSig loc nms ctx ty ->

@@ -41,7 +41,7 @@ main = do
 - 编译器通过对所有 `data` 声明的类型依赖图计算强连通分量（SCC）自动判断装箱性：
   - **非递归 ADT**（如 `Maybe a`、`Either a b`、`Ordering`、元组）：采用栈/寄存器值表示（`MData`），可在区域外自由构造与返回。
   - **递归/互递归 ADT**（如 `[a]`、`StrMap v`、`IntMap v`、AST）：自动标记为装箱类型（`MBox`）。无参构造子（如 `[]`、`Nothing`-like 递归空节点）使用静态常量单元（`RConstCell`），无需区域；带参构造子在当前活动区域内通过 bump 分配（`RAlloc`）。
-- 列表支持 `[]`、`(:)`、`[e1, e2, ...]`，以及元素类型为 `Int` 的有限区间 `[a..b]` 与 `[a,b..c]`。
+- 列表支持 `[]`、`(:)`、`[e1, e2, ...]`。有限区间 `[a..b]` 与 `[a,b..c]` 通过 `Enum` 实例枚举元素，可以用于整数或自定义枚举类型。
 
 ### 函数、高阶函数与闭包消除
 
@@ -72,9 +72,36 @@ main = printInt (twice (Just 21))
 这个程序输出 `42`。编译器从 `main` 开始，生成 `twice (Maybe Int)`、`score (Maybe Int)` 和 `score Int` 的特化。重复调用复用已生成的函数。实例选择在编译期完成，运行时直接调用选中的方法。
 
 - 类参数是一阶类型。方法可以有默认实现，也可以通过返回类型选定实例。支持超类、多个约束（如 `(Score a, Score b) => ...`）和顶层函数的约束推导。
-- 实例头须为完整类型，例如 `Int`、`[a]` 或 `Maybe a`。实例上下文中的每个约束都使用实例头里的一个类型变量。沿用 FastHs 的类型展开规则，`type` 别名和 `newtype` 与展开后的类型共享实例。
+- 实例头须为完整类型，例如 `Int`、`[a]` 或 `Maybe a`。实例上下文中的每个约束都使用实例头里的一个类型变量。`type` 别名与展开后的类型共享实例。
 - 所有实例方法都会经过类型检查，只有沿调用关系可达的方法才会生成 LLVM 定义。导入 `M ()` 可以只引入模块中的实例。
 - 调用处缺少实例时，编译器报告 `no instance for`。同一类型类的两个实例头能匹配同一个类型时，编译器报告 `overlapping instances for`。[缺少实例示例](../tests/err/class.hs) · [实例重叠示例](../tests/err/class_overlap.hs)
+
+### 自动派生实例
+
+```haskell
+data Color = Red | Green | Blue deriving (Eq, Ord, Show, Enum, Bounded)
+data Tree a = Leaf a | Branch (Tree a) (Tree a) deriving (Eq, Show)
+newtype Age = Age Int deriving Show
+
+main = withRegion 4096 $ do
+  putStrLn (show [Green..maxBound])          -- [Green,Blue]
+  putStrLn (show (Leaf (Age 7)))            -- Leaf (Age 7)
+  putStrLn (show (Leaf Red == Leaf Blue))   -- False
+```
+
+可为至少有一个构造子的类型派生实例。单个类可以写成 `deriving Eq`，多个类写在括号内。类名可带模块限定，`deriving ()` 表示不派生实例。
+
+| 类型类 | 派生规则 |
+|---|---|
+| `Eq` | 构造子相同时从左到右比较字段，在第一处差异停止。 |
+| `Ord` | 先按构造子的声明顺序排序，同一构造子按字段的 `compare` 逐项比较。类型须有对应的 `Eq` 实例。 |
+| `Show` | `show` 返回含构造子名称的 `Str`。嵌套构造子和负数字段按需加括号，拼接字符串时需要活动区域。 |
+| `Enum` | 所有构造子都须无字段。`fromEnum` 从零编号，`toEnum` 按编号取值，越界会报错。也可使用 `succ`、`pred` 和有限区间。 |
+| `Bounded` | 对枚举取首尾构造子。对单构造子类型，分别用各字段的 `minBound` 或 `maxBound` 构造边界值。 |
+
+编译器根据字段的实例和超类推导约束。上例的 `Eq (Tree a)` 只要求 `Eq a`。没有参与字段比较的类型参数可保持无约束，互相递归的类型也能一起派生。缺少字段实例或与手写实例重叠时，在声明处报错。只有实际调用的方法才会生成特化代码。[完整示例](../tests/ok/deriving.hs)
+
+带非空 `deriving` 的 `newtype` 拥有独立的类型和实例，运行时仍使用唯一字段的表示。上例中 `show (Age 7)` 输出 `Age 7`。沿用旧写法的 `newtype`（省略 `deriving` 或写 `deriving ()`）与底层类型共享实例。其他类型类可以通过手写 `instance` 实现。
 
 ### 显式区域（`withRegion`）与可变单元（`Ref a`）
 
@@ -99,7 +126,7 @@ main = printInt (twice (Just 21))
 | 记录语法（`data P = P { x :: Int }`、构造/更新/模式） | `record syntax is not supported` | `tests/err/record.hs` |
 | 列表推导式（`[x | x <- xs]`） | `list comprehensions are not supported` | `tests/err/list_comprehension.hs` |
 | 无限列表区间（`[1..]`、`[1,2..]`） | `infinite list ranges are not supported` | 语法解析器 |
-| `deriving`（非空列表） | `deriving is not supported` | 语法解析器 |
+| 为带字段的构造子派生 `Enum` | `deriving Enum requires constructors with no fields` | `tests/err/derive_enum.hs` |
 | `foreign` / `default` 声明 | `foreign declarations are not supported` / `default declarations are not supported` | 语法解析器 |
 | 惰性模式（`~p`） / 字符串字面量模式 | `irrefutable patterns (~) are not supported` / `string literal patterns are not supported` | 语法解析器 |
 | 顶层模式绑定 / 局部多态绑定 | `top-level pattern bindings are not supported` / `type inference failed (polymorphic local bindings are not supported; move them to top level)` | `tests/core/type_err.hs` |

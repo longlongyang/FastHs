@@ -41,7 +41,7 @@ main = do
 - Boxedness is computed automatically via strongly connected components (SCCs) of `data` type dependencies:
   - **Non-recursive ADTs** (e.g., `Maybe a`, `Either a b`, `Ordering`, tuples): unboxed stack/register value types (`MData`), freely constructed and returned outside regions.
   - **Recursive / mutually recursive ADTs** (e.g., `[a]`, `StrMap v`, `IntMap v`, ASTs): automatically marked boxed (`MBox`). Nullary constructors (e.g., `[]`) use static constant cells (`RConstCell`) usable outside regions; non-nullary constructors bump-allocate (`RAlloc`) in the active region.
-- Lists support `[]`, `(:)`, `[e1, e2, ...]`, and finite `Int` ranges `[a..b]` and `[a,b..c]`.
+- Lists support `[]`, `(:)`, and `[e1, e2, ...]`. Finite ranges `[a..b]` and `[a,b..c]` use the element's `Enum` instance and work with integers and user-defined enumerations.
 
 ### Functions, Higher-Order Functions & Closure Elimination
 
@@ -72,9 +72,36 @@ main = printInt (twice (Just 21))
 This program prints `42`. Starting from `main`, the compiler specializes `twice` for `Maybe Int` and `score` for both `Maybe Int` and `Int`. Repeated calls share generated functions. Instance selection takes place at compile time and the program calls the selected methods directly.
 
 - A class parameter ranges over first-order types. Methods can have defaults and their result type can select the instance. Superclasses, multiple constraints such as `(Score a, Score b) => ...`, and inferred top-level constraints are supported.
-- Instance heads must be fully applied types such as `Int`, `[a]` or `Maybe a`. Each constraint in an instance context applies to a variable in its head. FastHs expands type synonyms and newtypes, so they share instances with their expanded type.
+- Instance heads must be fully applied types such as `Int`, `[a]` or `Maybe a`. Each constraint in an instance context applies to a variable in its head. A type synonym shares the instances of its expanded type.
 - The compiler type-checks all implementations and emits LLVM definitions only for reachable methods. An empty import such as `import M ()` brings the module's instances into the program.
 - A call with no matching instance produces `no instance for`. If two instance heads for the same class can match the same type, the compiler reports `overlapping instances for`. [Missing instance example](../tests/err/class.hs) · [Overlapping instances example](../tests/err/class_overlap.hs)
+
+### Deriving instances
+
+```haskell
+data Color = Red | Green | Blue deriving (Eq, Ord, Show, Enum, Bounded)
+data Tree a = Leaf a | Branch (Tree a) (Tree a) deriving (Eq, Show)
+newtype Age = Age Int deriving Show
+
+main = withRegion 4096 $ do
+  putStrLn (show [Green..maxBound])          -- [Green,Blue]
+  putStrLn (show (Leaf (Age 7)))            -- Leaf (Age 7)
+  putStrLn (show (Leaf Red == Leaf Blue))   -- False
+```
+
+A type needs at least one constructor for stock deriving. Write `deriving Eq` for a single class or put several classes in parentheses. Class names may be module-qualified. The empty clause `deriving ()` requests zero instances.
+
+| Class | Stock behavior |
+|---|---|
+| `Eq` | Compare constructors, then fields from left to right, stopping at the first difference. |
+| `Ord` | Order constructors by declaration order. Within a constructor, compare fields lexicographically with `compare`. The type needs an `Eq` instance. |
+| `Show` | `show` returns a `Str` containing the constructor name. Nested applications and negative numeric fields receive parentheses where needed. String concatenation requires an active region. |
+| `Enum` | All constructors must be nullary. `fromEnum` numbers them from zero and `toEnum` traps on an out-of-range index. The instance also provides `succ`, `pred`, and finite ranges. |
+| `Bounded` | Use the first and last constructors of an enumeration. For a single constructor with fields, build each bound using the corresponding bound of each field. |
+
+The compiler infers the context from field instances and superclasses. The example needs only `Eq a` for `Eq (Tree a)`. Phantom parameters can stay unconstrained, and mutually recursive types can derive instances together. Missing field instances and overlaps with handwritten instances are reported at the declaration. Only reachable methods generate specialized code. [Complete example](../tests/ok/deriving.hs)
+
+A `newtype` with a nonempty deriving clause has its own type and instances and uses its field's representation at runtime. In the example, `show (Age 7)` yields `Age 7`. A `newtype` with an omitted or empty deriving clause retains the existing behavior of sharing instances with its representation. Other classes can be implemented with a handwritten `instance`.
 
 ### Explicit Regions (`withRegion`) & Mutable Cells (`Ref a`)
 
@@ -99,7 +126,7 @@ The following features are rejected during lexing, parsing, desugaring, speciali
 | Record syntax (`data P = P { x :: Int }`, construction/update/pattern) | `record syntax is not supported` | `tests/err/record.hs` |
 | List comprehensions (`[x | x <- xs]`) | `list comprehensions are not supported` | `tests/err/list_comprehension.hs` |
 | Infinite list ranges (`[1..]`, `[1,2..]`) | `infinite list ranges are not supported` | Parser |
-| Non-empty `deriving` | `deriving is not supported` | Parser |
+| Deriving `Enum` for constructors with fields | `deriving Enum requires constructors with no fields` | `tests/err/derive_enum.hs` |
 | `foreign` / `default` declarations | `foreign declarations are not supported` / `default declarations are not supported` | Parser |
 | Lazy patterns (`~p`) / string literal patterns | `irrefutable patterns (~) are not supported` / `string literal patterns are not supported` | Parser |
 | Top-level pattern bindings / polymorphic locals | `top-level pattern bindings are not supported` / `type inference failed (polymorphic local bindings are not supported; move them to top level)` | `tests/core/type_err.hs` |

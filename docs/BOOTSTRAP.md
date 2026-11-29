@@ -6,7 +6,7 @@
 
 ## 1. Bootstrap Architecture & Seed
 
-FastHs is **fully self-hosted**. The repository includes a deterministic LLVM IR seed at `bootstrap/fhs.ll.gz` (1.25 MiB after compressing the stage2 fixpoint with `gzip -9 -n`). Building from the seed requires `clang`, `gzip`, and `make`.
+FastHs is **fully self-hosted**. The repository includes a deterministic LLVM IR seed at `bootstrap/fhs.ll.gz` (1.32 MiB after compressing the stage2 fixpoint with `gzip -9 -n`). Building from the seed requires `clang`, `gzip`, and `make`.
 
 Three-stage bootstrap pipeline:
 
@@ -44,14 +44,14 @@ make clean
 
 The seed and both self-hosted stages were verified on Linux x86-64 (Intel Core i7-9750H, clang 18.1.3).
 
-- Stage2 emitted `10.00 MiB` of stage3 LLVM IR in `1.26 s` (`0.85 s` user, `0.40 s` sys) with a peak RSS of `1,203,748 KiB`.
-- Compiling and linking the stage2 `bin/fhs` took `13.01 s` and produced an `866 KiB` native executable.
+- Stage2 emitted `10.55 MiB` of stage3 LLVM IR in `1.45 s` (`0.78 s` user, `0.64 s` sys) with a peak RSS of `1,278,352 KiB`.
+- Compiling and linking the stage2 `bin/fhs` took `15.06 s` and produced an `920 KiB` native executable.
 - **Byte-for-byte comparison**: both `cmp bin/fhs.ll build/fhs-stage3.ll` and `gzip -dc bootstrap/fhs.ll.gz | cmp - bin/fhs.ll` exit 0.
 - **Fixpoint SHA-256**:
 
 ```text
-d57f09cab47a2fd45c6df4b6855c0591488561264db0320820795fffbd787a61  bin/fhs.ll
-d57f09cab47a2fd45c6df4b6855c0591488561264db0320820795fffbd787a61  build/fhs-stage3.ll
+6c16eab886ed3728c3c253711122e9fe4c002976b7073284525cbcf0f71998a4  bin/fhs.ll
+6c16eab886ed3728c3c253711122e9fe4c002976b7073284525cbcf0f71998a4  build/fhs-stage3.ll
 ```
 
 ## 4. Updating the Seed (`update-seed`)
@@ -69,5 +69,6 @@ make clean && make && make bootstrap-check && make test
 
 ## 5. History & Note on Frontend Replacement
 
+- **Bootstrapping `deriving`** used the preceding seed and its matching `FastPrelude` to build a compiler that recognized the new syntax. That compiler then loaded the new Prelude and recompiled itself to the verified fixpoint. The current seed reads the library's deriving clauses directly.
 - **Stage0 prototype (tag `stage0-microhs`)**: FastHs's first working prototype (stage0) reused MicroHs's parser and typechecker and wired them into the FastHs `Core -> Spec -> Mir -> MirCheck -> LLVM` backend. That snapshot is preserved in Git history under tag `stage0-microhs`.
 - **Frontend replacement for self-hosting**: Removing MicroHs and achieving full self-hosting necessarily replaced MicroHs's parser and typechecker frontend with FastHs's own frontend (`Lexer`, `Layout`, `Parser`, `Loader`, `Rename`, `Desugar`, `Types`, `Infer`) written directly in the FastHs dialect, while preserving dialect v0.2 semantics, type inference, ADTs, pattern matching, polymorphism, and static higher-order specialization.

@@ -5,6 +5,7 @@ import Fhs.IntMap
 import Fhs.Syntax
 import Fhs.Types
 import Fhs.Classes
+import Fhs.Derive
 import Fhs.Rename(patBoundVars)
 
 -- =========================================================================
@@ -125,9 +126,11 @@ builtinDatas =
 buildTables :: [Module] -> Tables
 buildTables mods =
   let tenv = foldl addModTypeEnv emptyTypeEnv mods
-      ds = concatMap (\(Module _ _ _ decls) -> decls) mods
+      decls = concatMap (\(Module _ _ _ items) -> items) mods
+      generated = deriveBuiltins tenv decls ++ map (deriveDecl tenv) decls
+      ds = decls ++ concatMap fst generated
       base = foldl addDeclTable (Tables tenv smEmpty smEmpty smEmpty builtinCons builtinDatas emptyClassEnv) ds
-      classes = buildClassEnv tenv (tblData base) ds
+      classes = buildClassEnv tenv (tblData base) ds (concatMap snd generated)
       tbl1 = foldl addClassBinding base (classBindings classes)
       -- Reverse accumulated equation lists so they stay in source order
       fcnsRev = smFromList (map (\(k, (loc, ds)) -> (k, (loc, reverse ds))) (smToList (tblFcns tbl1)))
@@ -138,13 +141,15 @@ addModTypeEnv :: TypeEnv -> Module -> TypeEnv
 addModTypeEnv te (Module _ _ _ decls) = foldl addDeclTypeEnv te decls
 
 addDeclTypeEnv :: TypeEnv -> Decl -> TypeEnv
-addDeclTypeEnv te@(TypeEnv syns nts) d =
+addDeclTypeEnv te@(TypeEnv syns nts reps) d =
   case d of
     DType _ nm vs pty ->
-      TypeEnv (smInsert nm (vs, ptypeToTy pty) syns) nts
-    DNewtype loc nm vs (ConDecl _ _ fts) ->
+      TypeEnv (smInsert nm (vs, ptypeToTy pty) syns) nts reps
+    DNewtype loc nm vs (ConDecl _ _ fts) ds ->
       case fts of
-        [ft] -> TypeEnv syns (smInsert nm (vs, ptypeToTy ft) nts)
+        [ft] -> let rep = (vs, ptypeToTy ft)
+                in if null ds then TypeEnv syns (smInsert nm rep nts) reps
+                   else TypeEnv syns nts (smInsert nm rep reps)
         _    -> dieLoc loc "newtype must have exactly one field"
     _ -> te
 
@@ -177,7 +182,7 @@ addDeclTable tbl@(Tables te sigs fcns prims cons datas ce) d =
                   Nothing        -> smInsert nm (loc, [d]) fcns
                   Just (l0, acc) -> smInsert nm (l0, d : acc) fcns
           in Tables te sigs fcns1 prims cons datas ce
-    DData loc qd tvs cdecls ->
+    DData loc qd tvs cdecls _ ->
       let allCs = map (\(ConDecl _ c _) -> c) cdecls
           di = DataInfo tvs allCs loc False
           addCon m (tag, ConDecl cloc qc fts) =
@@ -185,10 +190,11 @@ addDeclTable tbl@(Tables te sigs fcns prims cons datas ce) d =
             in smInsert qc (ConInfo qc qd tvs tag ftys allCs False) m
           cons1 = foldl addCon cons (zipIdx cdecls)
       in Tables te sigs fcns prims cons1 (smInsert qd di datas) ce
-    DNewtype _ qd tvs (ConDecl cloc qc fts) ->
+    DNewtype loc qd tvs (ConDecl cloc qc fts) ds ->
       let ftys = map (\ft -> expandTy cloc te (ptypeToTy ft)) fts
           ci = ConInfo qc qd tvs 0 ftys [qc] True
-      in Tables te sigs fcns prims (smInsert qc ci cons) datas ce
+          datas1 = if null ds then datas else smInsert qd (DataInfo tvs [qc] loc False) datas
+      in Tables te sigs fcns prims (smInsert qc ci cons) datas1 ce
     _ -> tbl
 
 markBoxedData :: Tables -> Tables
@@ -791,7 +797,7 @@ matchCon tbl env loc x conName argPats rest body failAct st =
   case lookupConInfo tbl conName of
     Nothing -> dieLoc loc (strAppend "unknown constructor in pattern: " conName)
     Just ci ->
-      if ciNewtype ci then
+      if ciNewtype ci && smMember (ciType ci) (teNewtypes (tblTypeEnv tbl)) then
         case argPats of
           [p1] -> matchPats tbl env ((x, p1) : rest) body failAct st
           _    -> dieLoc loc (strAppend "newtype constructor pattern arity mismatch: " conName)

@@ -6,6 +6,7 @@ import Fhs.Syntax
 import Fhs.Types
 import Fhs.Classes
 import Fhs.Desugar
+import Fhs.Dependencies
 
 -- =========================================================================
 -- Core Program & Top-Level SCC Hindley-Milner Inference
@@ -31,86 +32,6 @@ getGlobalCore (CoreProg _ gs _) g =
   case smLookup g gs of
     Just res -> res
     Nothing  -> die (strAppend "missing definition for global: " g)
-
--- =========================================================================
--- Dependency Collection over Renamed Decl AST (for Global SCC Ordering)
--- =========================================================================
-
-collectDeclsDeps :: [Decl] -> [Str]
-collectDeclsDeps ds =
-  let go []     acc = nubStr (reverse acc)
-      go (d:rs) acc = go rs (collectDeclDeps d acc)
-  in go ds []
-
-collectDeclDeps :: Decl -> [Str] -> [Str]
-collectDeclDeps d acc =
-  case d of
-    DEqn _ _ ps rhs -> collectRhsDeps rhs (foldl (\a p -> collectPatDeps p a) acc ps)
-    DPatBind _ p rhs -> collectRhsDeps rhs (collectPatDeps p acc)
-    _ -> acc
-
-collectPatDeps :: Pat -> [Str] -> [Str]
-collectPatDeps pat acc =
-  case pat of
-    PInt _ _            -> "FastPrelude.fromInteger" : "FastPrelude.==" : acc
-    PFloat _ _          -> "FastPrelude.fromDecimal" : "FastPrelude.==" : acc
-    PChar _ _           -> "FastPrelude.==" : acc
-    PCon _ _ ps         -> foldl (\a p -> collectPatDeps p a) acc ps
-    PInfix _ l _ r      -> collectPatDeps r (collectPatDeps l acc)
-    PAs _ _ p           -> collectPatDeps p acc
-    PTuple _ ps         -> foldl (\a p -> collectPatDeps p a) acc ps
-    PList _ ps          -> foldl (\a p -> collectPatDeps p a) acc ps
-    PParen _ p          -> collectPatDeps p acc
-    PSig _ p _          -> collectPatDeps p acc
-    _                   -> acc
-
-collectRhsDeps :: Rhs -> [Str] -> [Str]
-collectRhsDeps (Rhs _ grhss whs) acc =
-  let acc1 = foldl (\a d -> collectDeclDeps d a) acc whs
-  in foldl (\a (GuardedRhs _ cs body) ->
-              collectExprDeps body (foldl (\a1 c -> collectExprDeps c a1) a cs))
-           acc1 grhss
-
-collectExprDeps :: Expr -> [Str] -> [Str]
-collectExprDeps expr acc =
-  case expr of
-    EVar _ q@(QName (Just _) _) -> showQName q : acc
-    EVar _ _                    -> acc
-    EInt _ _                    -> "FastPrelude.fromInteger" : acc
-    EFloat _ _                  -> "FastPrelude.fromDecimal" : acc
-    EApp _ f a                  -> collectExprDeps a (collectExprDeps f acc)
-    ELam _ ps b                 -> collectExprDeps b (foldl (\a p -> collectPatDeps p a) acc ps)
-    ELet _ ds b                 -> collectExprDeps b (foldl (\a d -> collectDeclDeps d a) acc ds)
-    EIf _ c t e                 -> collectExprDeps e (collectExprDeps t (collectExprDeps c acc))
-    ECase _ s alts ->
-      let acc1 = collectExprDeps s acc
-      in foldl (\a (Alt _ p grhss whs) ->
-                  let a1 = collectPatDeps p a
-                      a2 = foldl (\x d -> collectDeclDeps d x) a1 whs
-                  in foldl (\x (GuardedRhs _ cs b) ->
-                              collectExprDeps b (foldl (\x1 c -> collectExprDeps c x1) x cs))
-                           a2 grhss)
-               acc1 alts
-    EDo _ stmts ->
-      let acc1 = "FastPrelude.>>=" : "FastPrelude.>>" : acc
-      in foldl (\a s ->
-                  case s of
-                    SBind _ p e -> collectExprDeps e (collectPatDeps p a)
-                    SLet _ ds   -> foldl (\x d -> collectDeclDeps d x) a ds
-                    SExpr _ e   -> collectExprDeps e a)
-               acc1 stmts
-    ETuple _ es             -> foldl (\a e -> collectExprDeps e a) acc es
-    EList _ es              -> foldl (\a e -> collectExprDeps e a) acc es
-    EEnumFromTo _ a b       -> collectExprDeps b (collectExprDeps a ("FastPrelude.enumFromTo" : acc))
-    EEnumFromThenTo _ a b c -> collectExprDeps c (collectExprDeps b (collectExprDeps a ("FastPrelude.enumFromThenTo" : acc)))
-    ENeg _ e                -> collectExprDeps e ("FastPrelude.negate" : acc)
-    ESectL _ e q@(QName (Just _) _) -> collectExprDeps e (showQName q : acc)
-    ESectL _ e _            -> collectExprDeps e acc
-    ESectR _ q@(QName (Just _) _) e -> collectExprDeps e (showQName q : acc)
-    ESectR _ _ e            -> collectExprDeps e acc
-    ESig _ e _              -> collectExprDeps e acc
-    EParen _ e              -> collectExprDeps e acc
-    _                       -> acc
 
 -- =========================================================================
 -- Inference State & Unification
@@ -150,15 +71,7 @@ inferExp tbl env (Exp ty loc node) st =
         Nothing -> dieLoc loc (strAppend "internal error: missing signature for global: " g)
     CCon c ts ->
       case lookupConInfo tbl c of
-        Just ci ->
-          let s = zip (ciTyVars ci) ts
-              conTy =
-                if ciNewtype ci then
-                  case ciFields ci of
-                    [ft] -> let rep = substTy s ft in TFun rep rep
-                    _    -> dieLoc loc "internal error: bad newtype field count"
-                else mkTFun (map (substTy s) (ciFields ci)) (TCon (ciType ci) ts)
-          in unifyAt loc ty conTy st
+        Just ci -> unifyAt loc ty (constructorType (tblTypeEnv tbl) ci ts) st
         Nothing -> dieLoc loc (strAppend "internal error: unknown constructor: " c)
     CLit _ ->
       unifyAt loc ty tyInt st

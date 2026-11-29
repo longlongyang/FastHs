@@ -13,6 +13,23 @@ showQName :: QName -> Str
 showQName (QName Nothing  s) = s
 showQName (QName (Just m) s) = strConcat [m, ".", s]
 
+splitCanonQName :: Str -> QName
+splitCanonQName s =
+  let n = strLen s
+      isModCont c = isAlphaNum c || c == '_' || c == '\''
+      scanIdent i = if i < n && isModCont (strAt s i) then scanIdent (i + 1) else i
+      go i lastDot =
+        if i < n && isUpper (strAt s i)
+        then let j = scanIdent (i + 1)
+             in if j + 1 < n && strAt s j == '.'
+                then go (j + 1) j
+                else lastDot
+        else lastDot
+      dot = go 0 (-1)
+  in if dot < 0
+     then QName Nothing s
+     else QName (Just (strTake dot s)) (strDrop (dot + 1) s)
+
 qnameEq :: QName -> QName -> Bool
 qnameEq (QName m1 s1) (QName m2 s2) =
   strEq s1 s2 &&
@@ -38,11 +55,13 @@ data ConDecl = ConDecl SLoc Str [PType]
 
 data PConstraint = PConstraint SLoc QName Str
 
+type Deriving = [(SLoc, QName)]
+
 data Decl
   = DFixity SLoc Assoc Int [Str]
   | DType SLoc Str [Str] PType
-  | DData SLoc Str [Str] [ConDecl]
-  | DNewtype SLoc Str [Str] ConDecl
+  | DData SLoc Str [Str] [ConDecl] Deriving
+  | DNewtype SLoc Str [Str] ConDecl Deriving
   | DClass SLoc [PConstraint] Str Str [Decl]
   | DInstance SLoc [PConstraint] QName PType [Decl]
   | DSig SLoc [Str] [PConstraint] PType
@@ -189,12 +208,12 @@ showDeclSummary (DFixity _ a p ops) =
   strConcat [showAssoc a, " ", showInt p, " ", strJoin ", " ops]
 showDeclSummary (DType _ nm vs ty) =
   strConcat ["type ", nm, if null vs then "" else strAppend " " (strJoin " " vs), " = ", showPType ty]
-showDeclSummary (DData _ nm vs cs) =
+showDeclSummary (DData _ nm vs cs ds) =
   strConcat ["data ", nm, if null vs then "" else strAppend " " (strJoin " " vs),
-             " = ", strJoin " | " (map (\(ConDecl _ c ts) -> strConcat [c, if null ts then "" else strAppend " " (strJoin " " (map showPType ts))]) cs)]
-showDeclSummary (DNewtype _ nm vs (ConDecl _ c ts)) =
+             " = ", strJoin " | " (map (\(ConDecl _ c ts) -> strConcat [c, if null ts then "" else strAppend " " (strJoin " " (map showPType ts))]) cs), showDeriving ds]
+showDeclSummary (DNewtype _ nm vs (ConDecl _ c ts) ds) =
   strConcat ["newtype ", nm, if null vs then "" else strAppend " " (strJoin " " vs),
-             " = ", c, if null ts then "" else strAppend " " (strJoin " " (map showPType ts))]
+             " = ", c, if null ts then "" else strAppend " " (strJoin " " (map showPType ts)), showDeriving ds]
 showDeclSummary (DClass _ ctx nm v ds) =
   strConcat ["class ", showContext ctx, nm, " ", v, showMembers ds]
 showDeclSummary (DInstance _ ctx cls ty ds) =
@@ -205,6 +224,10 @@ showDeclSummary (DEqn _ nm ps _) =
   strConcat ["eqn ", nm, if null ps then "" else strAppend " " (strJoin " " (map showPat ps)), " = ..."]
 showDeclSummary (DPatBind _ p _) =
   strConcat ["patbind ", showPat p, " = ..."]
+
+showDeriving :: Deriving -> Str
+showDeriving [] = ""
+showDeriving ds = strConcat [" deriving (", strJoin ", " (map (\(_, q) -> showQName q) ds), ")"]
 
 showContext :: [PConstraint] -> Str
 showContext [] = ""

@@ -136,17 +136,21 @@ ptypeToTy pt@(PTApp loc _ _) =
        _ -> dieLoc loc "unsupported type application"
 
 -- Type synonyms & newtypes expansion
--- TypeEnv teSyns teNewtypes
-data TypeEnv = TypeEnv (StrMap ([Str], Ty)) (StrMap ([Str], Ty))
+-- Derived newtypes have their own instance heads. Their representation is
+-- expanded after instance selection. Other newtypes retain alias semantics.
+data TypeEnv = TypeEnv (StrMap ([Str], Ty)) (StrMap ([Str], Ty)) (StrMap ([Str], Ty))
 
 emptyTypeEnv :: TypeEnv
-emptyTypeEnv = TypeEnv smEmpty smEmpty
+emptyTypeEnv = TypeEnv smEmpty smEmpty smEmpty
 
 teSyns :: TypeEnv -> StrMap ([Str], Ty)
-teSyns (TypeEnv s _) = s
+teSyns (TypeEnv s _ _) = s
 
 teNewtypes :: TypeEnv -> StrMap ([Str], Ty)
-teNewtypes (TypeEnv _ n) = n
+teNewtypes (TypeEnv _ n _) = n
+
+newtypeReps :: TypeEnv -> StrMap ([Str], Ty)
+newtypeReps (TypeEnv _ _ r) = r
 
 expandTy :: SLoc -> TypeEnv -> Ty -> Ty
 expandTy loc env ty0 =
@@ -289,6 +293,13 @@ ciAll (ConInfo _ _ _ _ _ allCs _) = allCs
 
 ciNewtype :: ConInfo -> Bool
 ciNewtype (ConInfo _ _ _ _ _ _ nt) = nt
+
+constructorType :: TypeEnv -> ConInfo -> [Ty] -> Ty
+constructorType te ci ts =
+  let fields = map (substTy (zip (ciTyVars ci) ts)) (ciFields ci)
+      result = if ciNewtype ci && smMember (ciType ci) (teNewtypes te)
+               then head fields else TCon (ciType ci) ts
+  in mkTFun fields result
 
 -- DataInfo tyVars cons loc isBoxed
 data DataInfo = DataInfo [Str] [Str] SLoc Bool

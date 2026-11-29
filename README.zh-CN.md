@@ -10,6 +10,8 @@ FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型�
 
 用 `class` 声明单参数类型类，用 `instance` 为具体类型实现方法。编译器只为从 `main` 可达的方法生成特化代码。[类型类示例](docs/LANGUAGE.zh-CN.md#单参数类型类)
 
+`data` 和 `newtype` 可以用 `deriving (Eq, Ord, Show)` 自动生成结构比较和显示实例。枚举类型还可以派生 `Enum` 和 `Bounded`，直接使用 `[Red..Blue]` 这样的区间。[自动派生实例](docs/LANGUAGE.zh-CN.md#自动派生实例)
+
 `Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算。像 `printFloat (1.25e-2 * 2)` 这样的表达式会按目标精度编译成原生浮点指令。[浮点数与数值推导](docs/LANGUAGE.zh-CN.md#浮点数与数值推导)
 
 ## 快速开始
@@ -93,10 +95,9 @@ FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
 ## 已知限制
 
 - 记录语法（record）、列表推导式与无限列表区间会在编译期报错。
-- 自动派生实例的 `deriving (Eq)` 等子句会报错，目前只接受空子句 `deriving ()`。
 - 局部 `let`/`where` 绑定保持单态（不支持局部多态，需提升到顶层）；递归局部绑定仅限函数。
 - 多分支深度模式匹配生成的 `$fail` 连接点回退调用不会被转换为尾调用循环，深度递归时建议在运行环境设置 `ulimit -s unlimited`（`Makefile` 已自动处理）。
-- 编译器自身构建默认保留 4 GiB 静态虚拟 `.bss` 池（按需缺页，自编译实测峰值 RSS 约 1.15 GiB），并在池大小 ≥ 2 GiB 时自动传递 `-mcmodel=medium -no-pie`。
+- 编译器自身构建默认保留 4 GiB 静态虚拟 `.bss` 池（按需缺页，自编译实测峰值 RSS 约 1.22 GiB），并在池大小 ≥ 2 GiB 时自动传递 `-mcmodel=medium -no-pie`。
 - 当前仅面向 Linux x86-64 + `clang` 工具链。
 
 ## 许可证与致谢

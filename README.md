@@ -10,6 +10,8 @@ FastHs supports type inference, algebraic data types (ADTs), pattern matching, p
 
 Use `class` to declare a single-parameter type class and `instance` to implement its methods for a type. The compiler specializes only the methods reachable from `main`. [Type class example](docs/LANGUAGE.md#single-parameter-type-classes)
 
+`data` and `newtype` can derive structural comparisons and display with `deriving (Eq, Ord, Show)`. Enumerations can also derive `Enum` and `Bounded` for ranges such as `[Red..Blue]`. [Deriving instances](docs/LANGUAGE.md#deriving-instances)
+
 `Float` and `Double` support IEEE 754 single and double precision. Expressions such as `printFloat (1.25e-2 * 2)` compile to native floating-point instructions at the selected precision. [Floating point and numeric inference](docs/LANGUAGE.md#floating-point-and-numeric-inference)
 
 ## Quick Start
@@ -93,10 +95,9 @@ Environment: Intel Core i7-9750H @ 2.60GHz, Ubuntu clang 18.1.3, GHC 9.12.4 (via
 ## Known Limitations
 
 - Record syntax, list comprehensions, and infinite list ranges are explicitly rejected at compile time.
-- Automatic instance derivation such as `deriving (Eq)` is rejected. Only the empty clause `deriving ()` is accepted.
 - Local `let`/`where` bindings are monomorphic (polymorphic helpers must be lifted to top level); recursive local bindings must be functions.
 - Join-point fall-through calls (`$fail`) generated for multi-row nested pattern matches are normal calls rather than loops; setting `ulimit -s unlimited` is recommended for deep recursion (handled automatically by `Makefile`).
-- The self-hosted compiler defaults to a demand-paged 4 GiB virtual `.bss` pool. Peak RSS during self-compilation was about 1.15 GiB. For pools ≥ 2 GiB the compiler automatically passes `-mcmodel=medium -no-pie`.
+- The self-hosted compiler defaults to a demand-paged 4 GiB virtual `.bss` pool. Peak RSS during self-compilation was about 1.22 GiB. For pools ≥ 2 GiB the compiler automatically passes `-mcmodel=medium -no-pie`.
 - Currently targets Linux x86-64 with `clang`.
 
 ## License & Acknowledgments
