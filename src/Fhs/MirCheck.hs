@@ -1,0 +1,575 @@
+module Fhs.MirCheck where
+import Fhs.Util
+import Fhs.StrMap
+import Fhs.Types
+import Fhs.Mir
+
+-- =========================================================================
+-- MIR Verifier (Rules R1 - R10; runs at both -O0 and -O2)
+-- =========================================================================
+
+data InitState
+  = Top
+  | Def (StrMap MVar)
+
+-- CheckCtx inLoop inRegion allowRet
+data CheckCtx = CheckCtx Bool Bool Bool
+
+ccInLoop :: CheckCtx -> Bool
+ccInLoop (CheckCtx l _ _) = l
+
+ccInRegion :: CheckCtx -> Bool
+ccInRegion (CheckCtx _ r _) = r
+
+ccAllowRet :: CheckCtx -> Bool
+ccAllowRet (CheckCtx _ _ a) = a
+
+isMirAllocPrim :: Str -> Bool
+isMirAllocPrim p =
+  strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
+  strEq p "fast.readFile"  || strEq p "fast.newRef"
+
+failInFun :: Str -> Str -> Either Str a
+failInFun fnName msg =
+  Left (strConcat ["internal error: MIR verification failed in ", fnName, ": ", msg])
+
+mtyListEq :: [MTy] -> [MTy] -> Bool
+mtyListEq []     []     = True
+mtyListEq (x:xs) (y:ys) = mtyEq x y && mtyListEq xs ys
+mtyListEq _      _      = False
+
+checkMirProgram :: Int -> MProg -> Either Str ()
+checkMirProgram maxFrame (MProg layouts funs mainFn) =
+  let funMap = smFromList (map (\f -> (mfName f, f)) funs)
+  in case checkLayouts layouts (zipIdx layouts) of
+       Left err -> Left err
+       Right () ->
+         case smLookup mainFn funMap of
+           Nothing -> Left (strConcat ["internal error: MIR verification failed: entry function '", mainFn, "' not found"])
+           Just _  -> checkAllFuns maxFrame layouts funMap funs
+
+checkLayouts :: [Layout] -> [(Int, Layout)] -> Either Str ()
+checkLayouts _       []       = Right ()
+checkLayouts layouts (x : xs) =
+  case checkLayout layouts x of
+    Left err -> Left err
+    Right () -> checkLayouts layouts xs
+
+checkLayout :: [Layout] -> (Int, Layout) -> Either Str ()
+checkLayout layouts (idx, Layout nm cons _) =
+  let nLay = length layouts
+      checkField (MData i) =
+        if i < 0 || i >= nLay || lyBoxed (nth layouts i)
+        then Left (strConcat ["internal error: MIR verification failed: layout L", showInt idx, " (", nm, ") invalid value layout L", showInt i])
+        else Right ()
+      checkField (MBox i) =
+        if i < 0 || i >= nLay || not (lyBoxed (nth layouts i))
+        then Left (strConcat ["internal error: MIR verification failed: layout L", showInt idx, " (", nm, ") invalid boxed layout L", showInt i])
+        else Right ()
+      checkField (MRef t) =
+        case checkField t of
+          Left err -> Left err
+          Right () ->
+            if not (isRegionFree layouts t)
+            then Left (strConcat ["internal error: MIR verification failed: Ref contents must be region-free in L", showInt idx])
+            else Right ()
+      checkField _ = Right ()
+      checkFields []     = Right ()
+      checkFields (f:fs) = case checkField f of { Left err -> Left err; Right () -> checkFields fs }
+      checkCons []           = Right ()
+      checkCons ((_, fs):cs) = case checkFields fs of { Left err -> Left err; Right () -> checkCons cs }
+  in checkCons cons
+
+checkAllFuns :: Int -> [Layout] -> StrMap MFun -> [MFun] -> Either Str ()
+checkAllFuns _        _       _      []     = Right ()
+checkAllFuns maxFrame layouts funMap (f:fs) =
+  case checkFun maxFrame layouts funMap f of
+    Left err -> Left err
+    Right () -> checkAllFuns maxFrame layouts funMap fs
+
+checkFun :: Int -> [Layout] -> StrMap MFun -> MFun -> Either Str ()
+checkFun maxFrame layouts funMap fn@(MFun fnName params ret inReg body) =
+  case checkValidMTy fnName layouts ret of
+    Left err -> Left err
+    Right () ->
+      let pnames = map mvName params
+      in if length (nubStr pnames) /= length pnames
+         then failInFun fnName "duplicate parameter name"
+         else
+           case checkParams fnName layouts params of
+             Left err -> Left err
+             Right () ->
+               let bytes = funFrameBytes layouts fn
+               in if bytes > maxFrame
+                  then Left (strConcat ["stack frame of ", fnName, " needs ", showInt bytes,
+                                        " bytes, which exceeds the stack frame limit ", showInt maxFrame])
+                  else
+                    let init0 = Def (smFromList (map (\p -> (mvName p, p)) params))
+                        ctx0  = CheckCtx False inReg True
+                    in case checkStmts fnName layouts funMap ret ctx0 init0 body of
+                         Left err      -> Left err
+                         Right Top     -> Right ()
+                         Right (Def _) -> failInFun fnName "missing return or trap on some execution path"
+
+checkParams :: Str -> [Layout] -> [MVar] -> Either Str ()
+checkParams _      _       []     = Right ()
+checkParams fnName layouts (p:ps) =
+  case checkValidMTy fnName layouts (mvTy p) of
+    Left err -> Left err
+    Right () ->
+      case (isScalarMTy (mvTy p), mvSt p) of
+        (True,  SParamVal) -> checkParams fnName layouts ps
+        (False, SParamRef) -> checkParams fnName layouts ps
+        _ -> failInFun fnName (strAppend "invalid parameter storage for " (mvName p))
+
+checkValidMTy :: Str -> [Layout] -> MTy -> Either Str ()
+checkValidMTy fnName layouts mty =
+  let nLay = length layouts
+  in case mty of
+       MData i ->
+         if i < 0 || i >= nLay then failInFun fnName (strAppend "invalid layout index L" (showInt i))
+         else if lyBoxed (nth layouts i) then failInFun fnName (strAppend "MData references boxed layout L" (showInt i))
+         else Right ()
+       MBox i ->
+         if i < 0 || i >= nLay then failInFun fnName (strAppend "invalid boxed layout index L" (showInt i))
+         else if not (lyBoxed (nth layouts i)) then failInFun fnName (strAppend "MBox references unboxed layout L" (showInt i))
+         else Right ()
+       MRef t ->
+         case checkValidMTy fnName layouts t of
+           Left err -> Left err
+           Right () ->
+             if not (isRegionFree layouts t)
+             then failInFun fnName "Ref contents must be region-free"
+             else Right ()
+       _ -> Right ()
+
+checkVarStorage :: Str -> MVar -> Either Str ()
+checkVarStorage fnName v =
+  case (isScalarMTy (mvTy v), mvSt v) of
+    (True,  SReg)      -> Right ()
+    (True,  SParamVal) -> Right ()
+    (False, SSlot)     -> Right ()
+    (False, SParamRef) -> Right ()
+    _ -> failInFun fnName (strConcat ["storage class mismatch for variable '", mvName v, "'"])
+
+checkOperand :: Str -> [Layout] -> StrMap MVar -> Operand -> Either Str ()
+checkOperand fnName layouts env (OVar v) =
+  case checkValidMTy fnName layouts (mvTy v) of
+    Left err -> Left err
+    Right () ->
+      case checkVarStorage fnName v of
+        Left err -> Left err
+        Right () ->
+          case smLookup (mvName v) env of
+            Nothing -> failInFun fnName (strConcat ["read of uninitialized variable '", mvName v, "'"])
+            Just v0 ->
+              if not (mtyEq (mvTy v0) (mvTy v)) || not (storageEq (mvSt v0) (mvSt v))
+              then failInFun fnName (strConcat ["variable '", mvName v, "' used with inconsistent type/storage"])
+              else Right ()
+checkOperand _ _ _ _ = Right ()
+
+checkOperands :: Str -> [Layout] -> StrMap MVar -> [Operand] -> Either Str ()
+checkOperands _      _       _   []       = Right ()
+checkOperands fnName layouts env (op:ops) =
+  case checkOperand fnName layouts env op of
+    Left err -> Left err
+    Right () -> checkOperands fnName layouts env ops
+
+mergeInit :: InitState -> InitState -> InitState
+mergeInit Top      s        = s
+mergeInit s        Top      = s
+mergeInit (Def m1) (Def m2) =
+  let keep (k, v1) acc =
+        case smLookup k m2 of
+          Just v2 -> if mvarEq v1 v2 then smInsert k v1 acc else acc
+          Nothing -> acc
+  in Def (foldl (\a kv -> keep kv a) smEmpty (smToList m1))
+
+checkStmts :: Str -> [Layout] -> StrMap MFun -> MTy -> CheckCtx -> InitState -> [MStmt] -> Either Str InitState
+checkStmts _      _       _      _     _   st []     = Right st
+checkStmts fnName layouts funMap retTy ctx st (s:ss) =
+  case st of
+    Top -> failInFun fnName "unreachable statement after terminator"
+    Def env ->
+      case checkStmt fnName layouts funMap retTy ctx env s of
+        Left err  -> Left err
+        Right st' -> checkStmts fnName layouts funMap retTy ctx st' ss
+
+checkStmt :: Str -> [Layout] -> StrMap MFun -> MTy -> CheckCtx -> StrMap MVar -> MStmt -> Either Str InitState
+checkStmt fnName layouts funMap retTy ctx env stmt =
+  case stmt of
+    SSet dst rhs ->
+      case checkValidMTy fnName layouts (mvTy dst) of
+        Left err -> Left err
+        Right () ->
+          case checkVarStorage fnName dst of
+            Left err -> Left err
+            Right () ->
+              case mvSt dst of
+                SParamVal -> failInFun fnName (strConcat ["cannot write to parameter '", mvName dst, "'"])
+                SParamRef -> failInFun fnName (strConcat ["cannot write to borrowed aggregate parameter '", mvName dst, "'"])
+                _ ->
+                  let ops = rhsOperands rhs
+                  in case checkOperands fnName layouts env ops of
+                       Left err -> Left err
+                       Right () ->
+                         if not (isScalarMTy (mvTy dst)) &&
+                            any (\op -> case op of { OVar v -> strEq (mvName v) (mvName dst); _ -> False }) ops
+                         then failInFun fnName (strConcat ["aggregate destination '", mvName dst, "' aliases rhs operand"])
+                         else
+                           case checkRhs fnName layouts funMap ctx dst rhs of
+                             Left err -> Left err
+                             Right () ->
+                               case smLookup (mvName dst) env of
+                                 Just v0 ->
+                                   if not (mtyEq (mvTy v0) (mvTy dst)) || not (storageEq (mvSt v0) (mvSt dst))
+                                   then failInFun fnName (strConcat ["variable '", mvName dst, "' redefined with different type/storage"])
+                                   else Right (Def (smInsert (mvName dst) dst env))
+                                 Nothing -> Right (Def (smInsert (mvName dst) dst env))
+
+    SIf cond t e ->
+      case checkOperand fnName layouts env cond of
+        Left err -> Left err
+        Right () ->
+          if not (mtyEq (operandMTy cond) MBool)
+          then failInFun fnName (strAppend "SIf condition must have type bool, got " (showMTy (operandMTy cond)))
+          else
+            case checkStmts fnName layouts funMap retTy ctx (Def env) t of
+              Left err  -> Left err
+              Right stT ->
+                case checkStmts fnName layouts funMap retTy ctx (Def env) e of
+                  Left err  -> Left err
+                  Right stE -> Right (mergeInit stT stE)
+
+    SSwitch scr alts def ->
+      case checkOperand fnName layouts env scr of
+        Left err -> Left err
+        Right () ->
+          if not (mtyEq (operandMTy scr) MInt)
+          then failInFun fnName (strAppend "SSwitch scrutinee must have type i64, got " (showMTy (operandMTy scr)))
+          else
+            let tags = map fst alts
+            in if length (nubInt tags) /= length tags || any (\t -> t < 0) tags
+               then failInFun fnName "SSwitch has duplicate or negative tags"
+               else
+                 case checkStmts fnName layouts funMap retTy ctx (Def env) def of
+                   Left err    -> Left err
+                   Right defSt -> checkSwitchAlts fnName layouts funMap retTy ctx env alts defSt
+
+    SLoop body ->
+      let loopCtx = CheckCtx True (ccInRegion ctx) (ccAllowRet ctx)
+      in case checkStmts fnName layouts funMap retTy loopCtx (Def env) body of
+           Left err      -> Left err
+           Right Top     -> Right Top
+           Right (Def _) -> failInFun fnName "loop body falls through without return, trap, or continue"
+
+    SContinue ->
+      if ccInLoop ctx then Right Top
+      else failInFun fnName "continue outside loop"
+
+    SRegion cap dst body ->
+      case checkOperand fnName layouts env cap of
+        Left err -> Left err
+        Right () ->
+          if not (mtyEq (operandMTy cap) MInt)
+          then failInFun fnName (strAppend "SRegion capacity must have type i64, got " (showMTy (operandMTy cap)))
+          else
+            case checkValidMTy fnName layouts (mvTy dst) of
+              Left err -> Left err
+              Right () ->
+                case checkVarStorage fnName dst of
+                  Left err -> Left err
+                  Right () ->
+                    case mvSt dst of
+                      SParamVal -> failInFun fnName (strConcat ["cannot write SRegion result to parameter '", mvName dst, "'"])
+                      SParamRef -> failInFun fnName (strConcat ["cannot write SRegion result to parameter '", mvName dst, "'"])
+                      _ ->
+                        if not (isRegionFree layouts (mvTy dst))
+                        then failInFun fnName (strConcat ["value of type ", showMTy (mvTy dst), " escapes region"])
+                        else
+                          let bodyCtx = CheckCtx False True False
+                          in case checkStmts fnName layouts funMap retTy bodyCtx (Def env) body of
+                               Left err  -> Left err
+                               Right Top -> Right Top
+                               Right (Def envBody) ->
+                                 case smLookup (mvName dst) envBody of
+                                   Nothing -> failInFun fnName (strConcat ["SRegion body fails to initialize result '", mvName dst, "'"])
+                                   Just v1 ->
+                                     if not (mvarEq v1 dst)
+                                     then failInFun fnName (strConcat ["SRegion result '", mvName dst, "' type/storage mismatch"])
+                                     else Right (Def (smInsert (mvName dst) dst env))
+
+    SReturn op ->
+      if not (ccAllowRet ctx) then failInFun fnName "return is not allowed inside SRegion"
+      else
+        case checkOperand fnName layouts env op of
+          Left err -> Left err
+          Right () ->
+            if not (mtyEq (operandMTy op) retTy)
+            then failInFun fnName (strConcat ["return type mismatch: expected ", showMTy retTy, ", got ", showMTy (operandMTy op)])
+            else Right Top
+
+    STrap _ -> Right Top
+
+    SPanic op ->
+      case checkOperand fnName layouts env op of
+        Left err -> Left err
+        Right () ->
+          if not (mtyEq (operandMTy op) MStr)
+          then failInFun fnName (strAppend "SPanic message must have type str, got " (showMTy (operandMTy op)))
+          else Right Top
+
+    SExit op ->
+      case checkOperand fnName layouts env op of
+        Left err -> Left err
+        Right () ->
+          if not (mtyEq (operandMTy op) MInt)
+          then failInFun fnName (strAppend "SExit code must have type i64, got " (showMTy (operandMTy op)))
+          else Right Top
+
+checkSwitchAlts :: Str -> [Layout] -> StrMap MFun -> MTy -> CheckCtx -> StrMap MVar -> [(Int, [MStmt])] -> InitState -> Either Str InitState
+checkSwitchAlts _      _       _      _     _   _   []            acc = Right acc
+checkSwitchAlts fnName layouts funMap retTy ctx env ((_, ss):rs) acc =
+  case checkStmts fnName layouts funMap retTy ctx (Def env) ss of
+    Left err -> Left err
+    Right st -> checkSwitchAlts fnName layouts funMap retTy ctx env rs (mergeInit acc st)
+
+checkRhs :: Str -> [Layout] -> StrMap MFun -> CheckCtx -> MVar -> MRhs -> Either Str ()
+checkRhs fnName layouts funMap ctx dst rhs =
+  case rhs of
+    RAtom op ->
+      if mtyEq (operandMTy op) (mvTy dst) then Right ()
+      else failInFun fnName (strConcat ["RAtom type mismatch for '", mvName dst, "'"])
+
+    RPrim p ops ->
+      if isMirAllocPrim p && not (ccInRegion ctx)
+      then failInFun fnName (strConcat ["allocation outside of any region in primitive '", p, "'"])
+      else checkPrimRhs fnName layouts dst p (map operandMTy ops)
+
+    RCall callee ops ->
+      case smLookup callee funMap of
+        Nothing -> failInFun fnName (strConcat ["call to unknown MIR function '", callee, "'"])
+        Just cfn ->
+          if mfInRegion cfn && not (ccInRegion ctx)
+          then failInFun fnName (strConcat ["call to region-allocating function '", callee, "' outside of any region"])
+          else
+            let expArgs = map mvTy (mfParams cfn)
+                gotArgs = map operandMTy ops
+            in if not (mtyListEq gotArgs expArgs) || not (mtyEq (mfRet cfn) (mvTy dst))
+               then failInFun fnName (strConcat ["call to '", callee, "' type/arity mismatch"])
+               else Right ()
+
+    RCon layIdx tag ops ->
+      if layIdx < 0 || layIdx >= length layouts
+      then failInFun fnName (strAppend "RCon invalid layout L" (showInt layIdx))
+      else
+        let Layout _ cons boxed = nth layouts layIdx
+        in if boxed then failInFun fnName (strAppend "RCon used on boxed layout L" (showInt layIdx))
+           else if tag < 0 || tag >= length cons
+                then failInFun fnName (strConcat ["RCon invalid tag ", showInt tag, " for L", showInt layIdx])
+                else
+                  let (_, fTys) = nth cons tag
+                  in if not (mtyEq (mvTy dst) (MData layIdx)) || not (mtyListEq (map operandMTy ops) fTys)
+                     then failInFun fnName (strConcat ["RCon type/arity mismatch for L", showInt layIdx, "#", showInt tag])
+                     else Right ()
+
+    RAlloc layIdx tag ops ->
+      if not (ccInRegion ctx)
+      then failInFun fnName "allocation outside of any region"
+      else if layIdx < 0 || layIdx >= length layouts
+           then failInFun fnName (strAppend "RAlloc invalid layout L" (showInt layIdx))
+           else
+             let Layout _ cons boxed = nth layouts layIdx
+             in if not boxed then failInFun fnName (strAppend "RAlloc used on non-boxed layout L" (showInt layIdx))
+                else if tag < 0 || tag >= length cons
+                     then failInFun fnName (strConcat ["RAlloc invalid tag ", showInt tag, " for L", showInt layIdx])
+                     else
+                       let (_, fTys) = nth cons tag
+                       in if not (mtyEq (mvTy dst) (MBox layIdx)) || not (mtyListEq (map operandMTy ops) fTys)
+                          then failInFun fnName (strConcat ["RAlloc type/arity mismatch for L", showInt layIdx, "#", showInt tag])
+                          else Right ()
+
+    RConstCell layIdx tag ->
+      if layIdx < 0 || layIdx >= length layouts
+      then failInFun fnName (strAppend "RConstCell invalid layout L" (showInt layIdx))
+      else
+        let Layout _ cons boxed = nth layouts layIdx
+        in if not boxed then failInFun fnName (strAppend "RConstCell used on non-boxed layout L" (showInt layIdx))
+           else if tag < 0 || tag >= length cons
+                then failInFun fnName (strConcat ["RConstCell invalid tag ", showInt tag, " for L", showInt layIdx])
+                else
+                  let (_, fTys) = nth cons tag
+                  in if not (null fTys) || not (mtyEq (mvTy dst) (MBox layIdx))
+                     then failInFun fnName (strConcat ["RConstCell requires nullary boxed constructor for L", showInt layIdx, "#", showInt tag])
+                     else Right ()
+
+    RField op tag fIdx ->
+      let checkLay layIdx expBoxed =
+            if layIdx < 0 || layIdx >= length layouts
+            then failInFun fnName (strAppend "RField invalid layout L" (showInt layIdx))
+            else
+              let Layout _ cons boxed = nth layouts layIdx
+              in if (boxed && not expBoxed) || (not boxed && expBoxed) then failInFun fnName "RField boxedness mismatch"
+                 else if tag < 0 || tag >= length cons
+                      then failInFun fnName (strAppend "RField invalid tag " (showInt tag))
+                      else
+                        let (_, fTys) = nth cons tag
+                        in if fIdx < 0 || fIdx >= length fTys
+                           then failInFun fnName (strAppend "RField invalid field index " (showInt fIdx))
+                           else if not (mtyEq (mvTy dst) (nth fTys fIdx))
+                                then failInFun fnName "RField destination type mismatch"
+                                else Right ()
+      in case operandMTy op of
+           MData layIdx -> checkLay layIdx False
+           MBox  layIdx -> checkLay layIdx True
+           _            -> failInFun fnName "RField scrutinee must be MData or MBox"
+
+    RTag op ->
+      case operandMTy op of
+        MData layIdx ->
+          if layIdx >= 0 && layIdx < length layouts then
+            if not (mtyEq (mvTy dst) MInt) then failInFun fnName "RTag destination must be i64" else Right ()
+          else failInFun fnName "RTag invalid layout"
+        MBox layIdx ->
+          if layIdx >= 0 && layIdx < length layouts then
+            if not (mtyEq (mvTy dst) MInt) then failInFun fnName "RTag destination must be i64" else Right ()
+          else failInFun fnName "RTag invalid layout"
+        _ -> failInFun fnName "RTag scrutinee must be MData or MBox"
+
+checkPrimRhs :: Str -> [Layout] -> MVar -> Str -> [MTy] -> Either Str ()
+checkPrimRhs fnName layouts dst p argTys =
+  if strEq p "fast.newRef" then
+    case argTys of
+      [et, MUnit] ->
+        if not (mtyEq (mvTy dst) (MRef et)) then failInFun fnName "fast.newRef destination type mismatch"
+        else if not (isRegionFree layouts et) then failInFun fnName "Ref contents must be region-free"
+        else Right ()
+      _ -> failInFun fnName "fast.newRef type mismatch"
+  else if strEq p "fast.readRef" then
+    case argTys of
+      [MRef et, MUnit] ->
+        if not (mtyEq (mvTy dst) et) then failInFun fnName "fast.readRef destination type mismatch"
+        else if not (isRegionFree layouts et) then failInFun fnName "Ref contents must be region-free"
+        else Right ()
+      _ -> failInFun fnName "fast.readRef type mismatch"
+  else if strEq p "fast.writeRef" then
+    case argTys of
+      [MRef et, vt, MUnit] ->
+        if not (mtyEq vt et) || not (mtyEq (mvTy dst) MUnit) then failInFun fnName "fast.writeRef type mismatch"
+        else if not (isRegionFree layouts et) then failInFun fnName "Ref contents must be region-free"
+        else Right ()
+      _ -> failInFun fnName "fast.writeRef type mismatch"
+  else if any (\t -> not (isScalarMTy t)) argTys then
+    failInFun fnName (strConcat ["aggregate reference cannot be passed to primitive '", p, "'"])
+  else
+    case primSig p of
+      Nothing -> failInFun fnName (strConcat ["unknown primitive '", p, "'"])
+      Just (expArgs, expRet) ->
+        if not (mtyListEq argTys expArgs) || not (mtyEq (mvTy dst) expRet)
+        then failInFun fnName (strConcat ["primitive '", p, "' type mismatch"])
+        else Right ()
+
+primSig :: Str -> Maybe ([MTy], MTy)
+primSig p =
+  if strEq p "+" || strEq p "-" || strEq p "*" || strEq p "quot" || strEq p "rem" ||
+     strEq p "fast.andI" || strEq p "fast.orI" || strEq p "fast.xorI" ||
+     strEq p "fast.shlI" || strEq p "fast.shrI"
+  then Just ([MInt, MInt], MInt)
+  else if strEq p "neg" then Just ([MInt], MInt)
+  else if strEq p "==" || strEq p "/=" || strEq p "<" || strEq p "<=" || strEq p ">" || strEq p ">="
+  then Just ([MInt, MInt], MBool)
+  else if strEq p "fast.strLen"     then Just ([MStr], MInt)
+  else if strEq p "fast.strAt"      then Just ([MStr, MInt], MInt)
+  else if strEq p "fast.strSlice"   then Just ([MStr, MInt, MInt], MStr)
+  else if strEq p "fast.strEq"      then Just ([MStr, MStr], MBool)
+  else if strEq p "fast.strCmp"     then Just ([MStr, MStr], MInt)
+  else if strEq p "fast.strAppend"  then Just ([MStr, MStr], MStr)
+  else if strEq p "fast.showInt"    then Just ([MInt], MStr)
+  else if strEq p "fast.strAlloc"   then Just ([MInt], MStr)
+  else if strEq p "fast.strPoke"    then Just ([MStr, MInt, MInt], MStr)
+  else if strEq p "fast.strCopy"    then Just ([MStr, MInt, MStr], MStr)
+  else if strEq p "fast.printInt"   then Just ([MInt, MUnit], MUnit)
+  else if strEq p "fast.readInt"    then Just ([MUnit], MInt)
+  else if strEq p "fast.putStr"     then Just ([MInt, MStr, MUnit], MUnit)
+  else if strEq p "fast.putInt"     then Just ([MInt, MInt, MUnit], MUnit)
+  else if strEq p "fast.putChar"    then Just ([MInt, MInt, MUnit], MUnit)
+  else if strEq p "fast.flush"      then Just ([MUnit], MUnit)
+  else if strEq p "fast.openOut"    then Just ([MStr, MUnit], MInt)
+  else if strEq p "fast.close"      then Just ([MInt, MUnit], MUnit)
+  else if strEq p "fast.fileExists" then Just ([MStr, MUnit], MBool)
+  else if strEq p "fast.readFile"   then Just ([MStr, MUnit], MStr)
+  else if strEq p "fast.argCount"   then Just ([MUnit], MInt)
+  else if strEq p "fast.argAt"      then Just ([MInt, MUnit], MStr)
+  else if strEq p "fast.envHas"     then Just ([MStr, MUnit], MBool)
+  else if strEq p "fast.envGet"     then Just ([MStr, MUnit], MStr)
+  else if strEq p "fast.procReset"  then Just ([MUnit], MUnit)
+  else if strEq p "fast.procArg"    then Just ([MStr, MUnit], MUnit)
+  else if strEq p "fast.procRun"    then Just ([MUnit], MInt)
+  else Nothing
+
+-- =========================================================================
+-- Built-in Self-Test for --selftest-mircheck (7 negative cases)
+-- =========================================================================
+
+runOneSelfTest :: (Str, Either Str (), Str) -> IO ()
+runOneSelfTest (name, res, expect) =
+  case res of
+    Right () -> die (strConcat ["mircheck selftest FAILED (", name, "): unexpectedly accepted"])
+    Left msg ->
+      if strContains expect msg
+      then return ()
+      else die (strConcat ["mircheck selftest FAILED (", name, "): expected '", expect, "', got: ", msg])
+
+selfTestMirCheck :: IO ()
+selfTestMirCheck = do
+  let pairLayout = Layout "Pair" [("Pair", [MInt, MInt])] False
+      listLayout = Layout "ListInt" [("Nil", []), ("Cons", [MInt, MBox 0])] True
+      p0 = MVar "p0" MInt SParamVal
+      x0 = MVar "x0" MInt SReg
+      u0 = MVar "u0" MInt SReg
+      a0 = MVar "a0" (MData 0) SSlot
+      pa = MVar "pa" (MData 0) SParamRef
+      l0 = MVar "l0" (MBox 0) SReg
+      l1 = MVar "l1" (MBox 0) SReg
+
+      progR2 = MProg [] [MFun "bad_r2" [p0] MInt False [SSet p0 (RAtom (OInt 1)), SReturn (OVar p0)]] "bad_r2"
+      progR3 = MProg [] [MFun "bad_r3" [] MInt False [SReturn (OVar u0)]] "bad_r3"
+      progR4 = MProg [] [MFun "bad_r4" [] MInt False [SSet x0 (RAtom (OInt 1))]] "bad_r4"
+      idAgg  = MFun "idAgg" [pa] (MData 0) False [SReturn (OVar pa)]
+      badR5  = MFun "bad_r5" [] (MData 0) False
+                 [ SSet a0 (RCon 0 0 [OInt 1, OInt 2])
+                 , SSet a0 (RCall "idAgg" [OVar a0])
+                 , SReturn (OVar a0)
+                 ]
+      progR5 = MProg [pairLayout] [idAgg, badR5] "bad_r5"
+      progR6 = MProg [pairLayout]
+                 [MFun "bad_r6" [] (MData 0) False
+                   [ SSet a0 (RCon 0 0 [OInt 1, OInt 2])
+                   , SReturn (OVar a0)
+                   ]] "bad_r6"
+      progR8 = MProg [listLayout]
+                 [MFun "bad_r8" [] (MBox 0) False
+                   [ SSet l0 (RConstCell 0 0)
+                   , SSet l1 (RAlloc 0 1 [OInt 1, OVar l0])
+                   , SReturn (OVar l1)
+                   ]] "bad_r8"
+      progR9 = MProg [listLayout]
+                 [MFun "bad_r9" [] (MBox 0) False
+                   [ SRegion (OInt 1024) l1
+                       [ SSet l0 (RConstCell 0 0)
+                       , SSet l1 (RAlloc 0 1 [OInt 1, OVar l0])
+                       ]
+                   , SReturn (OVar l1)
+                   ]] "bad_r9"
+
+      tests =
+        [ ("R2 write-to-param",     checkMirProgram 65536 progR2, "cannot write to parameter")
+        , ("R3 uninitialized-read", checkMirProgram 65536 progR3, "uninitialized")
+        , ("R4 missing-return",     checkMirProgram 65536 progR4, "missing return")
+        , ("R5 aggregate-aliasing", checkMirProgram 65536 progR5, "aliases")
+        , ("R6 frame-limit",        checkMirProgram 8     progR6, "exceeds the stack frame limit")
+        , ("R8 alloc-outside",      checkMirProgram 65536 progR8, "allocation outside of any region")
+        , ("R9 region-escape",      checkMirProgram 65536 progR9, "escapes region")
+        ]
+  mapM_ runOneSelfTest tests
+  putStrLn "mircheck selftest: 7/7 rejected as expected"

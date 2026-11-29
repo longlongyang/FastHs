@@ -10,12 +10,19 @@ import Fhs.Rename
 import Fhs.Types
 import Fhs.Desugar
 import Fhs.Infer
+import Fhs.Spec
+import Fhs.Mir
+import Fhs.MirCheck
+import Fhs.LLVM
 
 -- Opts: (incDirs, outPath, optLevel, onlyLL, maxFrame, poolSize, dumpToks, dumpAst, dumpCore, dumpFirst, dumpMir, selfTest, target)
 data Opts = Opts [Str] (Maybe Str) Int Bool Int (Maybe Int) Bool Bool Bool Bool Bool Bool (Maybe Str)
 
 defaultOpts :: Opts
 defaultOpts = Opts [] Nothing 2 False 65536 Nothing False False False False False False Nothing
+
+usage :: Str
+usage = "usage: fhs [-iDIR]... [-o OUT] [-O0|-O1|-O2] [-S] [--max-frame=N] [--pool=BYTES] [--dump-tokens|--dump-ast|--dump-core|--dump-first|--dump-mir] [--selftest-mircheck] FILE.hs|Module"
 
 parseArgs :: [Str] -> Opts -> Opts
 parseArgs [] o = o
@@ -55,32 +62,64 @@ parseArgs (a : rest) o@(Opts incs out lvl onlyLL mf pool dTok dAst dCore dFirst 
       Nothing -> parseArgs rest (Opts incs out lvl onlyLL mf pool dTok dAst dCore dFirst dMir st (Just a))
       Just _  -> die (strAppend "multiple input files: " a)
 
+compilePipeline :: Opts -> Str -> IO ()
+compilePipeline (Opts incs out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir _ _) target =
+  if dTok || dAst then do
+    src <- readFile target
+    let toks = applyLayout (lexSource target src)
+    when dTok $ mapM_ (\t -> putStrLn (showToken t)) toks
+    when dAst $ putStrLn (showModuleSummary (parseModule toks))
+  else do
+    mDir <- getEnv "FASTHS_DIR"
+    let fastHsDir = case mDir of { Just d -> d; Nothing -> "." }
+    (mainMod, mods) <- loadProgram incs fastHsDir target
+    let rmods = renameProgram mods
+        tbl   = buildTables rmods
+        cprog = inferAllGlobals tbl
+        mainId = qualName mainMod "main"
+    when dCore $ do
+      putStrLn (strConcat ["core: ", mainMod, " (", showInt (length rmods), " modules, ", showInt (smSize (cpGlobals cprog)), " globals)"])
+      case lookupGlobalCore cprog mainId of
+        Just ((tvs, ty), e) ->
+          putStrLn (strConcat [mainId, " :: ", if null tvs then "" else strConcat ["forall ", strJoin " " tvs, ". "], showTy ty, "\n", showCoreExp e])
+        Nothing ->
+          putStrLn (strConcat ["(no main defined in ", mainMod, ")"])
+    let fprog = specializeProgram cprog mainMod
+    when dFirst $ putStr (showFProg fprog)
+    let mprog = lowerProgram fprog
+    when dMir $ putStr (showMProg mprog)
+    case checkMirProgram mf mprog of
+      Left err -> die err
+      Right () -> return ()
+    let outArg = case out of { Just p -> p; Nothing -> "a.out" }
+        (llPath, binPath) =
+          if strEndsWith ".ll" outArg
+          then (outArg, dropExt outArg)
+          else (strAppend outArg ".ll", outArg)
+    emitLLVMToFile llPath mprog
+    when (not onlyLL) $ do
+      let rtPath = pathJoin (pathJoin fastHsDir "rt") "fastrt.c"
+          modelArgs =
+            case mPool of
+              Just sz -> if sz >= 2147483648 then ["-mcmodel=medium", "-no-pie"] else []
+              Nothing -> []
+          poolArgs =
+            case mPool of
+              Just sz -> [strConcat ["-DFAST_POOL_SIZE=", showInt sz, "ULL"]]
+              Nothing -> []
+          clangArgs =
+            ["clang", strAppend "-O" (showInt lvl), "-Wno-override-module", "-fno-stack-protector", "-fno-builtin"]
+            ++ modelArgs ++ poolArgs ++ [llPath, rtPath, "-o", binPath]
+      rc <- system clangArgs
+      when (rc /= 0) $
+        die (strConcat ["clang failed with exit code ", showInt rc, ": ", strJoin " " clangArgs])
+
 main :: IO ()
-main = withRegion (512 * 1024 * 1024) $ do
+main = withRegion (3 * 1024 * 1024 * 1024) $ do
   args <- getArgs
-  let Opts incs _ _ _ _ _ dTok dAst dCore _ _ _ tgt = parseArgs args defaultOpts
-  case tgt of
-    Nothing -> die "usage: fhs [-iDIR]... [-o OUT] [-O0|-O1|-O2] [-S] [--max-frame=N] [--pool=BYTES] [--dump-tokens|--dump-ast|--dump-core|--dump-first|--dump-mir] [--selftest-mircheck] FILE.hs|Module"
-    Just path ->
-      if dTok || dAst then do
-        src <- readFile path
-        let toks = applyLayout (lexSource path src)
-        when dTok $ mapM_ (\t -> putStrLn (showToken t)) toks
-        when dAst $ putStrLn (showModuleSummary (parseModule toks))
-      else do
-        mDir <- getEnv "FASTHS_DIR"
-        let fastHsDir = case mDir of { Just d -> d; Nothing -> "." }
-        (mainMod, mods) <- loadProgram incs fastHsDir path
-        let rmods = renameProgram mods
-            tbl   = buildTables rmods
-            cprog = inferAllGlobals tbl
-            mainId = qualName mainMod "main"
-        if dCore then do
-          putStrLn (strConcat ["core: ", mainMod, " (", showInt (length rmods), " modules, ", showInt (smSize (cpGlobals cprog)), " globals)"])
-          case lookupGlobalCore cprog mainId of
-            Just ((tvs, ty), e) ->
-              putStrLn (strConcat [mainId, " :: ", if null tvs then "" else strConcat ["forall ", strJoin " " tvs, ". "], showTy ty, "\n", showCoreExp e])
-            Nothing ->
-              putStrLn (strAppend "(no main defined in " (strAppend mainMod ")"))
-        else
-          putStrLn (strConcat ["inferred ", showInt (smSize (cpGlobals cprog)), " globals for ", mainMod])
+  let opts@(Opts _ _ _ _ _ _ _ _ _ _ _ selfTest tgt) = parseArgs args defaultOpts
+  if selfTest
+    then selfTestMirCheck
+    else case tgt of
+      Nothing     -> die usage
+      Just target -> compilePipeline opts target

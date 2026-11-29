@@ -3,7 +3,7 @@ set -u
 
 FHS="${FHS:-../bin/fhs}"
 FASTHS_DIR="${FASTHS_DIR:-..}"
-RT_C="${RT_C:-$FASTHS_DIR/fastrt/fastrt.c}"
+RT_C="${RT_C:-$FASTHS_DIR/rt/fastrt.c}"
 export FASTHS_DIR
 
 TMPDIR_RUN="$(mktemp -d)"
