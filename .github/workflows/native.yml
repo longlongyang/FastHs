@@ -22,3 +22,12 @@ jobs:
         run: |
           $env:CLANG = "$env:ProgramFiles\LLVM\bin\clang.exe"
           .\bootstrap\build.ps1 -Check -Test
+      - name: Measure standard native workloads against C
+        shell: bash
+        env:
+          RUNS: 3
+          GHC: ''
+          BENCH_OUT: bench/native-results.md
+        run: |
+          python bench/run.py
+          cat "$BENCH_OUT" >> "$GITHUB_STEP_SUMMARY"

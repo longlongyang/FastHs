@@ -3,6 +3,7 @@
 param([switch]$Check, [switch]$Test)
 
 $ErrorActionPreference = 'Stop'
+$previousFastHsDir = $env:FASTHS_DIR
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     $clang = if ($env:CLANG) { $env:CLANG } else { 'clang' }
@@ -37,4 +38,7 @@ try {
         & python tests/run.py
         if ($LASTEXITCODE -ne 0) { throw "Test suite exited with $LASTEXITCODE" }
     }
-} finally { Pop-Location }
+} finally {
+    $env:FASTHS_DIR = $previousFastHsDir
+    Pop-Location
+}

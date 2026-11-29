@@ -41,7 +41,7 @@ test: bin/fhs
 	ulimit -s unlimited 2>/dev/null || true; cd tests && FHS=../bin/fhs FASTHS_DIR=.. RT_C=../rt/fastrt.c sh run.sh
 
 bench: bin/fhs
-	ulimit -s unlimited 2>/dev/null || true; bash bench/run.sh
+	python3 bench/run.py
 
 update-seed: bin/fhs
 	@mkdir -p build bootstrap
