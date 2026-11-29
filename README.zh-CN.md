@@ -1,59 +1,96 @@
 [English](README.md) | **简体中文**
 
-> **声明**：本文档提供中英双语版本，**以中文版为准**；若英文与中文表述存在差异，以中文版为准。
+> **说明：** 本文档以中文版为准；若中英文版本存在差异，以中文版为准。
 
 # FastHs
 
-**FastHs** 是一个**严格求值、无通用堆分配（无 `malloc`/无追踪 GC）**的 Haskell 方言原生编译器，生成 LLVM IR 并链接极简零分配 C 运行库以产出高性能本机可执行文件。
+**FastHs** 是一门**严格求值、无通用堆分配（no-`malloc`）、无追踪 GC（no-GC）**的 Haskell 方言及其**完全自举（self-hosted）**原生编译器。它将源代码经由带类型与存储信息的中间表示（MIR）编译为 LLVM IR，并通过 `clang` 生成原生可执行文件。
 
-## 核心特性
+FastHs 保留了类型推导、代数数据类型（ADT）、模式匹配、泛型以及可静态特化的高阶函数与捕获局部 lambda；同时在编译期消除所有闭包，并使用显式 LIFO 静态池区域（`withRegion`）管理所有动态对象，且在关闭优化（`-O0`）时仍强制执行完整的静态安全检查（MirCheck R1–R10）。
 
-- **严格求值（Call-by-Value）**：实参、`let`/`where` 绑定与 `case` 审查表达式均严格求值；`&&`/`||` 在双参直接调用时短路。
-- **编译期闭包消除与单态化**：局部 lambda 与可静态特化的高阶函数在编译期将捕获变量展平为普通参数，不产生堆上闭包对象；非法逃逸（闭包存入数据、无限特化）直接编译报错。
-- **显式存储与栈帧安全检查（MIR + MirCheck）**：引入带类型与存储类（`reg`/`slot`/`param_val`/`param_ref`）的结构化 MIR，并在 `-O0` 与 `-O2` 下均强制执行静态校验（类型、只读参数、确定性初始化、控制流完备、无聚合别名、栈帧容量上限、引用不逃逸）。
-- **零通用堆分配与无追踪 GC**：生成程序及其运行库不依赖 `malloc`/`free`/`mmap` 或任何追踪式 GC。
+## 快速开始
 
-## 编译管线
-
-```mermaid
-flowchart LR
-    Src["FastHs 源码 (.hs)"] --> Frontend["解析与类型检查"]
-    Frontend --> Core["Core + 单态化 + 闭包消除"]
-    Core --> MIR["MIR + 标量尾递归循环化"]
-    MIR --> Check["MirCheck 静态安全校验"]
-    Check --> LLVM["LLVM 18 IR (.ll)"]
-    LLVM --> Native["clang + 零分配运行库 -> 本机程序"]
-```
-
-## 当前状态
-
-- **Stage0（基于 MicroHs 引导）**：已跑通端到端编译与 29 项自动化测试（归档于 `stage0/` 与 git tag `stage0-microhs`）。
-- **Stage1（自举进行中）**：正在扩展方言 v0.2（显式 Region 递归数据、字符串、列表、文件与进程 IO）并编写自举编译器以移除对 MicroHs 的依赖。
-
-## 基准性能摘要（Stage0）
-
-测试环境：Intel Core i7-9750H，Clang 18.1.3，取 3 次运行最小墙钟时间与最大常驻内存（RSS）。详见 [性能基准](docs/BENCHMARKS.zh-CN.md)。
-
-| 基准测试 | 输入规模 | FastHs -O2 (ms / RSS) | MicroHs (ms / RSS) | C clang -O2 (ms / RSS) | 相对 MicroHs 加速比 |
-|---|---:|---:|---:|---:|---:|
-| `fib`（朴素递归） | `32` | 9.50 ms / 1252 KB | 1222.00 ms / 789560 KB | 9.96 ms / 1700 KB | **128.6x** |
-| `loop`（标量尾递归累加） | `5000000` | 8.05 ms / 1252 KB | 2649.63 ms / 789620 KB | 8.38 ms / 1700 KB | **329.1x** |
-| `adt`（Collatz + ADT + 泛型高阶函数） | `50000` | 18.79 ms / 1252 KB | 1794.17 ms / 789508 KB | 7.41 ms / 1700 KB | **95.5x** |
-
-## 快速开始（Stage0）
-
-当前快照保留于 `stage0/`，在已有 MicroHs 检出目录内覆盖 `stage0/` 文件后执行：
+仅需 `clang`（18+）、`gzip` 与 POSIX `make`（**不依赖 GHC，也不再依赖 MicroHs**）：
 
 ```sh
-make bin/mhs && make -f Makefile.fasths bin/fhs
-FASTHS_DIR=$PWD bin/fhs -O2 fasttests/ok/lambda.hs -o /tmp/lam && echo 5 | /tmp/lam
-make -f Makefile.fasths fasttest
+git clone https://github.com/longlong921/FastHs.git
+cd FastHs
+make                  # 从 bootstrap/fhs.ll.gz 构建 bin/fhs0，再自举编译 bin/fhs
+make bootstrap-check  # 验证 stage2 与 stage3 的 LLVM IR 逐字节一致（不动点）
+make test             # 运行全部 60 项测试（含 -O0/-O2、错误拒绝、运行时陷阱与无分配检查）
+```
+
+### Hello World 示例
+
+创建 `hello.hs`：
+
+```haskell
+module Hello where
+
+fib :: Int -> Int
+fib 0 = 0
+fib 1 = 1
+fib n = fib (n - 1) + fib (n - 2)
+
+main :: IO ()
+main = withRegion (1024 * 1024) $ do
+  putStrLn (strAppend "fib 20 = " (showInt (fib 20)))
+```
+
+编译并运行：
+
+```sh
+FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
+./hello
 ```
 
 ## 文档导航
 
-- [性能基准（中文）](docs/BENCHMARKS.zh-CN.md) | [Benchmarks (English)](docs/BENCHMARKS.md)
+| 文档 | 中文（权威版） | English |
+|---|---|---|
+| 项目总览 | [README.zh-CN.md](README.zh-CN.md) | [README.md](README.md) |
+| 语言规范（方言 v0.2） | [docs/LANGUAGE.zh-CN.md](docs/LANGUAGE.zh-CN.md) | [docs/LANGUAGE.md](docs/LANGUAGE.md) |
+| 编译器与运行时设计 | [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) | [docs/DESIGN.md](docs/DESIGN.md) |
+| 自举流程与不动点 | [docs/BOOTSTRAP.zh-CN.md](docs/BOOTSTRAP.zh-CN.md) | [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) |
+| 性能基准测试 | [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
 
-## 许可证
+## 性能对比摘要
 
-本项目采用 [Apache License 2.0](LICENSE)，参见 [NOTICE](NOTICE)。
+测试环境：Intel Core i7-9750H @ 2.60GHz、Ubuntu clang 18.1.3、Linux x86-64（3 次取最小墙钟时间 / 最大 RSS；本机未安装 GHC；详见 [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md)）。
+
+### 运行速度
+
+| 基准 | 输入 | FastHs `-O2` (ms / RSS) | FastHs `-O0` (ms / RSS) | MicroHs (ms / RSS) | C `clang -O2` (ms / RSS) | 相对 MicroHs 加速 | 相对 C `-O2` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fib` | `32` | 9.52 ms / 1388 KB | 23.18 ms / 1388 KB | 1204.30 ms / 789624 KB | 9.33 ms / 1700 KB | **126.5x** | 1.02x |
+| `loop` | `5000000` | 9.76 ms / 1388 KB | 55.00 ms / 1388 KB | 2618.77 ms / 789544 KB | 8.43 ms / 1700 KB | **268.3x** | 1.16x |
+| `adt` | `50000` | 18.75 ms / 1388 KB | 116.86 ms / 1388 KB | 1777.11 ms / 789620 KB | 7.21 ms / 1700 KB | **94.8x** | 2.60x |
+| `lists` | `50000` | 35.03 ms / 6580 KB | 114.90 ms / 6580 KB | 1072.20 ms / 789576 KB | 18.27 ms / 5284 KB | **30.6x** | 1.92x |
+
+### 编译速度
+
+| 目标 | 编译器 | 编译耗时 |
+|---|---|---:|
+| `bench/fasths/adt.hs` | FastHs 自举版（`bin/fhs -O2`） | **360.0 ms** |
+| `bench/fasths/adt.hs` | FastHs stage0（MicroHs 宿主，`-O2`） | 1134.1 ms |
+| `bench/haskell/adt.hs` | MicroHs（`mhs` + `cc -O3`） | 28467.1 ms |
+| `src/Main.hs`（17 模块，`-S`） | FastHs 自举版（`bin/fhs -O1 -S`） | **1060.3 ms** |
+| `src/Main.hs`（17 模块，`-S`） | FastHs stage0（MicroHs 宿主，`-O1 -S`） | 47889.9 ms |
+
+## 项目状态与无分配保证
+
+- **完全自举**：17 个模块（`src/Main.hs` + `src/Fhs/*.hs`）由 FastHs 自身编译，stage2 与 stage3 输出的 9.0 MB LLVM IR 逐字节一致，且仓库已移除 MicroHs 与 stage0 依赖（历史快照保留在 Git 标签 `stage0-microhs`）。
+- **无通用堆分配 / 无追踪 GC**：`tests/run.sh` 通过 `nm` 校验生成的原生二进制与 `rt/fastrt.c` 不包含 `malloc`/`calloc`/`realloc`/`free`/`mmap`/`sbrk`/stdio/GC 符号；自举编译器 `bin/fhs` 自身同样仅依赖原始 POSIX 系统调用。
+- **测试覆盖**：`make test` 共 **60 项测试全部通过**（MirCheck 7/7 自检、18 个功能测试的 `-O0`/`-O2`、11 个编译期拒绝测试、5 个运行时陷阱测试的 `-O0`/`-O2`、2 项无分配符号校验）。
+
+## 已知限制
+
+- 不支持类型类（`class`/`instance`）、记录语法（record）、浮点数、`deriving`（`deriving ()` 除外）、列表推导式与无限列表区间（编译期直接报错拒绝）。
+- 局部 `let`/`where` 绑定保持单态（不支持局部多态，需提升到顶层）；递归局部绑定仅限函数。
+- 多分支深度模式匹配生成的 `$fail` 连接点回退调用不会被转换为尾调用循环，深度递归时建议在运行环境设置 `ulimit -s unlimited`（`Makefile` 已自动处理）。
+- 编译器自身构建默认保留 4 GiB 静态虚拟 `.bss` 池（按需缺页，自编译实际峰值 RSS 约 1.0 GiB），并在池大小 ≥ 2 GiB 时自动传递 `-mcmodel=medium -no-pie`。
+- 当前仅面向 Linux x86-64 + `clang` 工具链。
+
+## 许可证与致谢
+
+采用 Apache-2.0 许可证，详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。FastHs 最初的 stage0 原型基于 [augustss/MicroHs](https://github.com/augustss/MicroHs) 开发，特此致谢。

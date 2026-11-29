@@ -1,59 +1,96 @@
 **English** | [简体中文](README.zh-CN.md)
 
-> **Note**: This documentation is available in English and Chinese. **The Chinese version is authoritative; if the versions differ, the Chinese version prevails.**
+> **Note:** The Chinese version is authoritative; if the versions differ, the Chinese version prevails.
 
 # FastHs
 
-**FastHs** is a native compiler for a **strict, no-general-heap-allocation (no `malloc`, no tracing GC)** Haskell dialect. It compiles source code through a typed MIR with static safety verification into LLVM IR and links against a minimal zero-allocation C runtime.
+**FastHs** is a **strict, no-general-heap-allocation (no-`malloc`), no-tracing-GC** Haskell dialect and its **fully self-hosted** native compiler. It compiles source code through a typed, storage-annotated intermediate representation (MIR) to LLVM IR and links native executables with `clang`.
 
-## Key Features
+FastHs retains type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO static-pool regions (`withRegion`), and full static safety verification (MirCheck R1–R10) runs unconditionally even at `-O0`.
 
-- **Strict Evaluation (Call-by-Value)**: Arguments, `let`/`where` bindings, and `case` scrutinees are evaluated strictly; `&&`/`||` short-circuit when applied directly to two syntactic arguments.
-- **Compile-Time Closure Elimination & Monomorphization**: Captured variables of local lambdas and statically specializable higher-order functions are flattened into ordinary parameters with no heap closures; illegal escapes (closures stored in data, unbounded specialization) are rejected at compile time.
-- **Explicit Storage & Stack Safety Verification (MIR + MirCheck)**: Structured MIR carries explicit types and storage classes (`reg`/`slot`/`param_val`/`param_ref`), and static verification (types, read-only parameters, definite initialization, control-flow completeness, aggregate non-aliasing, stack frame capacity limits, and non-escaping references) is enforced at both `-O0` and `-O2`.
-- **Zero General Heap Allocation & No Tracing GC**: Generated executables and their runtime do not call `malloc`/`free`/`mmap` or use any tracing garbage collector.
+## Quick Start
 
-## Compilation Pipeline
-
-```mermaid
-flowchart LR
-    Src["FastHs Source (.hs)"] --> Frontend["Parse & Type Check"]
-    Frontend --> Core["Core + Monomorphization + Closure Elimination"]
-    Core --> MIR["MIR + Scalar Tail-Recursion Loop Lowering"]
-    MIR --> Check["MirCheck Static Safety Verifier"]
-    Check --> LLVM["LLVM 18 IR (.ll)"]
-    LLVM --> Native["clang + Zero-Alloc Runtime -> Native Binary"]
-```
-
-## Current Status
-
-- **Stage0 (MicroHs-bootstrapped)**: End-to-end compilation and 29 automated tests passing (archived in `stage0/` and git tag `stage0-microhs`).
-- **Stage1 (Self-hosting in progress)**: Extending the dialect to v0.2 (explicit region-backed recursive data, strings, lists, file/process I/O) and implementing the self-hosted compiler to remove the dependency on MicroHs.
-
-## Benchmark Summary (Stage0)
-
-Environment: Intel Core i7-9750H, Clang 18.1.3, minimum wall time and maximum RSS across 3 runs. See [Benchmarks](docs/BENCHMARKS.md) for details.
-
-| Benchmark | Input | FastHs -O2 (ms / RSS) | MicroHs (ms / RSS) | C clang -O2 (ms / RSS) | Speedup vs MicroHs |
-|---|---:|---:|---:|---:|---:|
-| `fib` (naive recursion) | `32` | 9.50 ms / 1252 KB | 1222.00 ms / 789560 KB | 9.96 ms / 1700 KB | **128.6x** |
-| `loop` (scalar tail-rec sum) | `5000000` | 8.05 ms / 1252 KB | 2649.63 ms / 789620 KB | 8.38 ms / 1700 KB | **329.1x** |
-| `adt` (Collatz + ADT + generic HOF) | `50000` | 18.79 ms / 1252 KB | 1794.17 ms / 789508 KB | 7.41 ms / 1700 KB | **95.5x** |
-
-## Quick Start (Stage0)
-
-The stage0 snapshot is preserved in `stage0/`. Inside a MicroHs checkout with `stage0/` overlaid:
+Only `clang` (18+), `gzip`, and POSIX `make` are required (**no GHC and no MicroHs required**):
 
 ```sh
-make bin/mhs && make -f Makefile.fasths bin/fhs
-FASTHS_DIR=$PWD bin/fhs -O2 fasttests/ok/lambda.hs -o /tmp/lam && echo 5 | /tmp/lam
-make -f Makefile.fasths fasttest
+git clone https://github.com/longlong921/FastHs.git
+cd FastHs
+make                  # builds bin/fhs0 from bootstrap/fhs.ll.gz, then self-compiles bin/fhs
+make bootstrap-check  # verifies byte-identical fixpoint between stage2, stage3, and seed
+make test             # runs all 60 tests (-O0/-O2, compile rejections, runtime traps, no-alloc checks)
 ```
 
-## Documentation
+### Hello World Example
 
-- [Benchmarks (English)](docs/BENCHMARKS.md) | [性能基准（中文）](docs/BENCHMARKS.zh-CN.md)
+Create `hello.hs`:
 
-## License
+```haskell
+module Hello where
 
-Licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE).
+fib :: Int -> Int
+fib 0 = 0
+fib 1 = 1
+fib n = fib (n - 1) + fib (n - 2)
+
+main :: IO ()
+main = withRegion (1024 * 1024) $ do
+  putStrLn (strAppend "fib 20 = " (showInt (fib 20)))
+```
+
+Compile and run:
+
+```sh
+FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
+./hello
+```
+
+## Documentation Index
+
+| Document | English (Default) | 简体中文 (Authoritative) |
+|---|---|---|
+| Project Overview | [README.md](README.md) | [README.zh-CN.md](README.zh-CN.md) |
+| Language Reference (Dialect v0.2) | [docs/LANGUAGE.md](docs/LANGUAGE.md) | [docs/LANGUAGE.zh-CN.md](docs/LANGUAGE.zh-CN.md) |
+| Compiler & Runtime Design | [docs/DESIGN.md](docs/DESIGN.md) | [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) |
+| Self-Hosting & Bootstrap Fixpoint | [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) | [docs/BOOTSTRAP.zh-CN.md](docs/BOOTSTRAP.zh-CN.md) |
+| Benchmarks | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) |
+
+## Benchmark Summary
+
+Environment: Intel Core i7-9750H @ 2.60GHz, Ubuntu clang 18.1.3, Linux x86-64 (min wall time / max RSS over 3 runs; GHC is not installed on this machine; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+
+### Runtime Performance
+
+| Benchmark | Input | FastHs `-O2` (ms / RSS) | FastHs `-O0` (ms / RSS) | MicroHs (ms / RSS) | C `clang -O2` (ms / RSS) | Speedup vs MicroHs | Ratio vs C `-O2` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `fib` | `32` | 9.52 ms / 1388 KB | 23.18 ms / 1388 KB | 1204.30 ms / 789624 KB | 9.33 ms / 1700 KB | **126.5x** | 1.02x |
+| `loop` | `5000000` | 9.76 ms / 1388 KB | 55.00 ms / 1388 KB | 2618.77 ms / 789544 KB | 8.43 ms / 1700 KB | **268.3x** | 1.16x |
+| `adt` | `50000` | 18.75 ms / 1388 KB | 116.86 ms / 1388 KB | 1777.11 ms / 789620 KB | 7.21 ms / 1700 KB | **94.8x** | 2.60x |
+| `lists` | `50000` | 35.03 ms / 6580 KB | 114.90 ms / 6580 KB | 1072.20 ms / 789576 KB | 18.27 ms / 5284 KB | **30.6x** | 1.92x |
+
+### Compile Speed
+
+| Target | Compiler | Compile Time |
+|---|---|---:|
+| `bench/fasths/adt.hs` | FastHs self-hosted (`bin/fhs -O2`) | **360.0 ms** |
+| `bench/fasths/adt.hs` | FastHs stage0 (MicroHs-hosted, `-O2`) | 1134.1 ms |
+| `bench/haskell/adt.hs` | MicroHs (`mhs` + `cc -O3`) | 28467.1 ms |
+| `src/Main.hs` (17 modules, `-S`) | FastHs self-hosted (`bin/fhs -O1 -S`) | **1060.3 ms** |
+| `src/Main.hs` (17 modules, `-S`) | FastHs stage0 (MicroHs-hosted, `-O1 -S`) | 47889.9 ms |
+
+## Status & No-Allocation Guarantee
+
+- **Fully self-hosted**: All 17 compiler modules (`src/Main.hs` + `src/Fhs/*.hs`) are compiled by FastHs itself; stage2 and stage3 emit byte-identical 9.0 MB LLVM IR. MicroHs and stage0 have been removed from the working tree (the stage0 snapshot is preserved under Git tag `stage0-microhs`).
+- **No general heap allocation / no tracing GC**: `tests/run.sh` verifies via `nm` that neither generated binaries nor `rt/fastrt.c` reference `malloc`/`calloc`/`realloc`/`free`/`mmap`/`sbrk`/stdio/GC symbols; the self-hosted `bin/fhs` binary itself only links raw POSIX syscalls.
+- **Test suite**: `make test` passes **60/60 tests** (MirCheck 7/7 self-test, 18 `ok/` programs at `-O0` and `-O2`, 11 `err/` compile-time rejections, 5 `rt/` runtime traps at `-O0` and `-O2`, and 2 no-alloc symbol checks).
+
+## Known Limitations
+
+- Type classes (`class`/`instance`), record syntax, floating-point literals, `deriving` (other than `deriving ()`), list comprehensions, and infinite list ranges are not supported and are explicitly rejected at compile time.
+- Local `let`/`where` bindings are monomorphic (polymorphic helpers must be lifted to top level); recursive local bindings must be functions.
+- Join-point fall-through calls (`$fail`) generated for multi-row nested pattern matches are normal calls rather than loops; setting `ulimit -s unlimited` is recommended for deep recursion (handled automatically by `Makefile`).
+- The self-hosted compiler defaults to a 4 GiB virtual `.bss` pool (demand-paged; peak RSS during self-compilation is ~1.0 GiB) and automatically passes `-mcmodel=medium -no-pie` when `--pool` ≥ 2 GiB.
+- Currently targets Linux x86-64 with `clang`.
+
+## License & Acknowledgments
+
+Licensed under Apache-2.0; see [LICENSE](LICENSE) and [NOTICE](NOTICE). The initial stage0 prototype of FastHs was built atop [augustss/MicroHs](https://github.com/augustss/MicroHs).

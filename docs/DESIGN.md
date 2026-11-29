@@ -1,0 +1,73 @@
+**English** | [简体中文](DESIGN.zh-CN.md)
+
+> **Note:** The Chinese version is authoritative; if the versions differ, the Chinese version prevails.
+
+# FastHs Compiler & Runtime Design
+
+## 1. Compilation Pipeline
+
+The self-hosted FastHs compiler consists of `src/Main.hs` and 16 modules under `src/Fhs/`:
+
+```mermaid
+flowchart LR
+    Src["Source (.hs)"] --> Lex["Lexer + Layout"]
+    Lex --> Parse["Parser (AST)"]
+    Parse --> Load["Loader (Topo Order)"]
+    Load --> Ren["Rename (Scope & Fixity)"]
+    Ren --> Des["Desugar (Match/SCC)"]
+    Des --> Inf["Infer (SCC HM)"]
+    Inf --> Spec["Spec (Closure Elim)"]
+    Spec --> Mir["Mir (Storage & Loops)"]
+    Mir --> Chk["MirCheck (R1-R10)"]
+    Chk --> LL["LLVM (Streaming .ll)"]
+    LL --> Clang["clang + rt/fastrt.c"]
+    Clang --> Bin["Native Executable"]
+```
+
+Stage responsibilities:
+
+1. **Lexer & Layout (`Fhs.Lexer`, `Fhs.Layout`)**: maps character literals to `Int`, rejects floating-point literals, and applies Haskell 2010 indentation layout (with bracket-depth isolation, `DoAndIfThenElse`, and `let`/`where` block closing).
+2. **Parser (`Fhs.Syntax`, `Fhs.Parser`)**: recursive-descent parser keeping operator chains flat for fixity resolution; rejects type classes, records, list comprehensions, and infinite ranges upfront.
+3. **Loader & Renamer (`Fhs.Loader`, `Fhs.Rename`)**: topologically loads modules, injects `FastPrelude`, resolves expression/pattern operator precedence via shunting-yard, and distinguishes local vs. canonical qualified global names.
+4. **Desugaring (`Fhs.Desugar`)**:
+   - Lowers `do`, operator sections, guards, lists, and tuples into Core AST;
+   - Computes Kosaraju SCCs (`stronglyConnCompInt`) to mark recursive boxed `data` types and split local `let`/`where` bindings (rejecting recursive non-function values);
+   - Implements sequential pattern-match compilation with **join-point sharing**: when a row has > 1 failure points and the fall-through exceeds 40 AST nodes, emits `let $fail = \($u :: ()) -> tail`, reducing multi-row nested pattern compilation from exponential to linear while keeping small fall-throughs inline so simple self-tail-recursive loops remain `SLoop`s.
+5. **Type Inference (`Fhs.Types`, `Fhs.Infer`)**: performs SCC-ordered Hindley-Milner type inference and generalization for top-level bindings (allowing omitted top-level signatures) while keeping local bindings monomorphic.
+6. **Static Closure Elimination & Monomorphization (`Fhs.Spec`)**:
+   - Tracks compile-time values `Val = VAtom Atom | VClo Clo` in direct style (zero nested recursive CPS closures) with `StrMap`-indexed memoization;
+   - Lifts local lambdas and recursive lambda groups (`LamGroup`) to top-level first-order functions with captured variables flattened into ordinary parameters;
+   - Syntactically flattens `FastPrelude.$` and special-cases `FastPrelude.withRegion` so region bodies evaluate with `inRegion = True`;
+   - Enforces closure-escape rejection, region allocation contexts, region-free return/Ref checks, and specialization bounds (5000 per head, 1,000,000 total, shape/type depth 30).
+7. **Storage-Annotated MIR (`Fhs.Mir`)**: explicitly annotates 4 storage classes (`SReg`, `SSlot`, `SParamVal`, `SParamRef`) and lowers scalar-parameter self-tail-recursive functions to `SLoop`/`SContinue`.
+8. **MIR Safety Verifier (`Fhs.MirCheck`)**: unconditionally enforces rules R1–R10 at both `-O0` and `-O2`, failing compilation on any violation (verified by built-in `--selftest-mircheck` 7/7 negative suite).
+9. **Streaming LLVM IR Emitter (`Fhs.LLVM`)**: streams instructions function-by-function directly to the output file descriptor (`hPutStrLn`) without concatenating the whole module in memory; deterministic counters and `StrMap` + insertion-order lists guarantee byte-identical bootstrap fixpoints.
+
+## 2. MIR Safety Rules (R1–R10)
+
+| Rule | Description |
+|---|---|
+| **R1** | All variable/operand types are valid and match scalar vs. aggregate storage classes. |
+| **R2** | Writing to parameters (`SParamVal`/`SParamRef`) is forbidden. |
+| **R3** | Path-sensitive initialization check: every variable must be assigned on all paths before any read. |
+| **R4** | Every path must terminate with `SReturn`, `STrap`, `SPanic`, `SExit`, `SContinue`, or `SLoop`; no fall-through or statements after terminators. |
+| **R5** | Unboxed aggregate destination writes (`SSet`) must not alias any RHS operand. |
+| **R6** | Total local stack frame bytes per function must not exceed `--max-frame` (default 65536 bytes). |
+| **R7** | `RPrim`, `RCall`, `RCon`, `RField`, and `RTag` argument types, arities, tags, and return types must match. |
+| **R8** | Region allocations (`RAlloc`, allocating primitives, calls to `inRegion` functions) are allowed only inside an active region. |
+| **R9** | `SRegion` result type must be region-free; `SReturn`/`SContinue` are forbidden inside `SRegion`; all inner locals go out of scope upon exiting `SRegion`, leaving only the destination variable live. |
+| **R10** | `Ref` creation, read, and write element types must be region-free, preventing dangling references. |
+
+## 3. Regions, ABI & Zero-Heap Runtime
+
+- **Static Pool & LIFO Regions (`rt/fastrt.c`)**:
+  - All dynamic allocations come from `static uint8_t fast_pool[FAST_POOL_SIZE]` in `.bss` (default 1 GiB, configurable via `--pool=BYTES`; the driver automatically adds `-mcmodel=medium -no-pie` when pool ≥ 2 GiB). Untouched virtual pages consume no physical RSS.
+  - Region stack supports up to 256 nested frames with 8-byte aligned bump allocation and O(1) watermark reset on `region_exit`; capacity exhaustion traps deterministically with exit code 1.
+- **Data Layout & ABI**:
+  - `Int` -> `i64`, `Bool` -> `i1`, `()`/`World` -> `i8`, `Str` -> `{ ptr, i64 }`, `MBox`/`MRef` -> `ptr`, unboxed ADTs -> `%Ln = type { i64, ... }` (leading constructor tag).
+  - Across the C runtime boundary, `Str` is passed as separate `(ptr, i64)` arguments and returned via a caller-supplied `FastStr *out` pointer to avoid platform struct-ABI discrepancies.
+  - Unboxed aggregate arguments are borrowed read-only via `ptr`; unboxed aggregate returns write into a hidden first parameter `ptr %out`.
+- **No-Allocation Safety Argument**:
+  - `rt/fastrt.c` includes neither `<stdlib.h>` nor `<stdio.h>` and uses no heap allocator; `nm -u fastrt.o` exposes only 11 low-level POSIX symbols (`write`, `read`, `open`, `close`, `lseek`, `_exit`, `fork`, `execve`, `waitpid`, `environ`, `__errno_location`).
+  - Emitted LLVM IR may only declare `@fast_rt_*` and `@llvm.*`; `tests/run.sh` additionally checks final executables via `nm -D` to confirm zero `malloc`/`free`/`mmap`/`sbrk`/C++ `operator new` symbols.
+  - Because closures are eliminated in `Spec`, region lifetime/escape is enforced in both `Spec` and `MirCheck`, and `MirCheck` runs unconditionally even at `-O0`, safety holds regardless of optimization level.

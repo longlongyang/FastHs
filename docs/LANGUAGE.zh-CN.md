@@ -1,0 +1,80 @@
+[English](LANGUAGE.md) | **简体中文**
+
+> **说明：** 本文档以中文版为准；若中英文版本存在差异，以中文版为准。
+
+# FastHs 语言规范（方言 v0.2）
+
+FastHs 是一门**严格求值（strict / call-by-value）、无通用堆分配、无追踪 GC** 的 Haskell 风格函数式语言。所有不满足静态无分配与区域安全约束的特性都会在编译期明确拒绝，绝不隐式退回堆分配或 GC。
+
+## 1. 支持的语言特性
+
+### 基础类型与字面量
+
+- `Int`：64 位有符号整数（二补码），支持十进制与 `0x...` 十六进制字面量。除法 `quot`/`rem` 在除零或 `INT64_MIN `quot` (-1)` 时触发确定性运行时陷阱。
+- `Bool`：`False`、`True`；`&&` 与 `||` 为短路求值。
+- `Char`：类型别名 `type Char = Int`，字符字面量 `'a'`、`'\n'`、`'\\'`、`'\x41'` 等在词法阶段直接映射为整数编码。
+- `Str`：不可变字节切片 `{ ptr, i64 }`，带边界检查；字符串字面量存放在只读常量段。
+- 单位与元组：`()` 以及任意元数 `(a, b, ...)`（非装箱栈/寄存器值类型）。
+
+### 代数数据类型与递归装箱
+
+- 支持 `data`、`newtype` 与 `type` 类型别名，支持参数多态。
+- 编译器通过对所有 `data` 声明的类型依赖图计算强连通分量（SCC）自动判断装箱性：
+  - **非递归 ADT**（如 `Maybe a`、`Either a b`、`Ordering`、元组）：采用栈/寄存器值表示（`MData`），可在区域外自由构造与返回。
+  - **递归/互递归 ADT**（如 `[a]`、`StrMap v`、`IntMap v`、AST）：自动标记为装箱类型（`MBox`）。无参构造子（如 `[]`、`Nothing`-like 递归空节点）使用静态常量单元（`RConstCell`），无需区域；带参构造子在当前活动区域内通过 bump 分配（`RAlloc`）。
+- 列表语法：`[]`、`(:)`、`[e1, e2, ...]`、有限区间 `[a..b]` 与 `[a,b..c]`。
+
+### 函数、高阶函数与闭包消除
+
+- 顶层函数支持多方程、守卫（`| cond = rhs`）、`where` 子句、中缀优先级声明（`infix`/`infixl`/`infixr`）以及 Hindley-Milner 顶层类型推导（可省略顶层类型签名，按 SCC 自动泛化）。
+- 支持高阶函数与捕获运行时参数的局部 lambda（`\x -> ...`）及局部递归函数（`let`/`where`）。
+- 所有闭包在编译期通过静态特化（`Spec`）消除：捕获变量转为普通参数，不产生任何堆闭包对象。允许普通函数调用与递归，不要求全部内联；纯标量参数的自尾递归函数自动降级为 MIR 循环（`SLoop`/`SContinue`）。
+- 支持表达式与模式上的类型注解 `(e :: T)`、操作符节 `(1 +)`、`(+ 1)`、`do` 语法糖、`if/then/else`、`case ... of`、as-模式 `xs@(y:ys)` 与字面量模式。
+
+### 显式区域（`withRegion`）与可变单元（`Ref a`）
+
+- `withRegion :: Int -> IO a -> IO a` 从静态 `.bss` 池按 LIFO 栈规则划出一块指定字节容量的区域，离开时 O(1) 整体回收。支持最多 256 层嵌套，超出容量触发确定性运行时陷阱 `region capacity exceeded`。
+- 静态逃逸检查：
+  - 任何区域分配（装箱构造子、`strAppend`/`showInt`/`readFile`/`newRef` 等）必须在活动区域内进行；
+  - `withRegion` 的返回值类型必须是**区域无关（region-free）**类型（`Int`、`Bool`、`()` 或仅含区域无关字段的非装箱 ADT），禁止将 `Str`、装箱 ADT 或 `Ref` 逃逸出区域；
+  - 区域内定义的局部变量离开区域后立即失效。
+- `Ref a`：区域内分配的可变引用（`newRef` / `readRef` / `writeRef`），元素类型 `a` 必须为区域无关类型（静态规则 R10 强制检查），彻底杜绝悬空指针。
+
+### 模块与标准库 `FastPrelude`
+
+- 每个模块默认隐式导入 `FastPrelude`（除非显式写 `import qualified Prelude()`）。
+- 不存在标准 Haskell `Prelude`；导入其他形式的 `Prelude` 将编译报错。
+
+## 2. 明确拒绝的特性与报错信息
+
+以下特性在词法、语法、核心降级、静态特化或 MIR 验证阶段明确拒绝（无论 `-O0` 还是 `-O2`）：
+
+| 不支持的特性 | 报错信息（子串） | 对应测试 |
+|---|---|---|
+| 类型类（`class`/`instance`/`=>`） | `type classes are not supported` | `tests/err/class.hs` |
+| 记录语法（`data P = P { x :: Int }`、构造/更新/模式） | `record syntax is not supported` | `tests/err/record.hs` |
+| 浮点数字面量（`3.14`、`1e5`） | `floating-point literals are not supported` | `tests/err/float.hs` |
+| 列表推导式（`[x | x <- xs]`） | `list comprehensions are not supported` | `tests/err/list_comprehension.hs` |
+| 无限列表区间（`[1..]`、`[1,2..]`） | `infinite list ranges are not supported` | 语法解析器 |
+| `deriving`（非空列表） | `deriving is not supported` | 语法解析器 |
+| `foreign` / `default` 声明 | `foreign declarations are not supported` / `default declarations are not supported` | 语法解析器 |
+| 惰性模式（`~p`） / 字符串字面量模式 | `irrefutable patterns (~) are not supported` / `string literal patterns are not supported` | 语法解析器 |
+| 顶层模式绑定 / 局部多态绑定 | `top-level pattern bindings are not supported` / `type inference failed (polymorphic local bindings are not supported; move them to top level)` | `tests/core/type_err.hs` |
+| 递归非函数局部值绑定 | `recursive value bindings are not supported` | Desugar |
+| 函数值逃逸到 ADT 或元组 | `escapes into data` | `tests/err/escape_data.hs`、`escape_tuple.hs` |
+| 递归导致闭包/类型无限增长 | `unbounded specialization` | `tests/err/escape_grow.hs` |
+| 区域外分配（装箱构造子/字符串/Ref） | `allocation outside of any region` | `tests/err/alloc_outside.hs` |
+| 区域指针/装箱值/字符串逃逸出 `withRegion` | `escapes region` | `tests/err/region_escape.hs` |
+| `Ref` 存放含区域引用的值 | `Ref contents must be region-free` | `tests/err/ref_boxed.hs` |
+| 单函数栈帧超过 `--max-frame` 上限 | `exceeds the stack frame limit` | `tests/err/frame.hs` |
+| 导入标准 `Prelude` | `FastHs has no standard Prelude; use FastPrelude` | Loader |
+
+## 3. `FastPrelude` API 概览
+
+`lib/FastPrelude.hs` 提供零 GC 的核心标准库（完整 API 已由 `tests/ok/prelude_api.hs` 覆盖验证）：
+
+- **算术、位运算与比较**：`+`、`-`、`*`、`quot`、`rem`、`negate`、`abs`、`min`、`max`、`==`、`/=`、`<`、`<=`、`>`、`>=`、`andI`、`orI`、`xorI`、`shlI`、`shrI`
+- **布尔与组合子**：`&&`、`||`、`not`、`otherwise`、`id`、`const`、`.`、`flip`、`$`、`fst`、`snd`、`Maybe`、`Either`、`Ordering`
+- **字符与字符串**：`ord`、`chr`、`isDigit`、`isUpper`、`isLower`、`isAlpha`、`isAlphaNum`、`isSpace`、`strLen`、`strAt`、`strSlice`、`strEq`、`strCmp`、`strAppend`、`showInt`、`strFromChars`、`strToChars`、`strConcat`、`strNull`
+- **尾递归列表库**：`reverse`、`map`、`filter`、`foldl`、`foldr`、`length`、`++`、`concat`、`concatMap`、`zip`、`zipWith`、`unzip`、`null`、`head`、`tail`、`last`、`init`、`take`、`drop`、`splitAt`、`span`、`takeWhile`、`dropWhile`、`replicate`、`sum`、`and`、`or`、`any`、`all`、`elemBy`、`lookupBy`、`enumFromTo`、`enumFromThenTo`
+- **I/O、文件、进程与区域**：`>>=`、`>>`、`return`、`mapM_`、`forM_`、`when`、`unless`、`printInt`、`readInt`、`putInt`、`putStr`、`putStrLn`、`ePutStr`、`ePutStrLn`、`putChar`、`openOut`、`hPutStr`、`hPutStrLn`、`hPutInt`、`hClose`、`fileExists`、`readFile`、`getArgs`、`getEnv`、`system`、`exitWith`、`panic`、`withRegion`、`newRef`、`readRef`、`writeRef`

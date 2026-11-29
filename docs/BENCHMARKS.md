@@ -1,45 +1,52 @@
 **English** | [简体中文](BENCHMARKS.zh-CN.md)
 
-> **Note**: This documentation is available in English and Chinese. **The Chinese version is authoritative; if the versions differ, the Chinese version prevails.**
+> **Note:** The Chinese version is authoritative; if the versions differ, the Chinese version prevails.
 
 # FastHs Benchmarks
 
-## Environment
+## 1. Environment & Methodology
 
-- **CPU**: Intel(R) Core(TM) i7-9750H CPU @ 2.60GHz
-- **C / LLVM Compiler**: Ubuntu clang version 18.1.3 (1ubuntu1)
-- **Compared Systems**:
-  - **FastHs `-O2` / `-O0`**: Compiled to LLVM IR and linked via `clang` with the minimal zero-allocation runtime
-  - **MicroHs**: Compiled via `bin/mhs` to a native combinator binary (built with `cc -O3`)
-  - **C (`clang -O2`)**: Reference C implementation of the same algorithm
-  - (Note: GHC is not installed on this machine and is therefore not included.)
-- **Methodology**: Every benchmark reads its input size $N$ from `stdin` to prevent constant folding. All outputs are verified byte-identical before timing. Each binary is run 3 times, recording the minimum wall-clock time and maximum RSS.
+- **CPU**: Intel(R) Core(TM) i7-9750H @ 2.60GHz (6 cores / 12 threads)
+- **OS / Arch**: Linux x86-64
+- **C / LLVM Toolchain**: Ubuntu clang version 18.1.3
+- **Compared Implementations**:
+  - **Self-hosted FastHs** (`bin/fhs` at `-O2` and `-O0`)
+  - **MicroHs** (measured prior to deletion, rev `4f06537c`, native executable via `mhs` + `cc -O3`)
+  - **Reference C** (`clang -O2`)
+  - **GHC**: not installed on this machine, so no GHC numbers are reported.
+- **Methodology**: 3 runs per benchmark taking min wall time (`date +%s%N`) and max peak RSS (`/usr/bin/time -f %M`, KB); outputs cross-checked via `diff -u` across all implementations. See [bench/run.sh](../bench/run.sh).
 
-## Benchmark Descriptions
+## 2. Runtime Performance
 
-1. `fib` (`N = 32`): Naive recursive Fibonacci `fib 32`, measuring function call overhead.
-2. `loop` (`N = 5000000`): Tail-recursive sum of `acc + (i \`rem\` 7) * i`, measuring scalar arithmetic and self-tail-recursion loop lowering.
-3. `adt` (`M = 50000`): Maximum Collatz length for $1..M$ using a fixed-size ADT `data Step = Step Int Int` and generic higher-order function `iterateUntil :: (a -> Bool) -> (a -> a) -> a -> a`, measuring monomorphization, closure elimination, and value-semantic ADT performance.
+| Benchmark | Description | Input | FastHs `-O2` (ms / RSS) | FastHs `-O0` (ms / RSS) | MicroHs (ms / RSS) | C `clang -O2` (ms / RSS) | Speedup vs MicroHs | Ratio vs C `-O2` |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `fib` | Recursive Fibonacci | `32` | **9.52 ms** / 1388 KB | 23.18 ms / 1388 KB | 1204.30 ms / 789624 KB | 9.33 ms / 1700 KB | **126.5x** | 1.02x |
+| `loop` | Tail-recursive integer sum loop | `5000000` | **9.76 ms** / 1388 KB | 55.00 ms / 1388 KB | 2618.77 ms / 789544 KB | 8.43 ms / 1700 KB | **268.3x** | 1.16x |
+| `adt` | Collatz + unboxed ADT `Step` + HOF `iterateUntil` | `50000` | **18.75 ms** / 1388 KB | 116.86 ms / 1388 KB | 1777.11 ms / 789620 KB | 7.21 ms / 1700 KB | **94.8x** | 2.60x |
+| `lists` | 40 region-reused rounds of `[1..n]` → `map` → `filter` → `reverse` → `sum` (~216 MB total alloc) | `50000` | **35.03 ms** / 6580 KB | 114.90 ms / 6580 KB | 1072.20 ms / 789576 KB | 18.27 ms / 5284 KB | **30.6x** | 1.92x |
 
-## Runtime Performance & Memory (Stage0)
+### Analysis
 
-| Benchmark | Input | FastHs -O2 (ms / RSS) | FastHs -O0 (ms / RSS) | MicroHs (ms / RSS) | C clang -O2 (ms / RSS) | Speedup vs MicroHs | Ratio vs C -O2 |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `fib` | `32` | 9.50 ms / 1252 KB | 58.80 ms / 1252 KB | 1222.00 ms / 789560 KB | 9.96 ms / 1700 KB | **128.6x** | 0.95x |
-| `loop` | `5000000` | 8.05 ms / 1252 KB | 88.62 ms / 1252 KB | 2649.63 ms / 789620 KB | 8.38 ms / 1700 KB | **329.1x** | 0.96x |
-| `adt` | `50000` | 18.79 ms / 1252 KB | 182.64 ms / 1380 KB | 1794.17 ms / 789508 KB | 7.41 ms / 1700 KB | **95.5x** | 2.54x |
+- **vs. MicroHs**: FastHs `-O2` delivers **30.6x – 268.3x** runtime speedup while cutting peak RSS by **120x – 570x** (1.35 MB – 6.4 MB vs. ~771 MB for MicroHs).
+- **vs. C `-O2`**: Scalar recursion (`fib`) and tail-recursive loops (`loop`) nearly match hand-written C (1.02x – 1.16x). The `lists` pipeline is 1.92x compared to an equivalent static-arena linked list in C (mainly due to the 8-byte constructor tag per cons cell and extra `reverse` passes). `adt` is 2.60x (unboxed struct return via hidden `ptr %out` across non-inlined HOFs).
+- **Region reuse**: Each `lists` round allocates ~5.4 MB across 40 rounds (~216 MB total) inside a reused 16 MB `withRegion`, keeping peak RSS at **6.4 MB**.
 
-## Compile Time (`adt.hs`)
+## 3. Compile Time (Stage0 vs. Self-Hosted)
 
-| Compiler | Compile Time |
-|---|---:|
-| FastHs stage0 (hosted on MicroHs, `-O2`) | 589.4 ms |
-| MicroHs (`bin/mhs`, uncached standard library + runtime) | 28467.5 ms |
+| Target | Compiler | Compile Time | Speedup |
+|---|---|---:|---|
+| `bench/fasths/adt.hs` | **FastHs self-hosted (`bin/fhs -O2`)** | **360.0 ms** | **3.15x** vs stage0 / **79.1x** vs MicroHs |
+| `bench/fasths/adt.hs` | FastHs stage0 (MicroHs-hosted, `-O2`) | 1134.1 ms | 25.1x vs MicroHs |
+| `bench/haskell/adt.hs` | MicroHs (`mhs` + `cc -O3`) | 28467.1 ms | 1.0x |
+| `src/Main.hs` (17 modules, `-S`) | **FastHs self-hosted (`bin/fhs -O1 -S`)** | **1060.3 ms** | **45.2x** vs stage0 |
+| `src/Main.hs` (17 modules, `-S`) | FastHs stage0 (MicroHs-hosted, `-O1 -S`) | 47889.9 ms | 1.0x |
 
-## Analysis
+Compiling all 17 modules of FastHs itself (`src/Main.hs` -> 9.0 MB LLVM IR) drops from 47.9 s on MicroHs-hosted stage0 to **1.06 s** on self-hosted `bin/fhs` — a **45.2x** compile-speed speedup.
 
-- **95x–329x faster than MicroHs**: Bypassing combinator graph reduction yields two orders of magnitude speedup across recursion, tight loops, and ADT/HOF workloads.
-- **>600x lower RSS**: MicroHs reserves ~789 MB for its heap runtime, while FastHs uses ~1.25 MB RSS (even smaller than the stdio-linked C binaries at ~1.70 MB).
-- **Compared to C `-O2`**: `fib` (0.95x) and `loop` (0.96x) match C `-O2`; `adt` (2.54x) is slower than C because `iterateUntil` passes an aggregate `Step` parameter (not yet lowered to a tail loop) and keeps inline `quot`/`rem` zero-division guards.
+## 4. Reproducing
 
-To reproduce: run `./bench/run.sh` (sources in `bench/`).
+```sh
+make bench
+```
+
+After MicroHs is removed, `bench/run.sh` automatically omits the MicroHs column and benchmarks FastHs (`-O2`/`-O0`) against C `-O2` plus self-compile timing.
