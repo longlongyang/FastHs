@@ -6,7 +6,7 @@
 
 ## 1. 自举架构与种子文件
 
-FastHs 已实现**完全自举**。仓库中的确定性 LLVM IR 种子文件 `bootstrap/fhs.ll.gz` 由 stage2 的不动点产物经 `gzip -9 -n` 压缩生成，大小为 1.32 MiB。从种子构建编译器仅需 `clang`、`gzip` 与 `make`。
+FastHs 已实现**完全自举**。仓库中的确定性 LLVM IR 种子文件 `bootstrap/fhs.ll.gz` 由 stage2 的不动点产物经 `gzip -9 -n` 压缩生成，大小为 1.33 MiB。四个原生目标共用这一份种子。
 
 三阶段自举流程：
 
@@ -21,37 +21,20 @@ flowchart LR
 
 ## 2. 构建与验证命令
 
-```sh
-# 1. 从种子构建 bin/fhs0，再用 bin/fhs0 自举编译 bin/fhs
-make
+Linux 和 macOS 使用 `make` 构建，`make bootstrap-check test` 验证不动点并运行测试。Windows x64 在 PowerShell 中运行以下命令。省略 `-Check -Test` 可只构建编译器。
 
-# 2. 不动点校验：用 bin/fhs 再次编译自身，逐字节比对 stage2、stage3 与种子
-make bootstrap-check
-
-# 3. 使用自举后的 bin/fhs 运行完整测试套件
-make test
-
-# 4. 运行基准测试（在无 MicroHs 环境下对比 FastHs 与 C -O2）
-make bench
-
-# 5. 清理构建产物
-make clean
+```powershell
+.\bootstrap\build.ps1 -Check -Test
 ```
 
-> **栈深度提示**：由于多分支嵌套模式匹配的连接点回退调用为普通函数调用而非循环，运行编译器时建议启用 `ulimit -s unlimited`（`Makefile` 配方已自动设置）。
+所有平台均从仓库根目录以相同的相对路径编译 `src/Main.hs`，并以二进制模式写入 LLVM IR。`CLANG` 可指定工具链的可执行文件，`FASTHS_DIR` 在使用编译器时指向含有 `lib/` 和 `rt/` 的目录。[平台工具链](../README.zh-CN.md#快速开始)
 
-## 3. 实测不动点证据
+## 3. 不动点
 
-在 Linux x86-64（Intel Core i7-9750H，clang 18.1.3）上验证了种子及两轮自编译的结果。
-
-- Stage2 生成 `10.55 MiB` 的 stage3 LLVM IR 用时 `1.45 s`（用户态 `0.78 s`，系统态 `0.64 s`），峰值 RSS 为 `1,278,352 KiB`。
-- 编译并链接 stage2 的 `bin/fhs` 用时 `15.06 s`，生成的原生可执行文件大小为 `920 KiB`。
-- **逐字节比对结果**：`cmp bin/fhs.ll build/fhs-stage3.ll` 与 `gzip -dc bootstrap/fhs.ll.gz | cmp - bin/fhs.ll` 均以退出码 0 通过。
-- **不动点 SHA-256**：
+Linux x86-64、Windows x64、macOS arm64 和 macOS x86-64 均将解压后的种子、`bin/fhs.ll` 和 `build/fhs-stage3.ll` 逐字节比对。三份文件各为 11,124,295 字节，SHA-256 均为
 
 ```text
-6c16eab886ed3728c3c253711122e9fe4c002976b7073284525cbcf0f71998a4  bin/fhs.ll
-6c16eab886ed3728c3c253711122e9fe4c002976b7073284525cbcf0f71998a4  build/fhs-stage3.ll
+ba19ff7584b767a8cfdaf8bdc73150ea99b77bcc594daf8a59f67af2ee4d2d17
 ```
 
 ## 4. 修改源码后更新种子（`update-seed`）

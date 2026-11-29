@@ -105,7 +105,7 @@ main = withRegion 4096 $ do
 
 ### 显式区域（`withRegion`）与可变单元（`Ref a`）
 
-- `withRegion :: Int -> IO a -> IO a` 从静态 `.bss` 池按 LIFO 栈规则划出一块指定字节容量的区域，离开时 O(1) 整体回收。支持最多 256 层嵌套，超出容量触发确定性运行时陷阱 `region capacity exceeded`。
+- `withRegion :: Int -> IO a -> IO a` 从定容池按 LIFO 栈规则划出一块指定字节容量的区域，离开时 O(1) 整体回收。支持最多 256 层嵌套，超出容量触发确定性运行时陷阱 `region capacity exceeded`。
 - 静态逃逸检查：
   - 任何区域分配（装箱构造子、`strAppend`/`showInt`/`readFile`/`newRef` 等）必须在活动区域内进行；
   - `withRegion` 可以返回**区域无关（region-free）**类型，包括 `Int`、`Float`、`Double`、`Bool`、`()` 和仅含区域无关字段的非装箱 ADT。
@@ -148,3 +148,5 @@ main = withRegion 4096 $ do
 - **字符与字符串**：`ord`、`chr`、`isDigit`、`isUpper`、`isLower`、`isAlpha`、`isAlphaNum`、`isSpace`、`strLen`、`strAt`、`strSlice`、`strEq`、`strCmp`、`strAppend`、`showInt`、`strFromChars`、`strToChars`、`strConcat`、`strNull`
 - **尾递归列表库**：`reverse`、`map`、`filter`、`foldl`、`foldr`、`length`、`++`、`concat`、`concatMap`、`zip`、`zipWith`、`unzip`、`null`、`head`、`tail`、`last`、`init`、`take`、`drop`、`splitAt`、`span`、`takeWhile`、`dropWhile`、`replicate`、`sum`、`and`、`or`、`any`、`all`、`elemBy`、`lookupBy`、`enumFromTo`、`enumFromThenTo`
 - **I/O、文件、进程与区域**：`>>=`、`>>`、`return`、`mapM_`、`forM_`、`when`、`unless`、`printInt`、`readInt`、`putInt`、`putStr`、`putStrLn`、`ePutStr`、`ePutStrLn`、`putChar`、`openOut`、`hPutStr`、`hPutStrLn`、`hPutInt`、`hClose`、`fileExists`、`readFile`、`getArgs`、`getEnv`、`system`、`exitWith`、`panic`、`withRegion`、`newRef`、`readRef`、`writeRef`
+
+`system [program, arg1, ...]` 直接运行可执行文件，并返回子进程的退出码。每个 `Str` 对应一个参数，空串、空格、引号和反斜杠均可传递。Windows 的文件路径、命令行和环境变量使用 UTF-8 与系统的 UTF-16 接口转换。文件中的字节和换行按原样读写。

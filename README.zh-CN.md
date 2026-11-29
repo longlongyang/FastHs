@@ -6,7 +6,7 @@
 
 **FastHs** 是一门**严格求值、无通用堆分配（no-`malloc`）、无追踪 GC（no-GC）**的 Haskell 方言及其**完全自举（self-hosted）**原生编译器。它将源代码经由带类型与存储信息的中间表示（MIR）编译为 LLVM IR，并通过 `clang` 生成原生可执行文件。
 
-FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型、可静态特化的高阶函数与捕获局部变量的 lambda。所有闭包都在编译期消除，动态对象由显式 LIFO 静态池区域（`withRegion`）管理，在 `-O0` 下也会执行完整的静态安全检查（MirCheck R1–R10）。
+FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型、可静态特化的高阶函数与捕获局部变量的 lambda。所有闭包都在编译期消除，动态对象由显式 LIFO 区域（`withRegion`）管理，在 `-O0` 下也会执行完整的静态安全检查（MirCheck R1–R10）。
 
 用 `class` 声明单参数类型类，用 `instance` 为具体类型实现方法。编译器只为从 `main` 可达的方法生成特化代码。[类型类示例](docs/LANGUAGE.zh-CN.md#单参数类型类)
 
@@ -16,15 +16,31 @@ FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型�
 
 ## 快速开始
 
-仅需 `clang`（18+）、`gzip` 与 POSIX `make`（**不依赖 GHC，也不再依赖 MicroHs**）：
+| 平台 | 构建工具 |
+|---|---|
+| Linux x86-64 | Clang 18+、GNU Make、gzip |
+| macOS（Apple Silicon 或 Intel） | Xcode 命令行工具（`xcode-select --install`）、Make、gzip |
+| Windows x64 | 目标为 `x86_64-pc-windows-msvc` 的 LLVM `clang.exe`、Visual Studio C++ 生成工具和 Windows SDK |
+
+测试与性能基准使用 Python 3.9 或更新版本。在仓库根目录执行相应命令。
+
+**Linux 和 macOS**
 
 ```sh
 git clone https://github.com/longlong921/FastHs.git
 cd FastHs
-make                  # 从 bootstrap/fhs.ll.gz 构建 bin/fhs0，再自举编译 bin/fhs
-make bootstrap-check  # 验证 stage2 与 stage3 的 LLVM IR 逐字节一致（不动点）
-make test             # 运行完整测试套件
+make bootstrap-check test
 ```
+
+**Windows PowerShell**
+
+```powershell
+git clone https://github.com/longlong921/FastHs.git
+cd FastHs
+.\bootstrap\build.ps1 -Check -Test
+```
+
+只构建编译器时执行 `make` 或 `.\bootstrap\build.ps1`。若 `clang` 未在 `PATH` 中，可将 `CLANG` 设为其可执行文件的路径。
 
 ### Hello World 示例
 
@@ -50,6 +66,14 @@ FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
 ./hello
 ```
 
+Windows PowerShell
+
+```powershell
+$env:FASTHS_DIR = $PWD.Path
+.\bin\fhs.exe -O2 hello.hs -o hello
+.\hello.exe
+```
+
 ## 文档导航
 
 | 文档 | 中文（权威版） | English |
@@ -60,45 +84,30 @@ FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
 | 自举流程与不动点 | [docs/BOOTSTRAP.zh-CN.md](docs/BOOTSTRAP.zh-CN.md) | [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) |
 | 性能基准测试 | [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
 
-## 性能对比摘要
+## 性能实测
 
-测试环境：Intel Core i7-9750H @ 2.60GHz、Ubuntu clang 18.1.3、GHC 9.12.4（Nix 安装）、Linux x86-64（详见 [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md)）。
+2026-11-29 在 Linux x86-64（WSL2，Core i7-9750H）上测试了 `8f39a65`。下表为重负载整进程耗时，三种编译器均使用 `-O2`，每项运行三次取最快值。
 
-### 运行速度（标准负载）
+| 基准 | 输入 | FastHs (ms) | GHC (ms) | C (ms) | GHC / FastHs |
+|---|---:|---:|---:|---:|---:|
+| fib | 38 | 106.76 | 273.03 | 115.15 | 2.56x |
+| loop | 100000000 | 104.31 | 682.02 | 105.68 | 6.54x |
+| adt | 500000 | 196.46 | 224.18 | 54.91 | 1.14x |
+| lists | 100000 | 81.32 | 52.92 | 32.82 | 0.65x |
 
-| 基准 | 输入 | FastHs `-O2` (ms / RSS) | GHC 9.12 `-O2` (ms / RSS) | MicroHs (ms / RSS) | C `clang -O2` (ms / RSS) | 相对 GHC `-O2` | 相对 MicroHs | 相对 C `-O2` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `fib` | `32` | **9.48 ms** / 1388 KB | 21.13 ms / 5584 KB | 1204.30 ms / 789624 KB | 9.23 ms / 1700 KB | **2.23x** | **127.0x** | 1.03x |
-| `loop` | `5000000` | **8.72 ms** / 1388 KB | 40.74 ms / 5696 KB | 2618.77 ms / 789544 KB | 8.70 ms / 1700 KB | **4.67x** | **300.3x** | 1.00x |
-| `adt` | `50000` | **19.92 ms** / 1388 KB | 26.91 ms / 9724 KB | 1777.11 ms / 789620 KB | 7.97 ms / 1700 KB | **1.35x** | **89.2x** | 2.50x |
-| `lists` | `50000` | 35.60 ms / **6580 KB** | **26.66 ms** / 11420 KB | 1072.20 ms / 789576 KB | 17.69 ms / 5284 KB | **0.75x** | **30.1x** | 2.01x |
-
-> 重负载稳态对比（排除启动开销）：`fib 38` **2.23x**、`loop 100000000` **5.98x**、`adt 500000` **1.20x**、`lists 100000` **0.69x**（相对 GHC 9.12 `-O2`）；产物体积 **27–31 KB** vs GHC **1.3 MB**。
-
-### 编译速度
-
-| 目标 | 编译器 | 编译耗时 |
-|---|---|---:|
-| `bench/fasths/adt.hs` | FastHs 自举版（`bin/fhs -O2`） | **383.8 ms** |
-| `bench/haskell/adt.hs` | GHC 9.12.4（`ghc -O2`） | 640.7 ms |
-| `bench/fasths/adt.hs` | FastHs stage0（MicroHs 宿主，`-O2`） | 1134.1 ms |
-| `bench/haskell/adt.hs` | MicroHs（`mhs` + `cc -O3`） | 28467.1 ms |
-| `src/Main.hs`（17 模块，`-S`） | FastHs 自举版（`bin/fhs -O1 -S`） | **1060.3 ms** |
-| `src/Main.hs`（17 模块，`-S`） | FastHs stage0（MicroHs 宿主，`-O1 -S`） | 47889.9 ms |
+列表测试中 GHC 用时更短，FastHs 的峰值 RSS 为 11,880 KiB，GHC 为 14,384 KiB。标准组的 ADT 小程序编译耗时为 FastHs 541.7 ms、GHC 633.8 ms。四个平台的本机数据、标准组和复现命令见[性能基准](docs/BENCHMARKS.zh-CN.md)。
 
 ## 项目状态与无分配保证
 
 - FastHs **编译自身的所有模块**（`src/Main.hs` 和 `src/Fhs/*.hs`），stage2 与 stage3 输出的 LLVM IR 逐字节一致。stage0 的历史快照保留在 Git 标签 `stage0-microhs`。
-- **无通用堆分配 / 无追踪 GC**：`tests/run.sh` 通过 `nm` 校验生成的原生二进制与 `rt/fastrt.c` 不包含 `malloc`/`calloc`/`realloc`/`free`/`mmap`/`sbrk`/stdio/GC 符号；自举编译器 `bin/fhs` 自身同样仅依赖原始 POSIX 系统调用。
+- 所有 FastHs 动态对象均由定容区域池管理。测试分别检查 ELF、Mach-O 和 PE 的外部符号，并校验整数程序已剔除浮点运行时函数。[运行时设计](docs/DESIGN.zh-CN.md)
 - **测试套件**（`make test`）覆盖 MirCheck 自检、`-O0` 和 `-O2` 下的程序执行、编译期诊断、运行时陷阱、无分配符号校验，以及 LLVM IR 中实际生成的方法。
 
 ## 已知限制
 
 - 记录语法（record）、列表推导式与无限列表区间会在编译期报错。
 - 局部 `let`/`where` 绑定保持单态（不支持局部多态，需提升到顶层）；递归局部绑定仅限函数。
-- 多分支深度模式匹配生成的 `$fail` 连接点回退调用不会被转换为尾调用循环，深度递归时建议在运行环境设置 `ulimit -s unlimited`（`Makefile` 已自动处理）。
-- 编译器自身构建默认保留 4 GiB 静态虚拟 `.bss` 池（按需缺页，自编译实测峰值 RSS 约 1.22 GiB），并在池大小 ≥ 2 GiB 时自动传递 `-mcmodel=medium -no-pie`。
-- 当前仅面向 Linux x86-64 + `clang` 工具链。
+- 深层嵌套模式匹配的回退调用会消耗原生栈。Linux 的构建与测试会提高栈限制，macOS 和 Windows 链接的可执行文件预留 256 MiB 主线程栈。
 
 ## 许可证与致谢
 

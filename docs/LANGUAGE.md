@@ -105,7 +105,7 @@ A `newtype` with a nonempty deriving clause has its own type and instances and u
 
 ### Explicit Regions (`withRegion`) & Mutable Cells (`Ref a`)
 
-- `withRegion :: Int -> IO a -> IO a` carves a LIFO region of the requested byte capacity from the static `.bss` pool and reclaims it in O(1) on exit (up to 256 nested regions; exceeding capacity triggers deterministic trap `region capacity exceeded`).
+- `withRegion :: Int -> IO a -> IO a` carves a LIFO region of the requested byte capacity from the fixed-capacity pool and reclaims it in O(1) on exit (up to 256 nested regions; exceeding capacity triggers deterministic trap `region capacity exceeded`).
 - Static escape enforcement:
   - Every region allocation (boxed constructors, `strAppend`/`showInt`/`readFile`/`newRef`, etc.) must occur inside an active region;
   - `withRegion` can return **region-free** values including `Int`, `Float`, `Double`, `Bool`, `()`, and unboxed ADTs containing only region-free fields.
@@ -148,3 +148,5 @@ The following features are rejected during lexing, parsing, desugaring, speciali
 - **Characters & strings**: `ord`, `chr`, `isDigit`, `isUpper`, `isLower`, `isAlpha`, `isAlphaNum`, `isSpace`, `strLen`, `strAt`, `strSlice`, `strEq`, `strCmp`, `strAppend`, `showInt`, `strFromChars`, `strToChars`, `strConcat`, `strNull`
 - **Tail-recursive list library**: `reverse`, `map`, `filter`, `foldl`, `foldr`, `length`, `++`, `concat`, `concatMap`, `zip`, `zipWith`, `unzip`, `null`, `head`, `tail`, `last`, `init`, `take`, `drop`, `splitAt`, `span`, `takeWhile`, `dropWhile`, `replicate`, `sum`, `and`, `or`, `any`, `all`, `elemBy`, `lookupBy`, `enumFromTo`, `enumFromThenTo`
 - **I/O, files, processes & regions**: `>>=`, `>>`, `return`, `mapM_`, `forM_`, `when`, `unless`, `printInt`, `readInt`, `putInt`, `putStr`, `putStrLn`, `ePutStr`, `ePutStrLn`, `putChar`, `openOut`, `hPutStr`, `hPutStrLn`, `hPutInt`, `hClose`, `fileExists`, `readFile`, `getArgs`, `getEnv`, `system`, `exitWith`, `panic`, `withRegion`, `newRef`, `readRef`, `writeRef`
+
+`system [program, arg1, ...]` runs an executable directly and returns its exit code. Each `Str` is one argument, including empty strings and arguments containing spaces, quotes or backslashes. On Windows the runtime converts UTF-8 paths, arguments and environment variables at the UTF-16 OS boundary. File contents and line endings are read and written as bytes.

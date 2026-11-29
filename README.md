@@ -6,7 +6,7 @@
 
 **FastHs** is a **strict, no-general-heap-allocation (no-`malloc`), no-tracing-GC** Haskell dialect and its **fully self-hosted** native compiler. It compiles source code through a typed, storage-annotated intermediate representation (MIR) to LLVM IR and links native executables with `clang`.
 
-FastHs supports type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO static-pool regions (`withRegion`), and full static safety verification (MirCheck R1–R10) runs unconditionally even at `-O0`.
+FastHs supports type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO regions (`withRegion`), and full static safety verification (MirCheck R1–R10) runs unconditionally even at `-O0`.
 
 Use `class` to declare a single-parameter type class and `instance` to implement its methods for a type. The compiler specializes only the methods reachable from `main`. [Type class example](docs/LANGUAGE.md#single-parameter-type-classes)
 
@@ -16,15 +16,31 @@ Use `class` to declare a single-parameter type class and `instance` to implement
 
 ## Quick Start
 
-Only `clang` (18+), `gzip`, and POSIX `make` are required (**no GHC and no MicroHs required**):
+| Host | Build tools |
+|---|---|
+| Linux x86-64 | Clang 18+, GNU Make, gzip |
+| macOS on Apple Silicon or Intel | Xcode Command Line Tools (`xcode-select --install`), Make, gzip |
+| Windows x64 | LLVM `clang.exe` targeting `x86_64-pc-windows-msvc`, Visual Studio C++ Build Tools and the Windows SDK |
+
+The test suite and benchmark runner use Python 3.9+. Run these commands from the checkout.
+
+**Linux and macOS**
 
 ```sh
 git clone https://github.com/longlong921/FastHs.git
 cd FastHs
-make                  # builds bin/fhs0 from bootstrap/fhs.ll.gz, then self-compiles bin/fhs
-make bootstrap-check  # verifies byte-identical fixpoint between stage2, stage3, and seed
-make test             # runs the full test suite
+make bootstrap-check test
 ```
+
+**Windows PowerShell**
+
+```powershell
+git clone https://github.com/longlong921/FastHs.git
+cd FastHs
+.\bootstrap\build.ps1 -Check -Test
+```
+
+Building alone takes `make` or `.\bootstrap\build.ps1`. Set `CLANG` to the compiler executable path if it is outside `PATH`.
 
 ### Hello World Example
 
@@ -50,6 +66,14 @@ FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
 ./hello
 ```
 
+Windows PowerShell
+
+```powershell
+$env:FASTHS_DIR = $PWD.Path
+.\bin\fhs.exe -O2 hello.hs -o hello
+.\hello.exe
+```
+
 ## Documentation Index
 
 | Document | English (Default) | 简体中文 (Authoritative) |
@@ -60,45 +84,30 @@ FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
 | Self-Hosting & Bootstrap Fixpoint | [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) | [docs/BOOTSTRAP.zh-CN.md](docs/BOOTSTRAP.zh-CN.md) |
 | Benchmarks | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) |
 
-## Benchmark Summary
+## Measured performance
 
-Environment: Intel Core i7-9750H @ 2.60GHz, Ubuntu clang 18.1.3, GHC 9.12.4 (via Nix), Linux x86-64 (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+The November 29, 2026 run used `8f39a65` on Linux x86-64 (WSL2, Core i7-9750H). These are whole-process times for the heavy workloads, fastest of three runs, all at `-O2`.
 
-### Runtime Performance (Standard Workloads)
+| Benchmark | Input | FastHs (ms) | GHC (ms) | C (ms) | GHC / FastHs |
+|---|---:|---:|---:|---:|---:|
+| fib | 38 | 106.76 | 273.03 | 115.15 | 2.56x |
+| loop | 100000000 | 104.31 | 682.02 | 105.68 | 6.54x |
+| adt | 500000 | 196.46 | 224.18 | 54.91 | 1.14x |
+| lists | 100000 | 81.32 | 52.92 | 32.82 | 0.65x |
 
-| Benchmark | Input | FastHs `-O2` (ms / RSS) | GHC 9.12 `-O2` (ms / RSS) | MicroHs (ms / RSS) | C `clang -O2` (ms / RSS) | vs. GHC `-O2` | vs. MicroHs | vs. C `-O2` |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `fib` | `32` | **9.48 ms** / 1388 KB | 21.13 ms / 5584 KB | 1204.30 ms / 789624 KB | 9.23 ms / 1700 KB | **2.23x** | **127.0x** | 1.03x |
-| `loop` | `5000000` | **8.72 ms** / 1388 KB | 40.74 ms / 5696 KB | 2618.77 ms / 789544 KB | 8.70 ms / 1700 KB | **4.67x** | **300.3x** | 1.00x |
-| `adt` | `50000` | **19.92 ms** / 1388 KB | 26.91 ms / 9724 KB | 1777.11 ms / 789620 KB | 7.97 ms / 1700 KB | **1.35x** | **89.2x** | 2.50x |
-| `lists` | `50000` | 35.60 ms / **6580 KB** | **26.66 ms** / 11420 KB | 1072.20 ms / 789576 KB | 17.69 ms / 5284 KB | **0.75x** | **30.1x** | 2.01x |
-
-> Heavy steady-state workloads (excluding startup overhead): `fib 38` **2.23x**, `loop 100000000` **5.98x**, `adt 500000` **1.20x**, `lists 100000` **0.69x** vs. GHC 9.12 `-O2`; binary size **27–31 KB** vs. GHC **1.3 MB**.
-
-### Compile Speed
-
-| Target | Compiler | Compile Time |
-|---|---|---:|
-| `bench/fasths/adt.hs` | FastHs self-hosted (`bin/fhs -O2`) | **383.8 ms** |
-| `bench/haskell/adt.hs` | GHC 9.12.4 (`ghc -O2`) | 640.7 ms |
-| `bench/fasths/adt.hs` | FastHs stage0 (MicroHs-hosted, `-O2`) | 1134.1 ms |
-| `bench/haskell/adt.hs` | MicroHs (`mhs` + `cc -O3`) | 28467.1 ms |
-| `src/Main.hs` (17 modules, `-S`) | FastHs self-hosted (`bin/fhs -O1 -S`) | **1060.3 ms** |
-| `src/Main.hs` (17 modules, `-S`) | FastHs stage0 (MicroHs-hosted, `-O1 -S`) | 47889.9 ms |
+GHC completed the list workload sooner. Peak RSS was 11,880 KiB for FastHs and 14,384 KiB for GHC. In the standard run, compiling the ADT example took 541.7 ms with FastHs and 633.8 ms with GHC. [Standard workloads, native platform results and reproduction commands](docs/BENCHMARKS.md)
 
 ## Status & No-Allocation Guarantee
 
 - FastHs **compiles all its own modules** (`src/Main.hs` and `src/Fhs/*.hs`). Stage2 and stage3 emit byte-identical LLVM IR. The stage0 snapshot is preserved under Git tag `stage0-microhs`.
-- **No general heap allocation / no tracing GC**: `tests/run.sh` verifies via `nm` that neither generated binaries nor `rt/fastrt.c` reference `malloc`/`calloc`/`realloc`/`free`/`mmap`/`sbrk`/stdio/GC symbols; the self-hosted `bin/fhs` binary itself only links raw POSIX syscalls.
+- FastHs allocates dynamic objects from a fixed-capacity region pool. The suite audits external symbols on ELF, Mach-O and PE and checks that integer programs omit floating-point runtime functions. [Runtime design](docs/DESIGN.md)
 - The **test suite** (`make test`) covers MirCheck, execution at `-O0` and `-O2`, compile-time diagnostics, runtime traps, no-allocation symbol checks, and the method definitions present in emitted LLVM IR.
 
 ## Known Limitations
 
 - Record syntax, list comprehensions, and infinite list ranges are explicitly rejected at compile time.
 - Local `let`/`where` bindings are monomorphic (polymorphic helpers must be lifted to top level); recursive local bindings must be functions.
-- Join-point fall-through calls (`$fail`) generated for multi-row nested pattern matches are normal calls rather than loops; setting `ulimit -s unlimited` is recommended for deep recursion (handled automatically by `Makefile`).
-- The self-hosted compiler defaults to a demand-paged 4 GiB virtual `.bss` pool. Peak RSS during self-compilation was about 1.22 GiB. For pools ≥ 2 GiB the compiler automatically passes `-mcmodel=medium -no-pie`.
-- Currently targets Linux x86-64 with `clang`.
+- Fall-through calls from deeply nested pattern matches consume native stack. The Linux build and tests raise the stack limit. macOS and Windows executables reserve a 256 MiB main-thread stack.
 
 ## License & Acknowledgments
 

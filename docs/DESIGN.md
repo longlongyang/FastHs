@@ -66,7 +66,7 @@ Stage responsibilities:
 ## 3. Regions, ABI & Zero-Heap Runtime
 
 - **Static Pool & LIFO Regions (`rt/fastrt.c`)**:
-  - All dynamic allocations come from `static uint8_t fast_pool[FAST_POOL_SIZE]` in `.bss` (default 1 GiB, configurable via `--pool=BYTES`; the driver automatically adds `-mcmodel=medium -no-pie` when pool ≥ 2 GiB). Untouched virtual pages consume no physical RSS.
+  - Regions share a fixed-capacity pool. Applications default to 1 GiB, configurable with `--pool=BYTES`. The compiler uses 4 GiB. Linux uses `.bss` with the medium code model for x86-64 pools of 2 GiB or more. macOS uses zero-fill storage for smaller pools and reserves larger ones with a single `mmap` on first allocation. Windows reserves the address range with `VirtualAlloc` and commits it in 64 KiB increments as needed.
   - Region stack supports up to 256 nested frames with 8-byte aligned bump allocation and O(1) watermark reset on `region_exit`; capacity exhaustion traps deterministically with exit code 1.
 - **Data Layout & ABI**:
   - `Int` -> `i64`, `Float` -> `float`, `Double` -> `double`, `Bool` -> `i1`, `()`/`World` -> `i8`, `Str` -> `{ ptr, i64 }`, `MBox`/`MRef` -> `ptr`, unboxed ADTs -> `%Ln = type { i64, ... }` (leading constructor tag).
@@ -74,6 +74,6 @@ Stage responsibilities:
   - Unboxed aggregate arguments are borrowed read-only via `ptr`; unboxed aggregate returns write into a hidden first parameter `ptr %out`.
 - **Floating-point text conversion** uses the same decimal parser in the compiler and runtime. It compares decimal digits with exact binary midpoints using a fixed-size stack buffer. Formatting selects the shortest significand that rounds back to the input value. The native linker discards unused conversion and I/O routines.
 - **No-Allocation Safety Argument**:
-  - `rt/fastrt.c` includes neither `<stdlib.h>` nor `<stdio.h>` and uses no heap allocator; `nm -u fastrt.o` exposes only 11 low-level POSIX symbols (`write`, `read`, `open`, `close`, `lseek`, `_exit`, `fork`, `execve`, `waitpid`, `environ`, `__errno_location`).
-  - Emitted LLVM IR may only declare `@fast_rt_*` and `@llvm.*`; `tests/run.sh` additionally checks final executables via `nm -D` to confirm zero `malloc`/`free`/`mmap`/`sbrk`/C++ `operator new` symbols.
+  - POSIX hosts use file descriptors and `fork`/`execve`/`waitpid`. Windows uses binary file descriptors and `CreateProcessW`. It converts each OS argument or environment vector on first access and retains the UTF-8 snapshot for the process lifetime.
+  - LLVM IR declarations are restricted to `@fast_rt_*` and `@llvm.*`. The suite inspects the runtime object's imports, a sample executable's allocator imports, and the removal of unused floating-point functions. On Windows it reads PE imports and the linker map. [Tests](../tests/run.py)
   - Because closures are eliminated in `Spec`, region lifetime/escape is enforced in both `Spec` and `MirCheck`, and `MirCheck` runs unconditionally even at `-O0`, safety holds regardless of optimization level.

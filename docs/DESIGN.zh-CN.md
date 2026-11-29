@@ -66,7 +66,7 @@ flowchart LR
 ## 3. 区域模型、ABI 与零堆运行时
 
 - **静态池与 LIFO 区域（`rt/fastrt.c`）**：
-  - 全部动态分配来自全局 `.bss` 静态数组 `static uint8_t fast_pool[FAST_POOL_SIZE]`（默认 1 GiB，可通过 `--pool=BYTES` 调整；≥ 2 GiB 时编译器自动传递 `-mcmodel=medium -no-pie`）。未触碰的虚拟页不占用物理内存（RSS）。
+  - 区域共享一个定容池。用户程序默认 1 GiB，可用 `--pool=BYTES` 修改，自举编译器使用 4 GiB。Linux 使用 `.bss`，x86-64 在池大小达到 2 GiB 时采用 medium 代码模型。macOS 的小池放入零填充段，达到 2 GiB 时首次分配通过 `mmap` 预留整个池。Windows 用 `VirtualAlloc` 预留地址空间，按 64 KiB 块随用随提交。
   - 区域栈最大深度 256，8 字节对齐 bump 指针分配，`region_exit` O(1) 复位水位线；溢出即输出诊断并以退出码 1 终止。
 - **数据布局与 ABI**：
   - `Int` -> `i64`，`Float` -> `float`，`Double` -> `double`，`Bool` -> `i1`，`()`/`World` -> `i8`，`Str` -> `{ ptr, i64 }`，`MBox`/`MRef` -> `ptr`，非装箱 ADT -> `%Ln = type { i64, ... }`（首个字段为构造子 tag）。
@@ -74,6 +74,6 @@ flowchart LR
   - 非装箱聚合参数通过 `ptr` 只读借用传递，非装箱聚合返回值通过隐藏首参 `ptr %out` 写回调用方栈槽。
 - **浮点数的文本转换**在编译器和运行时共用同一个十进制解析器。解析器用固定大小的栈缓冲区将输入与精确的二进制舍入中点比较。格式化选择能读回原值的最短有效数字，链接器会移除程序未使用的转换与输入输出函数。
 - **无分配安全论证**：
-  - `rt/fastrt.c` 不包含 `<stdlib.h>`/`<stdio.h>`，不使用任何堆分配器；`nm -u fastrt.o` 仅包含 11 个 POSIX 底层符号（`write`、`read`、`open`、`close`、`lseek`、`_exit`、`fork`、`execve`、`waitpid`、`environ`、`__errno_location`）。
-  - 生成的 LLVM IR 仅允许声明 `@fast_rt_*` 与 `@llvm.*`；`tests/run.sh` 同时使用 `nm -D` 验证最终可执行文件不含任何 `malloc`/`free`/`mmap`/`sbrk`/C++ `operator new` 符号。
+  - POSIX 使用文件描述符和 `fork`/`execve`/`waitpid`。Windows 使用二进制文件描述符与 `CreateProcessW`，在首次访问时将系统参数和环境各自转换并保存为进程生命周期内有效的 UTF-8 字符串。
+  - LLVM IR 的外部声明仅允许 `@fast_rt_*` 和 `@llvm.*`。测试通过各平台的符号表检查运行时依赖、示例程序的分配器导入和浮点函数剔除。Windows 读取 PE 导入表和链接映射。[测试](../tests/run.py)
   - 由于闭包在 `Spec` 阶段被完全消除，区域生命周期与逃逸在 `Spec` 和 `MirCheck` 两阶段双重检查，且 `MirCheck` 在 `-O0` 下无条件执行，因此程序在关闭所有优化时同样满足无通用堆分配与内存安全保证。

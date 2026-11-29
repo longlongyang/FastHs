@@ -6,7 +6,7 @@
 
 ## 1. Bootstrap Architecture & Seed
 
-FastHs is **fully self-hosted**. The repository includes a deterministic LLVM IR seed at `bootstrap/fhs.ll.gz` (1.32 MiB after compressing the stage2 fixpoint with `gzip -9 -n`). Building from the seed requires `clang`, `gzip`, and `make`.
+FastHs is **fully self-hosted**. The repository includes a deterministic LLVM IR seed at `bootstrap/fhs.ll.gz` (1.33 MiB after compressing the stage2 fixpoint with `gzip -9 -n`). All four native targets use the same seed.
 
 Three-stage bootstrap pipeline:
 
@@ -19,39 +19,22 @@ flowchart LR
     Seed -.->|"cmp matches seed"| Fhs
 ```
 
-## 2. Build & Verification Commands
+## 2. Build and verify
 
-```sh
-# 1. Build bin/fhs0 from the seed, then self-compile bin/fhs
-make
+On Linux and macOS, `make` builds the compiler and `make bootstrap-check test` verifies the fixpoint and runs the tests. On Windows x64, run the following command in PowerShell. Omit `-Check -Test` to build the compiler alone.
 
-# 2. Fixpoint check: recompile src/Main.hs with bin/fhs and byte-compare stage2, stage3, and seed
-make bootstrap-check
-
-# 3. Run the full test suite using the self-hosted bin/fhs
-make test
-
-# 4. Run benchmarks (compares FastHs vs C -O2 when MicroHs is absent)
-make bench
-
-# 5. Clean build artifacts
-make clean
+```powershell
+.\bootstrap\build.ps1 -Check -Test
 ```
 
-> **Stack depth note**: Because join-point fall-through calls (`$fail`) for multi-row nested pattern matches are normal calls rather than loops, running the compiler with `ulimit -s unlimited` is recommended (`Makefile` sets this automatically).
+Every host compiles `src/Main.hs` from the checkout using the same relative paths and writes the LLVM IR in binary mode. Set `CLANG` to select a compiler executable. When using FastHs outside the checkout, set `FASTHS_DIR` to the directory containing `lib/` and `rt/`. [Platform prerequisites](../README.md#quick-start)
 
-## 3. Verified Fixpoint Evidence
+## 3. Verified fixpoint
 
-The seed and both self-hosted stages were verified on Linux x86-64 (Intel Core i7-9750H, clang 18.1.3).
-
-- Stage2 emitted `10.55 MiB` of stage3 LLVM IR in `1.45 s` (`0.78 s` user, `0.64 s` sys) with a peak RSS of `1,278,352 KiB`.
-- Compiling and linking the stage2 `bin/fhs` took `15.06 s` and produced an `920 KiB` native executable.
-- **Byte-for-byte comparison**: both `cmp bin/fhs.ll build/fhs-stage3.ll` and `gzip -dc bootstrap/fhs.ll.gz | cmp - bin/fhs.ll` exit 0.
-- **Fixpoint SHA-256**:
+Linux x86-64, Windows x64, macOS arm64 and macOS x86-64 compare the decompressed seed, `bin/fhs.ll` and `build/fhs-stage3.ll` byte for byte. Each file is 11,124,295 bytes and has SHA-256
 
 ```text
-6c16eab886ed3728c3c253711122e9fe4c002976b7073284525cbcf0f71998a4  bin/fhs.ll
-6c16eab886ed3728c3c253711122e9fe4c002976b7073284525cbcf0f71998a4  build/fhs-stage3.ll
+ba19ff7584b767a8cfdaf8bdc73150ea99b77bcc594daf8a59f67af2ee4d2d17
 ```
 
 ## 4. Updating the Seed (`update-seed`)
