@@ -256,14 +256,10 @@ lowerExp loopInfo retTy vmap dest fexp cnt =
       emitRhs retTy dest (RCon layIdx tag (map (lowerAtom vmap) args)) cnt
     FCon t _ _ ->
       die (strAppend "internal error: FCon with non-data type " (showMTy t))
-    FAlloc (MBox layIdx) tag args ->
-      emitRhs retTy dest (RAlloc layIdx tag (map (lowerAtom vmap) args)) cnt
-    FAlloc t _ _ ->
-      die (strAppend "internal error: FAlloc with non-boxed type " (showMTy t))
-    FConstCell (MBox layIdx) tag ->
-      emitRhs retTy dest (RConstCell layIdx tag) cnt
-    FConstCell t _ ->
-      die (strAppend "internal error: FConstCell with non-boxed type " (showMTy t))
+    FAlloc ty tag args ->
+      emitRhs retTy dest (RAlloc (boxedLayoutIndex ty) tag (map (lowerAtom vmap) args)) cnt
+    FConstCell ty tag ->
+      emitRhs retTy dest (RConstCell (boxedLayoutIndex ty) tag) cnt
     FRegion cap body ->
       let opCap = lowerAtom vmap cap
       in case dest of

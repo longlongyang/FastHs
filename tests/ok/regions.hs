@@ -1,7 +1,7 @@
 module RegionsTest where
 
--- Each inner region allocates ~4800 bytes (200 list nodes * 24 bytes),
--- repeated 200 times (~960 KB total) inside a single 32 KB outer region.
+-- Each inner region materializes two 200-element arrays. Repeating 200
+-- rounds would exceed the single 32 KiB outer region without reclamation.
 -- Succeeds only because inner regions genuinely reclaim memory on exit.
 oneIter :: Int -> IO Int
 oneIter k = withRegion 24576 $ do

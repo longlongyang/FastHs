@@ -127,10 +127,11 @@ compilePipeline (Opts incs out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir _
       Right () -> return ()
     let outArg = case out of { Just p -> path p; Nothing -> if windows then "a.exe" else "a.out" }
         (llPath, binPath) = outputPaths windows outArg
-    emitLLVMToFile llPath mprog
+    let rtDir = pathJoin fastHsDir "rt"
+    emitLLVMToFile rtDir llPath mprog
     when (not onlyLL) $ do
       cc <- getEnv "CLANG"
-      let rtPath = pathJoin (pathJoin fastHsDir "rt") "fastrt.c"
+      let rtPath = pathJoin rtDir "fastrt.c"
           clang = case cc of { Just c -> c; Nothing -> "clang" }
           poolArgs =
             case mPool of

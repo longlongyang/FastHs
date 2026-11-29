@@ -173,6 +173,7 @@ isSupportedPrim p =
   strEq p "fast.andI" || strEq p "fast.orI" || strEq p "fast.xorI" || strEq p "fast.shlI" || strEq p "fast.shrI" ||
   strEq p "fast.strLen" || strEq p "fast.strAt" || strEq p "fast.strSlice" || strEq p "fast.strEq" || strEq p "fast.strCmp" ||
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" || strEq p "fast.strPoke" || strEq p "fast.strCopy" ||
+  strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listSpan" || strEq p "fast.packedAt" ||
   strEq p "fast.printInt" || strEq p "fast.readInt" ||
   strEq p "fast.putStr" || strEq p "fast.putInt" || strEq p "fast.putChar" || strEq p "fast.flush" ||
   strEq p "fast.openOut" || strEq p "fast.close" || strEq p "fast.fileExists" || strEq p "fast.readFile" ||
@@ -184,6 +185,7 @@ isSupportedPrim p =
 
 isAllocPrim :: Str -> Bool
 isAllocPrim p =
+  strEq p "fast.listSnoc" || strEq p "fast.listReverse" ||
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
   strEq p "fast.readFile"  || strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
 
@@ -282,9 +284,10 @@ mtyOfData loc ty d args st =
          in if null cons then dieLoc dloc (strAppend "unsupported primitive data type: " d)
             else if not (diBoxed di) && isUnitLikeData tbl cons then (MUnit, st)
             else
-              let key = showTy ty
+              let box i = if strEq d tyConList then MList i else MBox i
+                  key = showTy ty
               in case smLookup key (spLayoutMap st) of
-                   Just idx -> (if diBoxed di then MBox idx else MData idx, st)
+                   Just idx -> (if diBoxed di then box idx else MData idx, st)
                    Nothing ->
                      if diBoxed di then
                        if length (spDataStack st) > maxDataDepth
@@ -297,7 +300,7 @@ mtyOfData loc ty d args st =
                              (conLayouts, st2) = buildConLayouts dloc args cons st1
                              SpecState cp2 ls2 lm2 ds2 memo2 hc2 fs2 nf2 nv2 ne2 = st2
                              st3 = SpecState cp2 (replaceAt idx (Layout key conLayouts True) ls2) lm2 (drop 1 ds2) memo2 hc2 fs2 nf2 nv2 ne2
-                         in (MBox idx, st3)
+                         in (box idx, st3)
                      else
                        if elemStr key (spDataStack st) || length (spDataStack st) > maxDataDepth
                        then dieLoc dloc (strConcat ["recursive data type '", d, "' requires boxing"])
@@ -600,6 +603,7 @@ transCaseScrut loc envS a scMTy alts mdef vs st =
             Just d  -> transApp envS d vs st
             Nothing -> (FTrap "pattern match failure", st)
     MData layIdx -> transDataCase envS a layIdx alts mdef vs st
+    MList layIdx -> transDataCase envS a layIdx alts mdef vs st
     MBox  layIdx -> transDataCase envS a layIdx alts mdef vs st
     _ -> dieLoc loc (strAppend "internal error: direct case on non-ADT type " (showMTy scMTy))
 
@@ -807,15 +811,16 @@ callClo inReg loc h vs st =
                                   expectAtom loc (strConcat ["function value escapes into data: constructor '", c, "' field ", showInt idx]) v)
                                (zipIdx vs)
                    (mt, st1) = mtyOf loc (TCon (ciType ci) ts) st
+                   boxed rep =
+                     if null atoms then (FConstCell rep (ciTag ci), st1)
+                     else if inReg then (FAlloc rep (ciTag ci) atoms, st1)
+                     else dieLoc loc "allocation outside of any region (wrap the computation in withRegion)"
                in case mt of
                     MUnit   -> (FAtom AUnit, st1)
                     MData _ -> (FCon mt (ciTag ci) atoms, st1)
-                    MBox _ ->
-                      if null atoms then (FConstCell mt (ciTag ci), st1)
-                      else if not inReg
-                           then dieLoc loc "allocation outside of any region (wrap the computation in withRegion)"
-                           else (FAlloc mt (ciTag ci) atoms, st1)
-                    _ -> dieLoc loc (strAppend "internal error: unexpected MTy for constructor: " (showMTy mt))
+                    MBox _  -> boxed mt
+                    MList _ -> boxed mt
+                    _ -> dieLoc loc (strAppend "internal error: unexpected constructor type " (showMTy mt))
 
     HGlobal _ _  -> callInst inReg h vs st
     HLam _ _ _ _ -> callInst inReg h vs st

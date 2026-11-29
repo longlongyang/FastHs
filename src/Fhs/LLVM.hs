@@ -97,6 +97,7 @@ llTy MBool     = "i1"
 llTy MUnit     = "i8"
 llTy MStr      = "{ ptr, i64 }"
 llTy (MData i) = strAppend "%L" (showInt i)
+llTy (MList _) = "%fast.list"
 llTy (MBox _)  = "ptr"
 llTy (MRef _)  = "ptr"
 
@@ -107,6 +108,7 @@ llZeroVal MBool     = "i1 false"
 llZeroVal MUnit     = "i8 0"
 llZeroVal MStr      = "{ ptr, i64 } zeroinitializer"
 llZeroVal (MData i) = strConcat ["%L", showInt i, " zeroinitializer"]
+llZeroVal (MList _) = "%fast.list zeroinitializer"
 llZeroVal (MBox _)  = "ptr null"
 llZeroVal (MRef _)  = "ptr null"
 
@@ -162,15 +164,17 @@ emitLbl fd lbl = hPutStrLn fd (strAppend lbl ":")
 -- Top-Level Module Emission
 -- =========================================================================
 
-emitLLVMToFile :: Str -> MProg -> IO ()
-emitLLVMToFile path prog = do
+emitLLVMToFile :: Str -> Str -> MProg -> IO ()
+emitLLVMToFile rtDir path prog = do
   fd <- openOut path
-  emitLLVMToFd fd prog
+  emitLLVMToFd rtDir fd prog
   hClose fd
 
-emitLLVMToFd :: Int -> MProg -> IO ()
-emitLLVMToFd fd (MProg layouts funs mainFn) = do
+emitLLVMToFd :: Str -> Int -> MProg -> IO ()
+emitLLVMToFd rtDir fd (MProg layouts funs mainFn) = do
   emitHeader fd
+  when (any (\ly -> case listElement ly of { Just _ -> True; Nothing -> False }) layouts) $
+    readFile (pathJoin rtDir "list.ll") >>= hPutStr fd
   mapM_ (\(i, ly) -> hPutStrLn fd (emitLayoutDef i ly)) (zipIdx layouts)
   hPutStrLn fd ""
   let st0 = EmitState layouts MUnit 0 0 smEmpty [] smEmpty [] smEmpty [] False Nothing
@@ -245,9 +249,9 @@ emitHeader fd =
     ]
 
 emitLayoutDef :: Int -> Layout -> Str
-emitLayoutDef idx (Layout nm cons _) =
+emitLayoutDef idx ly@(Layout nm cons _) =
   let allFields = concatMap snd cons
-      elems = "i64" : map llTy allFields
+      elems = case listElement ly of { Just et -> [llTy et, "%fast.list"]; Nothing -> "i64" : map llTy allFields }
   in strConcat ["%L", showInt idx, " = type { ", strJoin ", " elems, " } ; ", nm]
 
 emitConstCellDef :: [Layout] -> Int -> Int -> Str -> Str
@@ -502,7 +506,47 @@ emitCallArgs fd ops0 st0 =
                _      -> die "internal error: non-variable aggregate call argument"
   in go ops0 st0 []
 
+-- Let LLVM compute the actual ABI stride, including padding in aggregate elements.
+llvmStride :: Str -> Str
+llvmStride ty = strConcat ["ptrtoint (ptr getelementptr (", ty, ", ptr null, i64 1) to i64)"]
+
+listElemTy :: EmitState -> Int -> MTy
+listElemTy st i =
+  case listElement (nth (esLayouts st) i) of
+    Just et -> et
+    Nothing -> die "internal error: invalid list layout"
+
 emitSet :: Int -> MVar -> MRhs -> EmitState -> IO EmitState
+emitSet fd dst@(MVar _ (MList _) _) (RConstCell _ _) st = do
+  emitLn fd (strAppend "store %fast.list zeroinitializer, ptr " (varPtr dst))
+  return st
+emitSet fd dst@(MVar _ (MList i) _) (RAlloc _ _ [x, xs]) st = do
+  let ty = strAppend "%L" (showInt i)
+      (cell, st1) = freshTmp st
+      (tailPtr, st2) = freshTmp st1
+  emitLn fd (strConcat [cell, " = call ptr @fast_rt_alloc(i64 ", llvmStride ty, ")"])
+  st3 <- emitStoreAnyOp fd (operandMTy x) x cell st2
+  emitLn fd (strConcat [tailPtr, " = getelementptr inbounds ", ty, ", ptr ", cell, ", i32 0, i32 1"])
+  st4 <- emitStoreAnyOp fd (operandMTy xs) xs tailPtr st3
+  storeInstr fd dst (strConcat ["insertvalue %fast.list zeroinitializer, ptr ", cell, ", 0"]) st4
+emitSet fd dst (RTag op@(OVar (MVar _ (MList _) _))) st = do
+  (xs, st1) <- loadScalar fd op st
+  let (base, st2) = freshTmp st1
+      (nonempty, st3) = freshTmp st2
+  emitLn fd (strConcat [base, " = extractvalue %fast.list ", xs, ", 0"])
+  emitLn fd (strConcat [nonempty, " = icmp ne ptr ", base, ", null"])
+  storeInstr fd dst (strConcat ["zext i1 ", nonempty, " to i64"]) st3
+emitSet fd dst (RField op@(OVar (MVar _ (MList i) _)) _ field) st = do
+  (xs, st1) <- loadScalar fd op st
+  if field == 0 then do
+    let et = llTy (mvTy dst)
+        (slot, st2) = freshTmp st1
+    emitLn fd (strConcat [slot, " = extractvalue %fast.list ", xs, ", 0"])
+    storeInstr fd dst (strConcat ["load ", et, ", ptr ", slot]) st2
+  else
+    let offset = strConcat ["ptrtoint (ptr getelementptr (%L", showInt i, ", ptr null, i32 0, i32 1) to i64)"]
+        stride = llvmStride (llTy (listElemTy st i))
+    in storeInstr fd dst (strConcat ["call %fast.list @fh_list_tail(%fast.list ", xs, ", i64 ", stride, ", i64 ", offset, ")"]) st1
 emitSet fd dst rhs st =
   case rhs of
     RAtom op -> emitStoreAnyOp fd (mvTy dst) op (varPtr dst) st
@@ -652,6 +696,28 @@ badPrim :: Str -> a
 badPrim p = die (strAppend "internal error: unsupported primitive in LLVM backend: " p)
 
 emitRtPrim :: Int -> MVar -> Str -> [Operand] -> EmitState -> IO EmitState
+emitRtPrim fd dst p [hint, OVar xs, x] st | strEq p "fast.listSnoc" = do
+  (cap, st1) <- loadScalar fd hint st
+  let (slot, st2) = freshTmp st1
+      stride = llvmStride (llTy (operandMTy x))
+  emitLn fd (strConcat [slot, " = call ptr @fh_list_snoc(ptr ", varPtr dst, ", ptr ", varPtr xs, ", i64 ", stride, ", i64 ", cap, ")"])
+  emitStoreAnyOp fd (operandMTy x) x slot st2
+emitRtPrim fd dst p [OVar xs@(MVar _ (MList i) _)] st | strEq p "fast.listReverse" = do
+  let stride = llvmStride (llTy (listElemTy st i))
+  emitLn fd (strConcat ["call void @fast_rt_list_reverse(ptr ", varPtr dst, ", ptr ", varPtr xs, ", i64 ", stride, ")"])
+  return st
+emitRtPrim fd dst p [xs, i] st | strEq p "fast.packedAt" = do
+  (view, st1) <- loadScalar fd xs st
+  (index, st2) <- loadScalar fd i st1
+  let et = llTy (mvTy dst)
+      (slot, st3) = freshTmp st2
+  emitLn fd (strConcat [slot, " = call ptr @fh_packed_at(%fast.list ", view, ", i64 ", index, ", i64 ", llvmStride et, ")"])
+  storeInstr fd dst (strConcat ["load ", et, ", ptr ", slot]) st3
+emitRtPrim fd dst p [xs] st | strEq p "fast.listSpan" = do
+  (view, st1) <- loadScalar fd xs st
+  let (span, st2) = freshTmp st1
+  emitLn fd (strConcat [span, " = extractvalue %fast.list ", view, ", 1"])
+  storeInstr fd dst (strConcat ["ashr i64 ", span, ", 1"]) st2
 emitRtPrim fd dst p ops st =
   if strEq p "fast.strLen" then
     case ops of

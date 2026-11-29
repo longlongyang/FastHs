@@ -26,6 +26,7 @@ ccAllowRet (CheckCtx _ _ a) = a
 
 isMirAllocPrim :: Str -> Bool
 isMirAllocPrim p =
+  strEq p "fast.listSnoc" || strEq p "fast.listReverse" ||
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
   strEq p "fast.readFile"  || strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
 
@@ -56,16 +57,14 @@ checkLayouts layouts (x : xs) =
     Right () -> checkLayouts layouts xs
 
 checkLayout :: [Layout] -> (Int, Layout) -> Either Str ()
-checkLayout layouts (idx, Layout nm cons _) =
+checkLayout layouts (idx, ly@(Layout nm cons _)) =
   let nLay = length layouts
       checkField (MData i) =
         if i < 0 || i >= nLay || lyBoxed (nth layouts i)
         then Left (strConcat ["internal error: MIR verification failed: layout L", showInt idx, " (", nm, ") invalid value layout L", showInt i])
         else Right ()
-      checkField (MBox i) =
-        if i < 0 || i >= nLay || not (lyBoxed (nth layouts i))
-        then Left (strConcat ["internal error: MIR verification failed: layout L", showInt idx, " (", nm, ") invalid boxed layout L", showInt i])
-        else Right ()
+      checkField t@(MList _) = checkValidMTy nm layouts t
+      checkField t@(MBox _) = checkValidMTy nm layouts t
       checkField (MRef t) =
         case checkField t of
           Left err -> Left err
@@ -78,7 +77,10 @@ checkLayout layouts (idx, Layout nm cons _) =
       checkFields (f:fs) = case checkField f of { Left err -> Left err; Right () -> checkFields fs }
       checkCons []           = Right ()
       checkCons ((_, fs):cs) = case checkFields fs of { Left err -> Left err; Right () -> checkCons cs }
-  in checkCons cons
+  in case (listElement ly, cons) of
+       (Just _, [_, (_, [_, MList tailIdx])]) | tailIdx /= idx ->
+         failInFun nm "builtin list tail must have the same list layout"
+       _ -> checkCons cons
 
 checkAllFuns :: Int -> [Layout] -> StrMap MFun -> [MFun] -> Either Str ()
 checkAllFuns _        _       _      []     = Right ()
@@ -130,9 +132,12 @@ checkValidMTy fnName layouts mty =
          if i < 0 || i >= nLay then failInFun fnName (strAppend "invalid layout index L" (showInt i))
          else if lyBoxed (nth layouts i) then failInFun fnName (strAppend "MData references boxed layout L" (showInt i))
          else Right ()
+       MList i ->
+         if i >= 0 && i < nLay && mtyEq (boxedLayoutTy (nth layouts i) i) mty then Right ()
+         else failInFun fnName "invalid builtin list layout"
        MBox i ->
          if i < 0 || i >= nLay then failInFun fnName (strAppend "invalid boxed layout index L" (showInt i))
-         else if not (lyBoxed (nth layouts i)) then failInFun fnName (strAppend "MBox references unboxed layout L" (showInt i))
+         else if not (lyBoxed (nth layouts i)) || not (mtyEq (boxedLayoutTy (nth layouts i) i) mty) then failInFun fnName (strAppend "invalid MBox representation for L" (showInt i))
          else Right ()
        MRef t ->
          case checkValidMTy fnName layouts t of
@@ -385,7 +390,7 @@ checkRhs fnName layouts funMap ctx dst rhs =
                      then failInFun fnName (strConcat ["RAlloc invalid tag ", showInt tag, " for L", showInt layIdx])
                      else
                        let (_, fTys) = nth cons tag
-                       in if not (mtyEq (mvTy dst) (MBox layIdx)) || not (mtyListEq (map operandMTy ops) fTys)
+                       in if not (mtyEq (mvTy dst) (boxedLayoutTy (nth layouts layIdx) layIdx)) || not (mtyListEq (map operandMTy ops) fTys)
                           then failInFun fnName (strConcat ["RAlloc type/arity mismatch for L", showInt layIdx, "#", showInt tag])
                           else Right ()
 
@@ -399,7 +404,7 @@ checkRhs fnName layouts funMap ctx dst rhs =
                 then failInFun fnName (strConcat ["RConstCell invalid tag ", showInt tag, " for L", showInt layIdx])
                 else
                   let (_, fTys) = nth cons tag
-                  in if not (null fTys) || not (mtyEq (mvTy dst) (MBox layIdx))
+                  in if not (null fTys) || not (mtyEq (mvTy dst) (boxedLayoutTy (nth layouts layIdx) layIdx))
                      then failInFun fnName (strConcat ["RConstCell requires nullary boxed constructor for L", showInt layIdx, "#", showInt tag])
                      else Right ()
 
@@ -421,11 +426,13 @@ checkRhs fnName layouts funMap ctx dst rhs =
                                 else Right ()
       in case operandMTy op of
            MData layIdx -> checkLay layIdx False
+           MList layIdx -> checkLay layIdx True
            MBox  layIdx -> checkLay layIdx True
            _            -> failInFun fnName "RField scrutinee must be MData or MBox"
 
     RTag op ->
       case operandMTy op of
+        MList _ -> if mtyEq (mvTy dst) MInt then Right () else failInFun fnName "list tag must be i64"
         MData layIdx ->
           if layIdx >= 0 && layIdx < length layouts then
             if not (mtyEq (mvTy dst) MInt) then failInFun fnName "RTag destination must be i64" else Right ()
@@ -438,7 +445,20 @@ checkRhs fnName layouts funMap ctx dst rhs =
 
 checkPrimRhs :: Str -> [Layout] -> MVar -> Str -> [MTy] -> Either Str ()
 checkPrimRhs fnName layouts dst p argTys =
-  if strEq p "fast.newRef" then
+  if strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listSpan" || strEq p "fast.packedAt" then
+    let valid = case argTys of
+                  [MInt, t@(MList i), x] ->
+                    strEq p "fast.listSnoc" && mtyEq (mvTy dst) t &&
+                    (case listElement (nth layouts i) of { Just et -> mtyEq et x; Nothing -> False })
+                  [MList i, MInt] ->
+                    strEq p "fast.packedAt" &&
+                    (case listElement (nth layouts i) of { Just et -> mtyEq et (mvTy dst); Nothing -> False })
+                  [t@(MList _)] ->
+                    (strEq p "fast.listReverse" && mtyEq (mvTy dst) t) ||
+                    (strEq p "fast.listSpan" && mtyEq (mvTy dst) MInt)
+                  _ -> False
+    in if valid then Right () else failInFun fnName (strAppend p " type mismatch")
+  else if strEq p "fast.newRef" then
     case argTys of
       [et, MUnit] ->
         if not (mtyEq (mvTy dst) (MRef et)) then failInFun fnName "fast.newRef destination type mismatch"

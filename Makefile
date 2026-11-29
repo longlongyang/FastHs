@@ -20,12 +20,12 @@ LIBS := $(wildcard lib/*.hs)
 
 all: bin/fhs
 
-bin/fhs0: bootstrap/fhs.ll.gz rt/fastrt.c rt/float.inc
+bin/fhs0: bootstrap/fhs.ll.gz rt/fastrt.c rt/float.inc rt/list.inc
 	@mkdir -p bin build
 	gzip -dc bootstrap/fhs.ll.gz > build/fhs0.ll
 	"$(CLANG)" $(CLANGFLAGS) build/fhs0.ll rt/fastrt.c -o bin/fhs0
 
-bin/fhs: bin/fhs0 $(SRCS) $(LIBS) rt/fastrt.c rt/float.inc
+bin/fhs: bin/fhs0 $(SRCS) $(LIBS) rt/fastrt.c rt/float.inc rt/list.inc rt/list.ll
 	@mkdir -p bin build
 	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs0 -O1 --pool=$(POOL) -isrc src/Main.hs -o bin/fhs
 

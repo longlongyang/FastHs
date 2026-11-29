@@ -41,7 +41,9 @@ enumFromTo :: Enum a => a -> a -> [a]
 enumFromTo lo hi =
   let start = fromEnum lo
       end = fromEnum hi
-      go i acc = if i == start then lo : acc else go (i - 1) (toEnum i : acc)
+      cap = end - start + 1
+      go i acc = if i == start then reverse (primListSnoc cap acc lo)
+                 else go (i - 1) (primListSnoc cap acc (toEnum i))
   in if end < start then [] else go end []
 
 enumFromThenTo :: Enum a => a -> a -> a -> [a]
@@ -53,9 +55,9 @@ enumFromThenTo lo next hi =
       ascending = second >= start
       go cur acc =
         let after = cur + step
-            acc1 = toEnum cur : acc
+            acc1 = primListSnoc 0 acc (toEnum cur)
             more = if ascending then after > cur && after <= end else after < cur && after >= end
-        in if more then go after acc1 else reverse acc1
+        in if more then go after acc1 else acc1
   in if (if ascending then start > end else start < end) then [] else go start []
 
 class Num a where
@@ -395,28 +397,38 @@ strNull :: Str -> Bool
 strNull s = strLen s == 0
 
 -- Tail-recursive list operations
+-- Append to a packed prefix. The optional initial capacity is in elements.
+primListSnoc :: Int -> [a] -> a -> [a]
+primListSnoc = _primitive "fast.listSnoc"
+
+snoc :: [a] -> a -> [a]
+snoc xs x = primListSnoc 0 xs x
+
+-- A signed length for packed views, zero for ordinary cons cells and [].
+primListSpan :: [a] -> Int
+primListSpan = _primitive "fast.listSpan"
+
 reverse :: [a] -> [a]
-reverse xs =
-  let go []     acc = acc
-      go (a:as) acc = go as (a : acc)
-  in go xs []
+reverse = _primitive "fast.listReverse"
+
+primPackedAt :: [a] -> Int -> a
+primPackedAt = _primitive "fast.packedAt"
 
 map :: (a -> b) -> [a] -> [b]
 map f xs =
-  let go []     acc = reverse acc
-      go (a:as) acc = go as (f a : acc)
-  in go xs []
+  let cap = abs (primListSpan xs)
+  in foldl (\acc x -> primListSnoc cap acc (f x)) [] xs
 
 filter :: (a -> Bool) -> [a] -> [a]
-filter p xs =
-  let go []     acc = reverse acc
-      go (a:as) acc = if p a then go as (a : acc) else go as acc
-  in go xs []
+filter p xs = foldl (\acc x -> if p x then snoc acc x else acc) [] xs
 
 foldl :: (b -> a -> b) -> b -> [a] -> b
 foldl f z xs =
-  let go acc []     = acc
-      go acc (a:as) = go (f acc a) as
+  let packed ys n i acc = if i == n then acc
+                          else packed ys n (i + 1) (f acc (primPackedAt ys i))
+      go acc ys = let n = abs (primListSpan ys)
+                  in if n /= 0 then packed ys n 0 acc
+                     else case ys of { [] -> acc; (a:as) -> go (f acc a) as }
   in go z xs
 
 foldr :: (a -> b -> b) -> b -> [a] -> b
@@ -424,8 +436,9 @@ foldr f z xs = foldl (\acc x -> f x acc) z (reverse xs)
 
 length :: [a] -> Int
 length xs =
-  let go []     n = n
-      go (_:as) n = go as (n + 1)
+  let go ys n = let k = primListSpan ys
+                in if k /= 0 then n + abs k
+                   else case ys of { [] -> n; (_:as) -> go as (n + 1) }
   in go xs 0
 
 (++) :: [a] -> [a] -> [a]
@@ -537,7 +550,7 @@ dropWhile p xs =
 
 replicate :: Int -> a -> [a]
 replicate n x =
-  let go k acc = if k <= 0 then acc else go (k - 1) (x : acc)
+  let go k acc = if k <= 0 then acc else go (k - 1) (primListSnoc n acc x)
   in go n []
 
 sum :: Num a => [a] -> a

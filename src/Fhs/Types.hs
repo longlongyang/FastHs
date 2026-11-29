@@ -337,6 +337,7 @@ data MTy
   | MUnit
   | MStr
   | MData Int
+  | MList Int
   | MBox Int
   | MRef MTy
 
@@ -347,6 +348,7 @@ mtyEq MBool     MBool     = True
 mtyEq MUnit     MUnit     = True
 mtyEq MStr      MStr      = True
 mtyEq (MData a) (MData b) = a == b
+mtyEq (MList a) (MList b) = a == b
 mtyEq (MBox a)  (MBox b)  = a == b
 mtyEq (MRef a)  (MRef b)  = mtyEq a b
 mtyEq _         _         = False
@@ -363,6 +365,20 @@ lyCons (Layout _ cs _) = cs
 lyBoxed :: Layout -> Bool
 lyBoxed (Layout _ _ b) = b
 
+-- The builtin [] and (:) have reserved constructor names.
+listElement :: Layout -> Maybe MTy
+listElement (Layout _ [(nil, []), (cons, [et, MList _])] True) =
+  if strEq nil "[]" && strEq cons ":" then Just et else Nothing
+listElement _ = Nothing
+
+boxedLayoutTy :: Layout -> Int -> MTy
+boxedLayoutTy ly i = case listElement ly of { Just _ -> MList i; Nothing -> MBox i }
+
+boxedLayoutIndex :: MTy -> Int
+boxedLayoutIndex (MBox i) = i
+boxedLayoutIndex (MList i) = i
+boxedLayoutIndex t = die (strAppend "expected a boxed layout: " (showMTy t))
+
 isScalarMTy :: MTy -> Bool
 isScalarMTy (MData _) = False
 isScalarMTy _         = True
@@ -373,6 +389,7 @@ isRegionFree _  (MFloat _) = True
 isRegionFree _  MBool     = True
 isRegionFree _  MUnit     = True
 isRegionFree _  MStr      = False
+isRegionFree _  (MList _) = False
 isRegionFree _  (MBox _)  = False
 isRegionFree _  (MRef _)  = False
 isRegionFree ls (MData i) =
@@ -386,6 +403,7 @@ showMTy MBool     = "bool"
 showMTy MUnit     = "unit"
 showMTy MStr      = "str"
 showMTy (MData i) = strAppend "L" (showInt i)
+showMTy (MList i) = strConcat ["list(L", showInt i, ")"]
 showMTy (MBox i)  = strConcat ["box(L", showInt i, ")"]
 showMTy (MRef t)  = strConcat ["ref(", showMTy t, ")"]
 
@@ -395,6 +413,7 @@ mtySize _  (MFloat _) = 8  -- conservative aligned slot size, as for Bool
 mtySize _  MBool     = 8
 mtySize _  MUnit     = 8
 mtySize _  MStr      = 16
+mtySize _  (MList _) = 16
 mtySize _  (MBox _)  = 8
 mtySize _  (MRef _)  = 8
 mtySize ls (MData i) = layoutSize ls i

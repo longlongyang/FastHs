@@ -58,7 +58,7 @@ static unsigned char *fast_pool;
 static unsigned char fast_pool[FAST_POOL_SIZE];
 #endif
 static FastRegion reg_stack[MAX_REGION_DEPTH];
-static int reg_depth = 0;
+int64_t fast_rt_region_depth = 0;
 
 static FdSlot fd_slots[MAX_FD_SLOTS];
 
@@ -194,7 +194,7 @@ void fast_rt_exit(int64_t code) {
 void fast_rt_init(int32_t argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
-    reg_depth = 0;
+    fast_rt_region_depth = 0;
     for (int i = 0; i < MAX_FD_SLOTS; i++) {
         fd_slots[i].used = 0;
         fd_slots[i].fd = -1;
@@ -211,36 +211,36 @@ void fast_rt_region_enter(int64_t cap) {
     if (cap < 0) {
         fast_rt_panic("region capacity must be non-negative");
     }
-    if (reg_depth >= MAX_REGION_DEPTH) {
+    if (fast_rt_region_depth >= MAX_REGION_DEPTH) {
         fast_rt_panic("region nesting depth exceeded");
     }
-    size_t parent_pos = (reg_depth == 0) ? 0 : reg_stack[reg_depth - 1].pos;
-    size_t parent_lim = (reg_depth == 0) ? (size_t)FAST_POOL_SIZE : reg_stack[reg_depth - 1].limit;
+    size_t parent_pos = (fast_rt_region_depth == 0) ? 0 : reg_stack[fast_rt_region_depth - 1].pos;
+    size_t parent_lim = (fast_rt_region_depth == 0) ? (size_t)FAST_POOL_SIZE : reg_stack[fast_rt_region_depth - 1].limit;
     size_t start = (parent_pos + 7u) & ~(size_t)7u;
     if (start > parent_lim || (uint64_t)cap > (uint64_t)(parent_lim - start)) {
         fast_rt_panic("region capacity exceeded");
     }
-    reg_stack[reg_depth].start = start;
-    reg_stack[reg_depth].pos = start;
-    reg_stack[reg_depth].limit = start + (size_t)cap;
-    reg_depth++;
+    reg_stack[fast_rt_region_depth].start = start;
+    reg_stack[fast_rt_region_depth].pos = start;
+    reg_stack[fast_rt_region_depth].limit = start + (size_t)cap;
+    fast_rt_region_depth++;
 }
 
 void fast_rt_region_exit(void) {
-    if (reg_depth <= 0) {
+    if (fast_rt_region_depth <= 0) {
         fast_rt_panic("region stack underflow");
     }
-    reg_depth--;
+    fast_rt_region_depth--;
 }
 
 void *fast_rt_alloc(int64_t size) {
-    if (reg_depth <= 0) {
+    if (fast_rt_region_depth <= 0) {
         fast_rt_panic("allocation outside of any region");
     }
     if (size < 0) {
         fast_rt_panic("negative allocation size");
     }
-    FastRegion *r = &reg_stack[reg_depth - 1];
+    FastRegion *r = &reg_stack[fast_rt_region_depth - 1];
     size_t aligned = (r->pos + 7u) & ~(size_t)7u;
     size_t req = (size == 0) ? 8u : (size_t)size;
     if (aligned > r->limit || req > r->limit - aligned) {
@@ -259,6 +259,8 @@ void *fast_rt_alloc(int64_t size) {
     r->pos = aligned + req;
     return ptr;
 }
+
+#include "list.inc"
 
 /* Buffered output */
 static void fd_write_buf(int fd, const char *p, size_t n) {
