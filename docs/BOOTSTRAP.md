@@ -50,8 +50,8 @@ Measured on Linux x86-64 (Intel Core i7-9750H, clang 18.1.3) via `make clean && 
 - **Fixpoint SHA-256**:
 
 ```text
-c5e13c462f95f880b8d5cae321b1052a3904ff84fbcd29b301f8877343da5f9c  bin/fhs.ll
-c5e13c462f95f880b8d5cae321b1052a3904ff84fbcd29b301f8877343da5f9c  build/fhs-stage3.ll
+1fea15dfdac8ecb523402e12b1117068b64491a100c2821da4c2664b2c7944bd  bin/fhs.ll
+1fea15dfdac8ecb523402e12b1117068b64491a100c2821da4c2664b2c7944bd  build/fhs-stage3.ll
 ```
 
 ## 4. Updating the Seed (`update-seed`)

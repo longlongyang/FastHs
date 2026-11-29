@@ -16,11 +16,11 @@ bin/fhs0: bootstrap/fhs.ll.gz rt/fastrt.c
 
 bin/fhs: bin/fhs0 $(SRCS) $(LIBS) rt/fastrt.c
 	@mkdir -p bin build
-	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=$(CURDIR) bin/fhs0 -O1 --pool=$(POOL) -isrc src/Main.hs -o bin/fhs
+	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs0 -O1 --pool=$(POOL) -isrc src/Main.hs -o bin/fhs
 
 bootstrap-check: bin/fhs
 	@mkdir -p build
-	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=$(CURDIR) bin/fhs -O1 -S --pool=$(POOL) -isrc src/Main.hs -o build/fhs-stage3.ll
+	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs -O1 -S --pool=$(POOL) -isrc src/Main.hs -o build/fhs-stage3.ll
 	cmp bin/fhs.ll build/fhs-stage3.ll
 	gzip -dc bootstrap/fhs.ll.gz | cmp - bin/fhs.ll
 	sha256sum bin/fhs.ll build/fhs-stage3.ll
@@ -34,7 +34,7 @@ bench: bin/fhs
 
 update-seed: bin/fhs
 	@mkdir -p build bootstrap
-	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=$(CURDIR) bin/fhs -O1 -S --pool=$(POOL) -isrc src/Main.hs -o build/fhs-stage3.ll
+	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs -O1 -S --pool=$(POOL) -isrc src/Main.hs -o build/fhs-stage3.ll
 	cmp bin/fhs.ll build/fhs-stage3.ll
 	gzip -9 -n -c bin/fhs.ll > bootstrap/fhs.ll.gz
 	sha256sum bin/fhs.ll build/fhs-stage3.ll bootstrap/fhs.ll.gz
