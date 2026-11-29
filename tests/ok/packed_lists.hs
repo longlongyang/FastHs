@@ -12,6 +12,10 @@ main :: IO ()
 main = do
   -- Capacities 1, 2, 4 and 8 fit exactly in this region.
   withRegion 216 (printInt (sum (grow 5)))
+  -- One array per sized producer, geometric filter buffer, reverse view.
+  withRegion 24576 $ do
+    let xs = map (\x -> x * 3) [1..1000]
+    printInt (sum (reverse (filter (\x -> x `rem` 2 == 0) xs)))
   withRegion 65536 $ do
     let prefix = grow 5
         left = snoc prefix 6

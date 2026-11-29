@@ -40,8 +40,21 @@ main = do
 - Supports `data`, `newtype`, and `type` synonyms with parametric polymorphism.
 - Boxedness is computed automatically via strongly connected components (SCCs) of `data` type dependencies:
   - **Non-recursive ADTs** (e.g., `Maybe a`, `Either a b`, `Ordering`, tuples): unboxed stack/register value types (`MData`), freely constructed and returned outside regions.
-  - **Recursive / mutually recursive ADTs** (e.g., `[a]`, `StrMap v`, `IntMap v`, ASTs): automatically marked boxed (`MBox`). Nullary constructors (e.g., `[]`) use static constant cells (`RConstCell`) usable outside regions; non-nullary constructors bump-allocate (`RAlloc`) in the active region.
+  - User-defined recursive ADTs such as `StrMap`, `IntMap` and syntax trees use `MBox`. Nullary constructors share static constant cells. Constructors with fields allocate in the current region.
 - Lists support `[]`, `(:)`, and `[e1, e2, ...]`. Finite ranges `[a..b]` and `[a,b..c]` use the element's `Enum` instance and work with integers and user-defined enumerations.
+
+### List storage and append
+
+Finite ranges, `map`, `filter` and `replicate` produce ordinary `[a]` values backed by a contiguous array in the current region. Producers can reserve a known result size. An unknown size starts at one element. Use `snoc :: [a] -> a -> [a]` to append at the end when building a list from `[]`.
+
+```haskell
+let xs = snoc (snoc [] 1) 2
+    ys = snoc xs 3
+    zs = snoc xs 4
+-- xs == [1,2], ys == [1,2,3], zs == [1,2,4]
+```
+
+When a sequential append fills capacity, it allocates a block twice as large, copies the live values and appends the new element. A size overflow or insufficient region capacity prints `region capacity exceeded` and exits with status 1. Old blocks are reclaimed at region exit. `x : xs` shares its tail in O(1). Array-backed `tail` and `reverse` return views, and `foldl` visits elements in logical order.
 
 ### Functions, Higher-Order Functions & Closure Elimination
 
@@ -146,7 +159,7 @@ The following features are rejected during lexing, parsing, desugaring, speciali
 - **Arithmetic, bitwise & comparisons**: `+`, `-`, `*`, `/`, `quot`, `rem`, `negate`, `abs`, `min`, `max`, `==`, `/=`, `<`, `<=`, `>`, `>=`, `andI`, `orI`, `xorI`, `shlI`, `shrI`
 - **Booleans & combinators**: `&&`, `||`, `not`, `otherwise`, `id`, `const`, `.`, `flip`, `$`, `fst`, `snd`, `Maybe`, `Either`, `Ordering`
 - **Characters & strings**: `ord`, `chr`, `isDigit`, `isUpper`, `isLower`, `isAlpha`, `isAlphaNum`, `isSpace`, `strLen`, `strAt`, `strSlice`, `strEq`, `strCmp`, `strAppend`, `showInt`, `strFromChars`, `strToChars`, `strConcat`, `strNull`
-- **Tail-recursive list library**: `reverse`, `map`, `filter`, `foldl`, `foldr`, `length`, `++`, `concat`, `concatMap`, `zip`, `zipWith`, `unzip`, `null`, `head`, `tail`, `last`, `init`, `take`, `drop`, `splitAt`, `span`, `takeWhile`, `dropWhile`, `replicate`, `sum`, `and`, `or`, `any`, `all`, `elemBy`, `lookupBy`, `enumFromTo`, `enumFromThenTo`
+- **Tail-recursive list library**: `snoc`, `reverse`, `map`, `filter`, `foldl`, `foldr`, `length`, `++`, `concat`, `concatMap`, `zip`, `zipWith`, `unzip`, `null`, `head`, `tail`, `last`, `init`, `take`, `drop`, `splitAt`, `span`, `takeWhile`, `dropWhile`, `replicate`, `sum`, `and`, `or`, `any`, `all`, `elemBy`, `lookupBy`, `enumFromTo`, `enumFromThenTo`
 - **I/O, files, processes & regions**: `>>=`, `>>`, `return`, `mapM_`, `forM_`, `when`, `unless`, `printInt`, `readInt`, `putInt`, `putStr`, `putStrLn`, `ePutStr`, `ePutStrLn`, `putChar`, `openOut`, `hPutStr`, `hPutStrLn`, `hPutInt`, `hClose`, `fileExists`, `readFile`, `getArgs`, `getEnv`, `system`, `exitWith`, `panic`, `withRegion`, `newRef`, `readRef`, `writeRef`
 
 `system [program, arg1, ...]` runs an executable directly and returns its exit code. Each `Str` is one argument, including empty strings and arguments containing spaces, quotes or backslashes. On Windows the runtime converts UTF-8 paths, arguments and environment variables at the UTF-16 OS boundary. File contents and line endings are read and written as bytes.

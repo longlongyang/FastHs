@@ -77,3 +77,9 @@ Stage responsibilities:
   - POSIX hosts use file descriptors and `fork`/`execve`/`waitpid`. Windows uses binary file descriptors and `CreateProcessW`. It converts each OS argument or environment vector on first access and retains the UTF-8 snapshot for the process lifetime.
   - LLVM IR declarations are restricted to `@fast_rt_*` and `@llvm.*`. The suite inspects the runtime object's imports, a sample executable's allocator imports, and the removal of unused floating-point functions. On Windows it reads PE imports and the linker map. [Tests](../tests/run.py)
   - Because closures are eliminated in `Spec`, region lifetime/escape is enforced in both `Spec` and `MirCheck`, and `MirCheck` runs unconditionally even at `-O0`, safety holds regardless of optimization level.
+
+### Packed arrays and shared tails
+
+`MList` occupies two machine words, a pointer to the first element and an encoded signed length. `[]` has a null pointer. A cons cell stores its element and tail inline. Packed elements use their LLVM ABI stride, so each `Int` occupies eight bytes. Slices and reversed views share storage and preserve logical evaluation order.
+
+The array header records the initialized frontier, capacity and owning region depth. An append can fill a spare slot only for a prefix at the frontier in the current region. Appending to an older branch, slice, reversed view or outer-region value copies its visible contents first. A full buffer doubles in capacity. Size arithmetic is checked before using the ordinary region allocator. MirCheck verifies types, allocation contexts and region escape for both representations. [LLVM access and append fast path](../rt/list.ll) · [Growth and copying](../rt/list.inc)

@@ -86,16 +86,16 @@ $env:FASTHS_DIR = $PWD.Path
 
 ## Measured performance
 
-The November 29, 2026 run used `8f39a65` on Linux x86-64 (WSL2, Core i7-9750H). These are whole-process times for the heavy workloads, fastest of three runs, all at `-O2`.
+The November 29, 2026 run used `6ee7ac5` on Linux x86-64 (WSL2, Core i7-9750H). These are whole-process times for the heavy workloads, fastest of three runs, all at `-O2`.
 
 | Benchmark | Input | FastHs (ms) | GHC (ms) | C (ms) | GHC / FastHs |
 |---|---:|---:|---:|---:|---:|
-| fib | 38 | 106.76 | 273.03 | 115.15 | 2.56x |
-| loop | 100000000 | 104.31 | 682.02 | 105.68 | 6.54x |
-| adt | 500000 | 196.46 | 224.18 | 54.91 | 1.14x |
-| lists | 100000 | 81.32 | 52.92 | 32.82 | 0.65x |
+| fib | 38 | 109.24 | 278.90 | 120.09 | 2.55x |
+| loop | 100000000 | 106.99 | 701.09 | 108.94 | 6.55x |
+| adt | 500000 | 198.96 | 240.04 | 55.31 | 1.21x |
+| lists | 100000 | 30.97 | 60.86 | 36.36 | 1.97x |
 
-GHC completed the list workload sooner. Peak RSS was 11,880 KiB for FastHs and 14,384 KiB for GHC. In the standard run, compiling the ADT example took 541.7 ms with FastHs and 633.8 ms with GHC. [Standard workloads, native platform results and reproduction commands](docs/BENCHMARKS.md)
+In a separate comparison of the same 100,000-element, 40-round list program, median time fell from 102.45 ms to 33.63 ms (3.05× faster over nine interleaved runs). Peak RSS fell from 11,880 to 3,816 KiB. Finite ranges, `map` and `filter` build contiguous arrays, and `reverse` returns a view over an array. [Individual measurements and native platform results](docs/BENCHMARKS.md) · [List storage and append](docs/LANGUAGE.md#list-storage-and-append)
 
 ## Status & No-Allocation Guarantee
 

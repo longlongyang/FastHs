@@ -6,7 +6,7 @@
 
 ## 1. Bootstrap Architecture & Seed
 
-FastHs is **fully self-hosted**. The repository includes a deterministic LLVM IR seed at `bootstrap/fhs.ll.gz` (1.33 MiB after compressing the stage2 fixpoint with `gzip -9 -n`). All four native targets use the same seed.
+FastHs is **fully self-hosted**. The repository includes a deterministic LLVM IR seed at `bootstrap/fhs.ll.gz` (1.51 MiB after compressing the stage2 fixpoint with `gzip -9 -n`). All four native targets use the same seed.
 
 Three-stage bootstrap pipeline:
 
@@ -31,10 +31,10 @@ Every host compiles `src/Main.hs` from the checkout using the same relative path
 
 ## 3. Verified fixpoint
 
-Linux x86-64, Windows x64, macOS arm64 and macOS x86-64 compare the decompressed seed, `bin/fhs.ll` and `build/fhs-stage3.ll` byte for byte. Each file is 11,124,295 bytes and has SHA-256
+Linux x86-64, Windows x64, macOS arm64 and macOS x86-64 compare the decompressed seed, `bin/fhs.ll` and `build/fhs-stage3.ll` byte for byte. Each file is 12,823,010 bytes and has SHA-256
 
 ```text
-ba19ff7584b767a8cfdaf8bdc73150ea99b77bcc594daf8a59f67af2ee4d2d17
+03b3b1a31f49603cab6ca7fbb3c69f3531abec6b8d50f3dcd754037d0a0cc494
 ```
 
 ## 4. Updating the Seed (`update-seed`)

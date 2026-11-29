@@ -40,8 +40,21 @@ main = do
 - 支持 `data`、`newtype` 与 `type` 类型别名，支持参数多态。
 - 编译器通过对所有 `data` 声明的类型依赖图计算强连通分量（SCC）自动判断装箱性：
   - **非递归 ADT**（如 `Maybe a`、`Either a b`、`Ordering`、元组）：采用栈/寄存器值表示（`MData`），可在区域外自由构造与返回。
-  - **递归/互递归 ADT**（如 `[a]`、`StrMap v`、`IntMap v`、AST）：自动标记为装箱类型（`MBox`）。无参构造子（如 `[]`、`Nothing`-like 递归空节点）使用静态常量单元（`RConstCell`），无需区域；带参构造子在当前活动区域内通过 bump 分配（`RAlloc`）。
+  - 用户声明的递归 ADT（如 `StrMap`、`IntMap` 和语法树）使用 `MBox`。无参构造子共享静态常量单元，带参构造子在当前区域中分配。
 - 列表支持 `[]`、`(:)`、`[e1, e2, ...]`。有限区间 `[a..b]` 与 `[a,b..c]` 通过 `Enum` 实例枚举元素，可以用于整数或自定义枚举类型。
+
+### 列表存储与追加
+
+`xs` 的类型始终是 `[a]`。有限区间、`map`、`filter` 和 `replicate` 将批量结果写入当前区域中的连续数组。已知输出长度时可以一次预留，未知长度从一个元素的容量开始。`snoc :: [a] -> a -> [a]` 在末尾追加元素，适合在循环中从 `[]` 构建列表。
+
+```haskell
+let xs = snoc (snoc [] 1) 2
+    ys = snoc xs 3
+    zs = snoc xs 4
+-- xs == [1,2]，ys == [1,2,3]，zs == [1,2,4]
+```
+
+顺序追加时，容量满后申请两倍大的连续块，复制已有元素并追加。容量溢出或区域剩余空间不足时，程序输出 `region capacity exceeded`，以状态码 1 退出。旧块在区域结束时统一回收。`x : xs` 以 O(1) 共享尾部。数组上的 `tail` 和 `reverse` 只创建视图，`foldl` 按逻辑顺序访问元素。
 
 ### 函数、高阶函数与闭包消除
 
@@ -146,7 +159,7 @@ main = withRegion 4096 $ do
 - **算术、位运算与比较**：`+`、`-`、`*`、`/`、`quot`、`rem`、`negate`、`abs`、`min`、`max`、`==`、`/=`、`<`、`<=`、`>`、`>=`、`andI`、`orI`、`xorI`、`shlI`、`shrI`
 - **布尔与组合子**：`&&`、`||`、`not`、`otherwise`、`id`、`const`、`.`、`flip`、`$`、`fst`、`snd`、`Maybe`、`Either`、`Ordering`
 - **字符与字符串**：`ord`、`chr`、`isDigit`、`isUpper`、`isLower`、`isAlpha`、`isAlphaNum`、`isSpace`、`strLen`、`strAt`、`strSlice`、`strEq`、`strCmp`、`strAppend`、`showInt`、`strFromChars`、`strToChars`、`strConcat`、`strNull`
-- **尾递归列表库**：`reverse`、`map`、`filter`、`foldl`、`foldr`、`length`、`++`、`concat`、`concatMap`、`zip`、`zipWith`、`unzip`、`null`、`head`、`tail`、`last`、`init`、`take`、`drop`、`splitAt`、`span`、`takeWhile`、`dropWhile`、`replicate`、`sum`、`and`、`or`、`any`、`all`、`elemBy`、`lookupBy`、`enumFromTo`、`enumFromThenTo`
+- **尾递归列表库**：`snoc`、`reverse`、`map`、`filter`、`foldl`、`foldr`、`length`、`++`、`concat`、`concatMap`、`zip`、`zipWith`、`unzip`、`null`、`head`、`tail`、`last`、`init`、`take`、`drop`、`splitAt`、`span`、`takeWhile`、`dropWhile`、`replicate`、`sum`、`and`、`or`、`any`、`all`、`elemBy`、`lookupBy`、`enumFromTo`、`enumFromThenTo`
 - **I/O、文件、进程与区域**：`>>=`、`>>`、`return`、`mapM_`、`forM_`、`when`、`unless`、`printInt`、`readInt`、`putInt`、`putStr`、`putStrLn`、`ePutStr`、`ePutStrLn`、`putChar`、`openOut`、`hPutStr`、`hPutStrLn`、`hPutInt`、`hClose`、`fileExists`、`readFile`、`getArgs`、`getEnv`、`system`、`exitWith`、`panic`、`withRegion`、`newRef`、`readRef`、`writeRef`
 
 `system [program, arg1, ...]` 直接运行可执行文件，并返回子进程的退出码。每个 `Str` 对应一个参数，空串、空格、引号和反斜杠均可传递。Windows 的文件路径、命令行和环境变量使用 UTF-8 与系统的 UTF-16 接口转换。文件中的字节和换行按原样读写。
