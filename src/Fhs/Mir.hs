@@ -40,6 +40,7 @@ mvarEq (MVar n1 t1 s1) (MVar n2 t2 s2) =
 data Operand
   = OVar MVar
   | OInt Int
+  | OFloat FPWidth Int
   | OBool Bool
   | OUnit
   | OStr Str
@@ -99,6 +100,7 @@ mpMain (MProg _ _ m) = m
 operandMTy :: Operand -> MTy
 operandMTy (OVar v)  = mvTy v
 operandMTy (OInt _)  = MInt
+operandMTy (OFloat w _) = MFloat w
 operandMTy (OBool _) = MBool
 operandMTy OUnit     = MUnit
 operandMTy (OStr _)  = MStr
@@ -197,6 +199,7 @@ lookupMVar vmap n =
 lowerAtom :: StrMap MVar -> Atom -> Operand
 lowerAtom vmap (AVar (n, _)) = OVar (lookupMVar vmap n)
 lowerAtom _    (AInt k)      = OInt k
+lowerAtom _    (AFloat w k)  = OFloat w k
 lowerAtom _    (ABool b)     = OBool b
 lowerAtom _    AUnit         = OUnit
 lowerAtom _    (AStr s)      = OStr s
@@ -326,6 +329,7 @@ showMVar v = strConcat [mvName v, ":", showMTy (mvTy v), "@", showStorage (mvSt 
 showOperand :: Operand -> Str
 showOperand (OVar v)  = mvName v
 showOperand (OInt k)  = showInt k
+showOperand (OFloat w k) = showAtom (AFloat w k)
 showOperand (OBool b) = if b then "true" else "false"
 showOperand OUnit     = "()"
 showOperand (OStr s)  = strConcat ["\"", s, "\""]

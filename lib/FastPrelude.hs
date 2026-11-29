@@ -2,7 +2,7 @@ module FastPrelude where
 import qualified Prelude()
 
 infixr 9 .
-infixl 7 *, `quot`, `rem`
+infixl 7 *, /, `quot`, `rem`
 infixl 6 +, -
 infixr 5 ++
 infix  4 ==, /=, <, <=, >, >=
@@ -11,7 +11,7 @@ infixr 2 ||
 infixl 1 >>=, >>
 infixr 0 $
 
--- Core dialect types (Int, Bool, Str, Ref, [], (), tuples are wired-in builtins in stage1)
+-- Core dialect types include Int, Float, Double, Bool, Str, Ref, lists and tuples.
 type Char = Int
 
 data World = World
@@ -24,15 +24,8 @@ data Ordering = LT | EQ | GT
 unIO :: IO a -> World -> a
 unIO (IO f) = f
 
--- Literal hooks
-fromInteger :: Int -> Int
-fromInteger x = x
-
 fromString :: Str -> Str
 fromString s = s
-
-negate :: Int -> Int
-negate = _primitive "neg"
 
 enumFromTo :: Int -> Int -> [Int]
 enumFromTo lo hi =
@@ -52,15 +45,83 @@ enumFromThenTo lo next hi =
             let go cur acc = if cur < hi then reverse acc else go (cur + step) (cur : acc)
             in go lo []
 
--- Arithmetic, comparison, bitwise
-(+) :: Int -> Int -> Int
-(+) = _primitive "+"
+class Num a where
+  (+), (-), (*) :: a -> a -> a
+  negate, abs :: a -> a
+  fromInteger :: Int -> a
 
-(-) :: Int -> Int -> Int
-(-) = _primitive "-"
+class Num a => Fractional a where
+  (/) :: a -> a -> a
+  fromDecimal :: Str -> a
 
-(*) :: Int -> Int -> Int
-(*) = _primitive "*"
+class Eq a where
+  (==), (/=) :: a -> a -> Bool
+  x /= y = not (x == y)
+
+class Eq a => Ord a where
+  (<), (<=), (>), (>=) :: a -> a -> Bool
+
+instance Num Int where
+  (+) = _primitive "+"
+  (-) = _primitive "-"
+  (*) = _primitive "*"
+  negate = _primitive "neg"
+  abs x = if x < 0 then negate x else x
+  fromInteger = _primitive "fast.intIdentity"
+
+instance Num Float where
+  (+) = _primitive "fast.f32.add"
+  (-) = _primitive "fast.f32.sub"
+  (*) = _primitive "fast.f32.mul"
+  negate = _primitive "fast.f32.neg"
+  abs = _primitive "fast.f32.abs"
+  fromInteger = _primitive "fast.f32.fromInt"
+
+instance Num Double where
+  (+) = _primitive "fast.f64.add"
+  (-) = _primitive "fast.f64.sub"
+  (*) = _primitive "fast.f64.mul"
+  negate = _primitive "fast.f64.neg"
+  abs = _primitive "fast.f64.abs"
+  fromInteger = _primitive "fast.f64.fromInt"
+
+instance Fractional Float where
+  (/) = _primitive "fast.f32.div"
+  fromDecimal = _primitive "fast.f32.parse"
+
+instance Fractional Double where
+  (/) = _primitive "fast.f64.div"
+  fromDecimal = _primitive "fast.f64.parse"
+
+instance Eq Int where
+  (==) = _primitive "=="
+  (/=) = _primitive "/="
+
+instance Ord Int where
+  (<)  = _primitive "<"
+  (<=) = _primitive "<="
+  (>)  = _primitive ">"
+  (>=) = _primitive ">="
+
+instance Eq Float where
+  (==) = _primitive "fast.f32.oeq"
+  (/=) = _primitive "fast.f32.une"
+
+instance Ord Float where
+  (<)  = _primitive "fast.f32.olt"
+  (<=) = _primitive "fast.f32.ole"
+  (>)  = _primitive "fast.f32.ogt"
+  (>=) = _primitive "fast.f32.oge"
+
+instance Eq Double where
+  (==) = _primitive "fast.f64.oeq"
+  (/=) = _primitive "fast.f64.une"
+
+instance Ord Double where
+  (<)  = _primitive "fast.f64.olt"
+  (<=) = _primitive "fast.f64.ole"
+  (>)  = _primitive "fast.f64.ogt"
+  (>=) = _primitive "fast.f64.oge"
 
 quot :: Int -> Int -> Int
 quot = _primitive "quot"
@@ -68,32 +129,23 @@ quot = _primitive "quot"
 rem :: Int -> Int -> Int
 rem = _primitive "rem"
 
-(==) :: Int -> Int -> Bool
-(==) = _primitive "=="
-
-(/=) :: Int -> Int -> Bool
-(/=) = _primitive "/="
-
-(<) :: Int -> Int -> Bool
-(<) = _primitive "<"
-
-(<=) :: Int -> Int -> Bool
-(<=) = _primitive "<="
-
-(>) :: Int -> Int -> Bool
-(>) = _primitive ">"
-
-(>=) :: Int -> Int -> Bool
-(>=) = _primitive ">="
-
-max :: Int -> Int -> Int
+max :: Ord a => a -> a -> a
 max x y = if x >= y then x else y
 
-min :: Int -> Int -> Int
+min :: Ord a => a -> a -> a
 min x y = if x <= y then x else y
 
-abs :: Int -> Int
-abs x = if x < 0 then negate x else x
+floatToDouble :: Float -> Double
+floatToDouble = _primitive "fast.f64.convert"
+
+doubleToFloat :: Double -> Float
+doubleToFloat = _primitive "fast.f32.convert"
+
+truncateFloat :: Float -> Int
+truncateFloat = _primitive "fast.f32.truncate"
+
+truncateDouble :: Double -> Int
+truncateDouble = _primitive "fast.f64.truncate"
 
 andI :: Int -> Int -> Int
 andI = _primitive "fast.andI"
@@ -405,7 +457,7 @@ replicate n x =
   let go k acc = if k <= 0 then acc else go (k - 1) (x : acc)
   in go n []
 
-sum :: [Int] -> Int
+sum :: Num a => [a] -> a
 sum xs = foldl (+) 0 xs
 
 and :: [Bool] -> Bool
@@ -438,6 +490,24 @@ primPrintInt = _primitive "fast.printInt"
 
 printInt :: Int -> IO ()
 printInt n = IO (\w -> primPrintInt n w)
+
+printFloat :: Float -> IO ()
+printFloat = _primitive "fast.f32.print"
+
+printDouble :: Double -> IO ()
+printDouble = _primitive "fast.f64.print"
+
+readFloat :: IO Float
+readFloat = _primitive "fast.f32.read"
+
+readDouble :: IO Double
+readDouble = _primitive "fast.f64.read"
+
+showFloat :: Float -> Str
+showFloat = _primitive "fast.f32.show"
+
+showDouble :: Double -> Str
+showDouble = _primitive "fast.f64.show"
 
 primReadInt :: World -> Int
 primReadInt = _primitive "fast.readInt"

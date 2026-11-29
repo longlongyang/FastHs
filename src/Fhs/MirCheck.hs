@@ -27,7 +27,7 @@ ccAllowRet (CheckCtx _ _ a) = a
 isMirAllocPrim :: Str -> Bool
 isMirAllocPrim p =
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
-  strEq p "fast.readFile"  || strEq p "fast.newRef"
+  strEq p "fast.readFile"  || strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
 
 failInFun :: Str -> Str -> Either Str a
 failInFun fnName msg =
@@ -505,7 +505,10 @@ primSig p =
   else if strEq p "fast.procReset"  then Just ([MUnit], MUnit)
   else if strEq p "fast.procArg"    then Just ([MStr, MUnit], MUnit)
   else if strEq p "fast.procRun"    then Just ([MUnit], MInt)
-  else Nothing
+  else if strEq p "fast.decimalBits" then Just ([MInt, MStr], MInt)
+  else case floatPrim p of
+         Just (w, op) -> Just (floatPrimSig w op)
+         Nothing      -> Nothing
 
 -- =========================================================================
 -- Built-in Self-Test for --selftest-mircheck (7 negative cases)

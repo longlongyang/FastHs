@@ -65,6 +65,8 @@ data Pat
   = PWild SLoc
   | PVar SLoc Str
   | PInt SLoc Int
+  | PFloat SLoc Str
+  | PChar SLoc Int
   | PStr SLoc Str
   | PCon SLoc QName [Pat]
   | PInfixChain SLoc Pat [(SLoc, QName, Pat)]
@@ -79,6 +81,8 @@ data Expr
   = EVar SLoc QName
   | ECon SLoc QName
   | EInt SLoc Int
+  | EFloat SLoc Str
+  | EChar SLoc Int
   | EStr SLoc Str
   | EPrim SLoc Str
   | EApp SLoc Expr Expr
@@ -109,6 +113,8 @@ patLoc :: Pat -> SLoc
 patLoc (PWild l)            = l
 patLoc (PVar l _)           = l
 patLoc (PInt l _)           = l
+patLoc (PFloat l _)         = l
+patLoc (PChar l _)          = l
 patLoc (PStr l _)           = l
 patLoc (PCon l _ _)         = l
 patLoc (PInfixChain l _ _)  = l
@@ -123,6 +129,8 @@ exprLoc :: Expr -> SLoc
 exprLoc (EVar l _)              = l
 exprLoc (ECon l _)              = l
 exprLoc (EInt l _)              = l
+exprLoc (EFloat l _)            = l
+exprLoc (EChar l _)             = l
 exprLoc (EStr l _)              = l
 exprLoc (EPrim l _)             = l
 exprLoc (EApp l _ _)            = l
@@ -163,6 +171,8 @@ showPat :: Pat -> Str
 showPat (PWild _)            = "_"
 showPat (PVar _ v)           = v
 showPat (PInt _ n)           = showInt n
+showPat (PFloat _ s)         = s
+showPat (PChar _ n)          = showInt n
 showPat (PStr _ s)           = strConcat ["\"", s, "\""]
 showPat (PCon _ q ps)        = if null ps then showQName q else strConcat ["(", showQName q, " ", strJoin " " (map showPat ps), ")"]
 showPat (PInfixChain _ p ops) =

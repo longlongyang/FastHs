@@ -11,10 +11,29 @@ FastHs is a **strict (call-by-value), no-general-heap-allocation, no-tracing-GC*
 ### Primitive Types & Literals
 
 - `Int`: 64-bit signed two's-complement integer; decimal and `0x...` hex literals. `quot`/`rem` trap deterministically on division by zero or `INT64_MIN `quot` (-1)`.
+- `Float` and `Double` use IEEE 754 binary32 and binary64 respectively and accept decimal fractions and scientific notation.
 - `Bool`: `False`, `True`; `&&` and `||` short-circuit.
 - `Char`: type synonym `type Char = Int`; character literals (`'a'`, `'\n'`, `'\\'`, `'\x41'`, etc.) map directly to integer codes in the lexer.
 - `Str`: immutable bounds-checked byte slice `{ ptr, i64 }`; string literals live in read-only static storage.
 - Unit & tuples: `()` and arbitrary-arity tuples `(a, b, ...)` (unboxed stack/register value types).
+
+### Floating point and numeric inference
+
+```haskell
+half :: Fractional a => a -> a
+half x = x / 2
+
+main = do
+  printFloat  (half 1.25e2)                 -- 62.5
+  printDouble ((16777216.0 + 1) - 16777216.0) -- 1.0
+  printFloat  ((16777216.0 + 1) - 16777216.0) -- 0.0
+```
+
+- `Num` provides `+`, `-`, `*`, `negate`, `abs`, and `fromInteger`. `Fractional` provides `/` and `fromDecimal`. Top-level functions can retain numeric constraints. When a concrete type is needed, an unresolved fractional operation or fractional literal defaults to `Double`, and integer-only arithmetic defaults to `Int`. A type annotation or a call such as `printFloat` selects the precision.
+- Literals with a decimal point or exponent, such as `3.14`, `-0.0`, `1e5`, and `2.5E-3`, round directly to the target precision, with ties to even. Digits are required on both sides of a decimal point and after an exponent's optional sign. Integer literals use `fromInteger :: Int -> a`. For floating-point constants outside the signed 64-bit integer range, use a decimal point or exponent.
+- Floating-point arithmetic preserves signed zero and supports subnormals, infinities, and NaN. With a NaN operand, `/=` is true and `==` and all four ordering comparisons are false. Numeric literal patterns match using `==`.
+- `floatToDouble` and `doubleToFloat` convert between precisions. `truncateFloat` and `truncateDouble` round toward zero to produce an `Int` and trap for non-finite or out-of-range values.
+- `readFloat` and `readDouble` read whitespace-delimited values from standard input. `printFloat` and `printDouble` write round-trippable decimal text followed by a newline. `showFloat` and `showDouble` return a `Str` and require an active region. [Complete example](../tests/ok/float.hs)
 
 ### Algebraic Data Types & Recursive Boxing
 
@@ -22,14 +41,14 @@ FastHs is a **strict (call-by-value), no-general-heap-allocation, no-tracing-GC*
 - Boxedness is computed automatically via strongly connected components (SCCs) of `data` type dependencies:
   - **Non-recursive ADTs** (e.g., `Maybe a`, `Either a b`, `Ordering`, tuples): unboxed stack/register value types (`MData`), freely constructed and returned outside regions.
   - **Recursive / mutually recursive ADTs** (e.g., `[a]`, `StrMap v`, `IntMap v`, ASTs): automatically marked boxed (`MBox`). Nullary constructors (e.g., `[]`) use static constant cells (`RConstCell`) usable outside regions; non-nullary constructors bump-allocate (`RAlloc`) in the active region.
-- List syntax: `[]`, `(:)`, `[e1, e2, ...]`, finite ranges `[a..b]` and `[a,b..c]`.
+- Lists support `[]`, `(:)`, `[e1, e2, ...]`, and finite `Int` ranges `[a..b]` and `[a,b..c]`.
 
 ### Functions, Higher-Order Functions & Closure Elimination
 
 - Top-level functions support multiple equations, guards (`| cond = rhs`), `where` clauses, fixity declarations (`infix`/`infixl`/`infixr`), and SCC-based Hindley-Milner top-level type inference (top-level signatures may be omitted and are automatically generalized).
 - Supports statically specialized higher-order functions, capturing local lambdas (`\x -> ...`), and local recursive functions (`let`/`where`).
 - All closures are eliminated at compile time by `Spec`: captured variables become ordinary parameters with zero heap closures. Ordinary calls and recursion are supported without forcing full inlining; self-tail-recursive functions with scalar parameters lower to MIR loops (`SLoop`/`SContinue`).
-- Supports expression/pattern type annotations `(e :: T)`, operator sections `(1 +)`, `(+ 1)`, `do` notation, `if/then/else`, `case ... of`, as-patterns `xs@(y:ys)`, and integer literal patterns.
+- Supports expression/pattern type annotations `(e :: T)`, operator sections `(1 +)`, `(+ 1)`, `do` notation, `if/then/else`, `case ... of`, as-patterns `xs@(y:ys)`, and numeric literal patterns.
 
 ### Single-parameter type classes
 
@@ -62,7 +81,7 @@ This program prints `42`. Starting from `main`, the compiler specializes `twice`
 - `withRegion :: Int -> IO a -> IO a` carves a LIFO region of the requested byte capacity from the static `.bss` pool and reclaims it in O(1) on exit (up to 256 nested regions; exceeding capacity triggers deterministic trap `region capacity exceeded`).
 - Static escape enforcement:
   - Every region allocation (boxed constructors, `strAppend`/`showInt`/`readFile`/`newRef`, etc.) must occur inside an active region;
-  - The return type of `withRegion` must be **region-free** (`Int`, `Bool`, `()`, or unboxed ADTs containing only region-free fields)—`Str`, boxed ADTs, and `Ref` cannot escape a region;
+  - `withRegion` can return **region-free** values including `Int`, `Float`, `Double`, `Bool`, `()`, and unboxed ADTs containing only region-free fields.
   - Local variables defined inside a region go out of scope upon exiting the region.
 - `Ref a`: region-allocated mutable reference (`newRef` / `readRef` / `writeRef`); element type `a` must be region-free (enforced by static rule R10), preventing dangling pointers.
 
@@ -78,7 +97,6 @@ The following features are rejected during lexing, parsing, desugaring, speciali
 | Unsupported Feature | Error Message (substring) | Test |
 |---|---|---|
 | Record syntax (`data P = P { x :: Int }`, construction/update/pattern) | `record syntax is not supported` | `tests/err/record.hs` |
-| Floating-point literals (`3.14`, `1e5`) | `floating-point literals are not supported` | `tests/err/float.hs` |
 | List comprehensions (`[x | x <- xs]`) | `list comprehensions are not supported` | `tests/err/list_comprehension.hs` |
 | Infinite list ranges (`[1..]`, `[1,2..]`) | `infinite list ranges are not supported` | Parser |
 | Non-empty `deriving` | `deriving is not supported` | Parser |
@@ -96,9 +114,9 @@ The following features are rejected during lexing, parsing, desugaring, speciali
 
 ## 3. `FastPrelude` API Summary
 
-`lib/FastPrelude.hs` provides the GC-free standard library (fully exercised by `tests/ok/prelude_api.hs`):
+`lib/FastPrelude.hs` provides the GC-free standard library. The API tests include [prelude_api.hs](../tests/ok/prelude_api.hs) and [float.hs](../tests/ok/float.hs).
 
-- **Arithmetic, bitwise & comparisons**: `+`, `-`, `*`, `quot`, `rem`, `negate`, `abs`, `min`, `max`, `==`, `/=`, `<`, `<=`, `>`, `>=`, `andI`, `orI`, `xorI`, `shlI`, `shrI`
+- **Arithmetic, bitwise & comparisons**: `+`, `-`, `*`, `/`, `quot`, `rem`, `negate`, `abs`, `min`, `max`, `==`, `/=`, `<`, `<=`, `>`, `>=`, `andI`, `orI`, `xorI`, `shlI`, `shrI`
 - **Booleans & combinators**: `&&`, `||`, `not`, `otherwise`, `id`, `const`, `.`, `flip`, `$`, `fst`, `snd`, `Maybe`, `Either`, `Ordering`
 - **Characters & strings**: `ord`, `chr`, `isDigit`, `isUpper`, `isLower`, `isAlpha`, `isAlphaNum`, `isSpace`, `strLen`, `strAt`, `strSlice`, `strEq`, `strCmp`, `strAppend`, `showInt`, `strFromChars`, `strToChars`, `strConcat`, `strNull`
 - **Tail-recursive list library**: `reverse`, `map`, `filter`, `foldl`, `foldr`, `length`, `++`, `concat`, `concatMap`, `zip`, `zipWith`, `unzip`, `null`, `head`, `tail`, `last`, `init`, `take`, `drop`, `splitAt`, `span`, `takeWhile`, `dropWhile`, `replicate`, `sum`, `and`, `or`, `any`, `all`, `elemBy`, `lookupBy`, `enumFromTo`, `enumFromThenTo`

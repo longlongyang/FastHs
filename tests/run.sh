@@ -73,6 +73,15 @@ for src in ok/*.hs; do
         fail "class specialization" "unexpected method definitions in emitted LLVM"
       fi
     fi
+    if [ "$base" = "float" ] && [ "$opt" = "O0" ]; then
+      if grep -q 'fdiv float ' "$ll" && grep -q 'fadd double ' "$ll" &&
+         grep -q 'fcmp une double ' "$ll" &&
+         ! grep -Eq 'call .*@fast_rt_(f(32|64)_parse|decimal_bits)\(' "$ll"; then
+        pass "native float operations and compile-time decimal literals"
+      else
+        fail "float code generation" "unexpected arithmetic, comparison or literal conversion in emitted LLVM"
+      fi
+    fi
     extra_args=""
     if [ -f "$argsf" ]; then
       extra_args="$(cat "$argsf")"
@@ -170,6 +179,11 @@ if [ -n "$LAMBDA_BIN" ] && [ -x "$LAMBDA_BIN" ]; then
     fail "no-alloc/lambda-exe" "allocator symbols found: $bad_syms"
   else
     pass "no-alloc/lambda-exe"
+  fi
+  if nm "$LAMBDA_BIN" | grep -Eq 'fast_rt_(f32_|f64_|decimal_bits)'; then
+    fail "integer-only binary" "unused floating-point runtime linked"
+  else
+    pass "integer-only binary omits floating-point runtime"
   fi
 else
   fail "no-alloc/lambda-exe" "lambda binary not built"

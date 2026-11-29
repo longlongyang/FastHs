@@ -15,6 +15,7 @@ type FVar = (Str, MTy)
 data Atom
   = AVar FVar
   | AInt Int
+  | AFloat FPWidth Int
   | ABool Bool
   | AUnit
   | AStr Str
@@ -67,6 +68,7 @@ fpMain (FProg _ _ m) = m
 atomMTy :: Atom -> MTy
 atomMTy (AVar (_, t)) = t
 atomMTy (AInt _)      = MInt
+atomMTy (AFloat w _)  = MFloat w
 atomMTy (ABool _)     = MBool
 atomMTy AUnit         = MUnit
 atomMTy (AStr _)      = MStr
@@ -177,12 +179,13 @@ isSupportedPrim p =
   strEq p "fast.argCount" || strEq p "fast.argAt" || strEq p "fast.envHas" || strEq p "fast.envGet" ||
   strEq p "fast.procReset" || strEq p "fast.procArg" || strEq p "fast.procRun" ||
   strEq p "fast.exit" || strEq p "fast.panic" ||
-  strEq p "fast.withRegion" || strEq p "fast.newRef" || strEq p "fast.readRef" || strEq p "fast.writeRef"
+  strEq p "fast.withRegion" || strEq p "fast.newRef" || strEq p "fast.readRef" || strEq p "fast.writeRef" ||
+  strEq p "fast.decimalBits" || (case floatPrim p of { Just _ -> True; Nothing -> False })
 
 isAllocPrim :: Str -> Bool
 isAllocPrim p =
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
-  strEq p "fast.readFile"  || strEq p "fast.newRef"
+  strEq p "fast.readFile"  || strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
 
 maxInstancesPerHead :: Int
 maxInstancesPerHead = 5000
@@ -239,6 +242,8 @@ mtyOf loc ty st =
   case ty of
     TCon c [] ->
       if strEq c tyConInt then (MInt, st)
+      else if strEq c "Float" then (MFloat F32, st)
+      else if strEq c "Double" then (MFloat F64, st)
       else if strEq c tyConBool then (MBool, st)
       else if strEq c tyConStr then (MStr, st)
       else mtyOfData loc ty c [] st
@@ -705,6 +710,9 @@ applyClo inReg loc (Clo h us) vs st =
      else dieLoc loc (strConcat ["internal error: closure arity mismatch for ", headDisplayName h,
                                  ": expected ", showInt ar, ", got ", showInt (length allArgs)])
 
+decimalBits :: Int -> Str -> Int
+decimalBits = _primitive "fast.decimalBits"
+
 callClo :: Bool -> SLoc -> Head -> [Val] -> SpecState -> (FExp, SpecState)
 callClo inReg loc h vs st =
   case h of
@@ -751,6 +759,18 @@ callClo inReg loc h vs st =
                   then dieLoc eloc "Ref contents must be region-free"
                   else (FPrim "fast.writeRef" atoms, st)
                 _ -> dieLoc eloc "internal error: fast.writeRef arity mismatch"
+         else if strEq p "fast.intIdentity" then
+           case vs of
+             [VAtom a] -> (FAtom a, st)
+             _ -> dieLoc eloc "invalid fromInteger argument"
+         else if strEq p "fast.f32.parse" || strEq p "fast.f64.parse" then
+           let w = if strEq p "fast.f32.parse" then F32 else F64
+           in case vs of
+                [VAtom a@(AStr s)] ->
+                  let bits = decimalBits (fpBits w) s
+                  in if bits == -1 then (FPrim p [a], st) else (FAtom (AFloat w bits), st)
+                [VAtom a] -> (FPrim p [a], st)
+                _ -> dieLoc eloc "invalid fromDecimal argument"
          else if not (isSupportedPrim p) then
            dieLoc eloc (strConcat ["primitive '", p, "' is not supported by the FastHs backend"])
          else if isAllocPrim p && not inReg then
@@ -939,6 +959,7 @@ showFFun (FFun nm ps ret inReg body) =
 showAtom :: Atom -> Str
 showAtom (AVar (n, _)) = n
 showAtom (AInt k)      = showInt k
+showAtom (AFloat w k)  = strConcat [showMTy (MFloat w), " bits(", showInt k, ")"]
 showAtom (ABool b)     = if b then "true" else "false"
 showAtom AUnit         = "()"
 showAtom (AStr s)      = strConcat ["\"", s, "\""]

@@ -26,7 +26,7 @@ flowchart LR
 
 Stage responsibilities:
 
-1. **Lexer & Layout (`Fhs.Lexer`, `Fhs.Layout`)**: maps character literals to `Int`, rejects floating-point literals, and applies Haskell 2010 indentation layout (with bracket-depth isolation, `DoAndIfThenElse`, and `let`/`where` block closing).
+1. **Lexer & Layout (`Fhs.Lexer`, `Fhs.Layout`)** retain the spelling of decimal fractions and exponents until their precision is known, distinguish character codes from numeric literals, and apply Haskell 2010 indentation layout.
 2. **Parser (`Fhs.Syntax`, `Fhs.Parser`)** reads class and instance declarations and qualified signatures. It keeps operator chains flat for fixity resolution.
 3. **Loader & Renamer (`Fhs.Loader`, `Fhs.Rename`)**: topologically loads modules, injects `FastPrelude`, resolves expression/pattern operator precedence via shunting-yard, and distinguishes local vs. canonical qualified global names.
 4. **Desugaring (`Fhs.Desugar`)**:
@@ -36,6 +36,7 @@ Stage responsibilities:
 5. **Type inference (`Fhs.Types`, `Fhs.Classes`, `Fhs.Infer`)** checks each method implementation against its instance signature. It reduces class constraints through the instance and superclass declarations before generalizing each group of top-level bindings. Local bindings remain monomorphic.
 6. **Static Closure Elimination & Monomorphization (`Fhs.Spec`)**:
    - Starting at `main`, resolve each method to its implementation or default using the concrete class argument. The resolved function enters the ordinary specialization cache, including when passed to a higher-order function.
+   - Round decimal literals once after selecting the built-in `Float` or `Double` instance. MIR carries the width and exact bits, and LLVM emits typed constants, arithmetic instructions, and IEEE comparisons.
    - Tracks compile-time values `Val = VAtom Atom | VClo Clo` in direct style (zero nested recursive CPS closures) with `StrMap`-indexed memoization;
    - Lifts local lambdas and recursive lambda groups (`LamGroup`) to top-level first-order functions with captured variables flattened into ordinary parameters;
    - Syntactically flattens `FastPrelude.$` and special-cases `FastPrelude.withRegion` so region bodies evaluate with `inRegion = True`;
@@ -65,9 +66,10 @@ Stage responsibilities:
   - All dynamic allocations come from `static uint8_t fast_pool[FAST_POOL_SIZE]` in `.bss` (default 1 GiB, configurable via `--pool=BYTES`; the driver automatically adds `-mcmodel=medium -no-pie` when pool ≥ 2 GiB). Untouched virtual pages consume no physical RSS.
   - Region stack supports up to 256 nested frames with 8-byte aligned bump allocation and O(1) watermark reset on `region_exit`; capacity exhaustion traps deterministically with exit code 1.
 - **Data Layout & ABI**:
-  - `Int` -> `i64`, `Bool` -> `i1`, `()`/`World` -> `i8`, `Str` -> `{ ptr, i64 }`, `MBox`/`MRef` -> `ptr`, unboxed ADTs -> `%Ln = type { i64, ... }` (leading constructor tag).
+  - `Int` -> `i64`, `Float` -> `float`, `Double` -> `double`, `Bool` -> `i1`, `()`/`World` -> `i8`, `Str` -> `{ ptr, i64 }`, `MBox`/`MRef` -> `ptr`, unboxed ADTs -> `%Ln = type { i64, ... }` (leading constructor tag).
   - Across the C runtime boundary, `Str` is passed as separate `(ptr, i64)` arguments and returned via a caller-supplied `FastStr *out` pointer to avoid platform struct-ABI discrepancies.
   - Unboxed aggregate arguments are borrowed read-only via `ptr`; unboxed aggregate returns write into a hidden first parameter `ptr %out`.
+- **Floating-point text conversion** uses the same decimal parser in the compiler and runtime. It compares decimal digits with exact binary midpoints using a fixed-size stack buffer. Formatting selects the shortest significand that rounds back to the input value. The native linker discards unused conversion and I/O routines.
 - **No-Allocation Safety Argument**:
   - `rt/fastrt.c` includes neither `<stdlib.h>` nor `<stdio.h>` and uses no heap allocator; `nm -u fastrt.o` exposes only 11 low-level POSIX symbols (`write`, `read`, `open`, `close`, `lseek`, `_exit`, `fork`, `execve`, `waitpid`, `environ`, `__errno_location`).
   - Emitted LLVM IR may only declare `@fast_rt_*` and `@llvm.*`; `tests/run.sh` additionally checks final executables via `nm -D` to confirm zero `malloc`/`free`/`mmap`/`sbrk`/C++ `operator new` symbols.

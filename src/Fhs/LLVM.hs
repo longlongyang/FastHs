@@ -91,6 +91,8 @@ internConstCell layIdx tag st@(EmitState ls r nt nl mm ml sm sl cm cl t lh) =
 
 llTy :: MTy -> Str
 llTy MInt      = "i64"
+llTy (MFloat F32) = "float"
+llTy (MFloat F64) = "double"
 llTy MBool     = "i1"
 llTy MUnit     = "i8"
 llTy MStr      = "{ ptr, i64 }"
@@ -100,6 +102,7 @@ llTy (MRef _)  = "ptr"
 
 llZeroVal :: MTy -> Str
 llZeroVal MInt      = "i64 0"
+llZeroVal (MFloat w) = strAppend (llTy (MFloat w)) " 0.0"
 llZeroVal MBool     = "i1 false"
 llZeroVal MUnit     = "i8 0"
 llZeroVal MStr      = "{ ptr, i64 } zeroinitializer"
@@ -195,6 +198,19 @@ emitHeader fd =
     , "declare ptr @fast_rt_alloc(i64)"
     , "declare void @fast_rt_print_int(i64)"
     , "declare i64 @fast_rt_read_int()"
+    , "declare i64 @fast_rt_decimal_bits(i64, ptr, i64)"
+    , "declare float @fast_rt_f32_parse(ptr, i64)"
+    , "declare double @fast_rt_f64_parse(ptr, i64)"
+    , "declare float @fast_rt_f32_read()"
+    , "declare double @fast_rt_f64_read()"
+    , "declare void @fast_rt_f32_print(float)"
+    , "declare void @fast_rt_f64_print(double)"
+    , "declare void @fast_rt_f32_show(ptr, float)"
+    , "declare void @fast_rt_f64_show(ptr, double)"
+    , "declare i64 @fast_rt_f32_truncate(float)"
+    , "declare i64 @fast_rt_f64_truncate(double)"
+    , "declare float @llvm.fabs.f32(float)"
+    , "declare double @llvm.fabs.f64(double)"
     , "declare void @fast_rt_put_str(i64, ptr, i64)"
     , "declare void @fast_rt_put_int(i64, i64)"
     , "declare void @fast_rt_put_char(i64, i64)"
@@ -288,6 +304,8 @@ emitStmts fd (s:ss) st =
 
 loadScalar :: Int -> Operand -> EmitState -> IO (Str, EmitState)
 loadScalar _  (OInt k)  st = return (showInt k, st)
+loadScalar _ (OFloat w k) st =
+  return (strConcat ["bitcast (i", showInt (fpBits w), " ", showInt k, " to ", llTy (MFloat w), ")"], st)
 loadScalar _  (OBool b) st = return (if b then "true" else "false", st)
 loadScalar _  OUnit     st = return ("0", st)
 loadScalar _  (OStr s)  st =
@@ -575,7 +593,59 @@ emitPrim fd dst p ops st =
   else if strEq p "fast.xorI" then case ops of { [a, b] -> emitBinArith fd dst "xor" a b st; _ -> badPrim p }
   else if strEq p "fast.shlI" then case ops of { [a, b] -> emitShift fd dst "shl" a b st; _ -> badPrim p }
   else if strEq p "fast.shrI" then case ops of { [a, b] -> emitShift fd dst "lshr" a b st; _ -> badPrim p }
-  else emitRtPrim fd dst p ops st
+  else if strEq p "fast.decimalBits" then
+    case ops of
+      [width, s] -> do
+        (bits, st1) <- loadScalar fd width st
+        (ptr, len, st2) <- loadStrParts fd s st1
+        storeInstr fd dst (strConcat ["call i64 @fast_rt_decimal_bits(i64 ", bits, ", ptr ", ptr, ", i64 ", len, ")"]) st2
+      _ -> badPrim p
+  else case floatPrim p of
+         Just (w, op) -> emitFloatPrim fd dst w op ops st
+         Nothing -> emitRtPrim fd dst p ops st
+
+storeInstr :: Int -> MVar -> Str -> EmitState -> IO EmitState
+storeInstr fd dst instr st = do
+  let (t, st1) = freshTmp st
+  emitLn fd (strConcat [t, " = ", instr])
+  emitLn fd (strConcat ["store ", llTy (mvTy dst), " ", t, ", ptr ", varPtr dst])
+  return st1
+
+emitFloatPrim :: Int -> MVar -> FPWidth -> FPOp -> [Operand] -> EmitState -> IO EmitState
+emitFloatPrim fd dst w op ops st =
+  let ty = llTy (MFloat w)
+      rt = strConcat ["@fast_rt_", showMTy (MFloat w), "_"]
+      unary prefix suffix a = do
+        (v, s) <- loadScalar fd a st
+        storeInstr fd dst (strConcat [prefix, v, suffix]) s
+      binary instr a b = do
+        (x, s1) <- loadScalar fd a st
+        (y, s2) <- loadScalar fd b s1
+        storeInstr fd dst (strConcat [instr, " ", ty, " ", x, ", ", y]) s2
+  in case (op, ops) of
+       (FPBinary instr, [a, b]) -> binary instr a b
+       (FPCompare predName, [a, b]) -> binary (strAppend "fcmp " predName) a b
+       (FPNeg, [a]) -> unary (strConcat ["fneg ", ty, " "]) "" a
+       (FPAbs, [a]) -> unary (strConcat ["call ", ty, " @llvm.fabs.", showMTy (MFloat w), "(", ty, " "]) ")" a
+       (FPFromInt, [a]) -> unary "sitofp i64 " (strAppend " to " ty) a
+       (FPConvert, [a]) ->
+         let cast = case w of { F32 -> "fptrunc double "; F64 -> "fpext float " }
+         in unary cast (strAppend " to " ty) a
+       (FPTruncate, [a]) -> unary (strConcat ["call i64 ", rt, "truncate(", ty, " "]) ")" a
+       (FPParse, [a]) -> do
+         (ptr, len, s) <- loadStrParts fd a st
+         storeInstr fd dst (strConcat ["call ", ty, " ", rt, "parse(ptr ", ptr, ", i64 ", len, ")"]) s
+       (FPRead, [_]) -> storeInstr fd dst (strConcat ["call ", ty, " ", rt, "read()"]) st
+       (FPPrint, [a, _]) -> do
+         (v, s) <- loadScalar fd a st
+         emitLn fd (strConcat ["call void ", rt, "print(", ty, " ", v, ")"])
+         emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
+         return s
+       (FPShow, [a]) -> do
+         (v, s) <- loadScalar fd a st
+         emitLn fd (strConcat ["call void ", rt, "show(ptr ", varPtr dst, ", ", ty, " ", v, ")"])
+         return s
+       _ -> die "internal error: invalid floating-point primitive operands"
 
 badPrim :: Str -> a
 badPrim p = die (strAppend "internal error: unsupported primitive in LLVM backend: " p)

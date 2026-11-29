@@ -531,6 +531,8 @@ canStartAPat :: [Token] -> Bool
 canStartAPat (Token _ TkUnderscore : _) = True
 canStartAPat (Token _ (TkVar _)    : _) = True
 canStartAPat (Token _ (TkInt _)    : _) = True
+canStartAPat (Token _ (TkFloat _)  : _) = True
+canStartAPat (Token _ (TkChar _)   : _) = True
 canStartAPat (Token _ (TkStr _)    : _) = True
 canStartAPat (Token _ (TkCon _)    : _) = True
 canStartAPat (Token _ (TkQCon _ _) : _) = True
@@ -580,6 +582,8 @@ parseConPat (Token loc (TkQCon m c) : r) =
 parseConPat (Token loc (TkSym s) : Token _ (TkInt n) : r) =
   if strEq s "-" then (PInt loc (negate n), r)
   else parseErr (Token loc (TkSym s) : r) "unexpected symbol in pattern"
+parseConPat (Token loc (TkSym s) : Token _ (TkFloat num) : r) =
+  if strEq s "-" then (PFloat loc (strAppend "-" num), r) else dieLoc loc "expected '-' in numeric pattern"
 parseConPat ts = parseAPat ts
 
 parseConPatArgs :: [Token] -> [Pat] -> ([Pat], [Token])
@@ -596,6 +600,8 @@ parseAPat (Token loc (TkVar v) : Token _ TkAt : r) =
   in (PAs loc v p, r1)
 parseAPat (Token loc (TkVar v) : r) = (PVar loc v, r)
 parseAPat (Token loc (TkInt n) : r) = (PInt loc n, r)
+parseAPat (Token loc (TkFloat s) : r) = (PFloat loc s, r)
+parseAPat (Token loc (TkChar n) : r) = (PChar loc n, r)
 parseAPat (Token loc (TkStr _) : _) = dieLoc loc "string literal patterns are not supported"
 parseAPat (Token loc (TkCon c) : r) =
   case r of
@@ -642,6 +648,8 @@ canStartAExpr (Token _ (TkQVar _ _) : _) = True
 canStartAExpr (Token _ (TkCon _)    : _) = True
 canStartAExpr (Token _ (TkQCon _ _) : _) = True
 canStartAExpr (Token _ (TkInt _)    : _) = True
+canStartAExpr (Token _ (TkFloat _)  : _) = True
+canStartAExpr (Token _ (TkChar _)   : _) = True
 canStartAExpr (Token _ (TkStr _)    : _) = True
 canStartAExpr (Token _ TkPrimitive  : _) = True
 canStartAExpr (Token _ TkLParen     : _) = True
@@ -852,6 +860,8 @@ parseAExpr (Token loc (TkQVar m v) : r)    = checkNoRec (EVar loc (QName (Just m
 parseAExpr (Token loc (TkCon c) : r)       = checkNoRec (ECon loc (QName Nothing c)) r
 parseAExpr (Token loc (TkQCon m c) : r)    = checkNoRec (ECon loc (QName (Just m) c)) r
 parseAExpr (Token loc (TkInt n) : r)       = (EInt loc n, r)
+parseAExpr (Token loc (TkFloat s) : r)     = (EFloat loc s, r)
+parseAExpr (Token loc (TkChar n) : r)      = (EChar loc n, r)
 parseAExpr (Token loc (TkStr s) : r)       = (EStr loc s, r)
 parseAExpr (Token loc TkPrimitive : Token _ (TkStr p) : r) = (EPrim loc p, r)
 parseAExpr (Token loc TkPrimitive : ts)    = parseErr ts "expected string literal after '_primitive'"

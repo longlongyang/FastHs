@@ -309,8 +309,19 @@ diBoxed (DataInfo _ _ _ b) = b
 -- Monomorphic / MIR Types and Layouts
 -- =========================================================================
 
+data FPWidth = F32 | F64
+
+fpBits :: FPWidth -> Int
+fpBits F32 = 32
+fpBits F64 = 64
+
+otherWidth :: FPWidth -> FPWidth
+otherWidth F32 = F64
+otherWidth F64 = F32
+
 data MTy
   = MInt
+  | MFloat FPWidth
   | MBool
   | MUnit
   | MStr
@@ -320,6 +331,7 @@ data MTy
 
 mtyEq :: MTy -> MTy -> Bool
 mtyEq MInt      MInt      = True
+mtyEq (MFloat a) (MFloat b) = fpBits a == fpBits b
 mtyEq MBool     MBool     = True
 mtyEq MUnit     MUnit     = True
 mtyEq MStr      MStr      = True
@@ -346,6 +358,7 @@ isScalarMTy _         = True
 
 isRegionFree :: [Layout] -> MTy -> Bool
 isRegionFree _  MInt      = True
+isRegionFree _  (MFloat _) = True
 isRegionFree _  MBool     = True
 isRegionFree _  MUnit     = True
 isRegionFree _  MStr      = False
@@ -356,6 +369,8 @@ isRegionFree ls (MData i) =
 
 showMTy :: MTy -> Str
 showMTy MInt      = "i64"
+showMTy (MFloat F32) = "f32"
+showMTy (MFloat F64) = "f64"
 showMTy MBool     = "bool"
 showMTy MUnit     = "unit"
 showMTy MStr      = "str"
@@ -365,6 +380,7 @@ showMTy (MRef t)  = strConcat ["ref(", showMTy t, ")"]
 
 mtySize :: [Layout] -> MTy -> Int
 mtySize _  MInt      = 8
+mtySize _  (MFloat _) = 8  -- conservative aligned slot size, as for Bool
 mtySize _  MBool     = 8
 mtySize _  MUnit     = 8
 mtySize _  MStr      = 16
@@ -377,3 +393,46 @@ layoutSize ls i =
   let ly = nth ls i
       fieldsBytes = sum (map (\(_, fs) -> sum (map (mtySize ls) fs)) (lyCons ly))
   in 8 + fieldsBytes
+
+-- One description drives primitive validation and LLVM instruction selection.
+data FPOp = FPBinary Str | FPCompare Str | FPNeg | FPAbs | FPFromInt | FPConvert
+          | FPTruncate | FPParse | FPRead | FPPrint | FPShow
+
+floatPrim :: Str -> Maybe (FPWidth, FPOp)
+floatPrim p =
+  let op w =
+        let name = strDrop 9 p
+            found instr = Just (w, instr)
+        in if strEq name "add" then found (FPBinary "fadd")
+           else if strEq name "sub" then found (FPBinary "fsub")
+           else if strEq name "mul" then found (FPBinary "fmul")
+           else if strEq name "div" then found (FPBinary "fdiv")
+           else if elemStr name ["oeq", "une", "olt", "ole", "ogt", "oge"] then found (FPCompare name)
+           else if strEq name "neg" then found FPNeg
+           else if strEq name "abs" then found FPAbs
+           else if strEq name "fromInt" then found FPFromInt
+           else if strEq name "convert" then found FPConvert
+           else if strEq name "truncate" then found FPTruncate
+           else if strEq name "parse" then found FPParse
+           else if strEq name "read" then found FPRead
+           else if strEq name "print" then found FPPrint
+           else if strEq name "show" then found FPShow
+           else Nothing
+  in if strStartsWith "fast.f32." p then op F32
+     else if strStartsWith "fast.f64." p then op F64 else Nothing
+
+floatPrimSig :: FPWidth -> FPOp -> ([MTy], MTy)
+floatPrimSig w op =
+  let t = MFloat w
+  in case op of
+       FPBinary _  -> ([t, t], t)
+       FPCompare _ -> ([t, t], MBool)
+       FPNeg       -> ([t], t)
+       FPAbs       -> ([t], t)
+       FPFromInt   -> ([MInt], t)
+       FPConvert   -> ([MFloat (otherWidth w)], t)
+       FPTruncate  -> ([t], MInt)
+       FPParse     -> ([MStr], t)
+       FPRead      -> ([MUnit], t)
+       FPPrint     -> ([t, MUnit], MUnit)
+       FPShow      -> ([t], MStr)

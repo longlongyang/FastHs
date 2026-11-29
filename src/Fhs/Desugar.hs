@@ -363,6 +363,19 @@ convEqns tbl env loc eqns st =
                   (body, st3) = matchRows tbl env loc (map fst params) rows (FailTrap loc) st2
               in mkExp loc (CLam loc uid params body) st3
 
+-- Keep the integer payload of fromInteger monomorphic, including when
+-- compiling a program that opts out of FastPrelude.
+convNumber :: Tables -> SLoc -> Node -> ConvState -> (Exp, ConvState)
+convNumber tbl loc payload st =
+  let (raw, st1) = mkExp loc payload st
+      hook = case payload of { CLit _ -> "FastPrelude.fromInteger"; _ -> "FastPrelude.fromDecimal" }
+  in case lookupSig tbl hook of
+       Just _ -> let (fn, st2) = convGlobal tbl loc hook st1
+                 in mkExp loc (CApp fn [raw]) st2
+       Nothing -> case payload of
+                    CLit _ -> (raw, st1)
+                    _ -> dieLoc loc "floating-point literal requires FastPrelude.fromDecimal"
+
 convExpr :: Tables -> LocalEnv -> Expr -> ConvState -> (Exp, ConvState)
 convExpr tbl env expr st =
   case expr of
@@ -382,12 +395,15 @@ convExpr tbl env expr st =
       in case lookupConInfo tbl cnm of
            Just ci -> convConInfo loc ci st
            Nothing -> dieLoc loc (strAppend "unknown constructor: " cnm)
-    EInt loc n -> mkExp loc (CLit n) st
+    EInt loc n -> convNumber tbl loc (CLit n) st
+    EFloat loc s -> convNumber tbl loc (CStr s) st
+    EChar loc n -> mkExp loc (CLit n) st
     EStr loc s -> mkExp loc (CStr s) st
     EPrim loc p -> dieLoc loc (strAppend "unexpected bare primitive: " p)
     ENeg loc e ->
       case stripEParen e of
-        EInt _ n -> mkExp loc (CLit (negate n)) st
+        EInt _ n -> convNumber tbl loc (CLit (negate n)) st
+        EFloat _ s -> convNumber tbl loc (CStr (strAppend "-" s)) st
         _ ->
           let (negFn, st1) = convGlobal tbl loc "FastPrelude.negate" st
               (ce, st2)    = convExpr tbl env e st1
@@ -635,6 +651,8 @@ patFailPoints tbl pat =
     PWild _             -> 0
     PVar _ _            -> 0
     PInt _ _            -> 1
+    PFloat _ _          -> 1
+    PChar _ _           -> 1
     PStr _ _            -> 1
     PTuple _ ps         -> sum (map (patFailPoints tbl) ps)
     PList _ ps          -> length ps + 1 + sum (map (patFailPoints tbl) ps)
@@ -745,15 +763,19 @@ matchPats tbl env ((x, pat) : rest) body failAct st =
     PInfix loc l q r ->
       matchCon tbl env loc x (showQName q) [l, r] rest body failAct st
     PInt loc n ->
-      matchIntPat tbl env loc x n rest body failAct st
+      matchNumberPat tbl env loc x (EInt loc n) rest body failAct st
+    PFloat loc s ->
+      matchNumberPat tbl env loc x (EFloat loc s) rest body failAct st
+    PChar loc n ->
+      matchNumberPat tbl env loc x (EChar loc n) rest body failAct st
     PStr loc _ ->
       dieLoc loc "string literal patterns are not supported"
     PInfixChain loc _ _ ->
       dieLoc loc "internal error: unresolved pattern infix chain reached Desugar"
 
-matchIntPat :: Tables -> LocalEnv -> SLoc -> Str -> Int -> [(Str, Pat)] -> MatchBody -> FailAction -> ConvState -> (Exp, ConvState)
-matchIntPat tbl env loc x n rest body failAct st =
-  let (litE, st1) = mkExp loc (CLit n) st
+matchNumberPat :: Tables -> LocalEnv -> SLoc -> Str -> Expr -> [(Str, Pat)] -> MatchBody -> FailAction -> ConvState -> (Exp, ConvState)
+matchNumberPat tbl env loc x literal rest body failAct st =
+  let (litE, st1) = convExpr tbl env literal st
       (eqFn, st2) = convGlobal tbl loc "FastPrelude.==" st1
       (vx,   st3) = mkVar loc x st2
       (cmp,  st4) = mkExp loc (CApp eqFn [vx, litE]) st3

@@ -327,6 +327,8 @@ int64_t fast_rt_read_int(void) {
     return (int64_t)acc;
 }
 
+#include "float.inc"
+
 /* File I/O */
 static const char *copy_path(const char *p, int64_t len) {
     if (len < 0 || (size_t)len >= PATH_BUF_SIZE) {

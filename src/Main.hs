@@ -108,7 +108,8 @@ compilePipeline (Opts incs out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir _
               Just sz -> [strConcat ["-DFAST_POOL_SIZE=", showInt sz, "ULL"]]
               Nothing -> []
           clangArgs =
-            ["clang", strAppend "-O" (showInt lvl), "-Wno-override-module", "-fno-stack-protector", "-fno-builtin"]
+            ["clang", strAppend "-O" (showInt lvl), "-Wno-override-module", "-fno-stack-protector", "-fno-builtin",
+             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
             ++ modelArgs ++ poolArgs ++ [llPath, rtPath, "-o", binPath]
       rc <- system clangArgs
       when (rc /= 0) $

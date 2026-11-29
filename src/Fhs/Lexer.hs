@@ -11,6 +11,8 @@ data TokKind
   | TkQSym Str Str
   | TkQConSym Str Str
   | TkInt Int
+  | TkFloat Str
+  | TkChar Int
   | TkStr Str
   | TkCase
   | TkClass
@@ -75,6 +77,8 @@ showTokKind (TkQCon m s)    = strConcat ["QCon(", m, ".", s, ")"]
 showTokKind (TkQSym m s)    = strConcat ["QSym(", m, ".", s, ")"]
 showTokKind (TkQConSym m s) = strConcat ["QConSym(", m, ".", s, ")"]
 showTokKind (TkInt n)       = strConcat ["Int(", showInt n, ")"]
+showTokKind (TkFloat s)     = strConcat ["Float(", s, ")"]
+showTokKind (TkChar n)      = strConcat ["Char(", showInt n, ")"]
 showTokKind (TkStr s)       = strConcat ["Str(", showInt (strLen s), ":\"", s, "\")"]
 showTokKind TkCase          = "Kw(case)"
 showTokKind TkClass         = "Kw(class)"
@@ -304,8 +308,8 @@ scanChar loc src n i line col =
        then (ch, i1 + 1, ln1, cl1 + 1)
        else dieLoc loc "unterminated char literal"
 
-scanNumber :: SLoc -> Str -> Int -> Int -> Int -> Int -> (Int, Int, Int)
-scanNumber loc src n i line col =
+scanNumber :: SLoc -> Str -> Int -> Int -> (TokKind, Int)
+scanNumber loc src n i =
   if i + 1 < n && strAt src i == '0' && (strAt src (i + 1) == 'x' || strAt src (i + 1) == 'X')
   then
     let goHex j acc cnt =
@@ -315,19 +319,21 @@ scanNumber loc src n i line col =
     in case goHex (i + 2) 0 0 of
          (val, j, cnt) ->
            if cnt == 0 then dieLoc loc "invalid hex integer literal"
-           else (val, j, col + (j - i))
+           else (TkInt val, j)
   else
-    let goDec j acc =
-          if j < n && isDigit (strAt src j)
-          then goDec (j + 1) (acc * 10 + (strAt src j - '0'))
-          else (acc, j)
-    in case goDec i 0 of
-         (val, j) ->
-           if j + 1 < n && strAt src j == '.' && isDigit (strAt src (j + 1))
-           then dieLoc loc "floating-point literals are not supported"
-           else if j < n && (strAt src j == 'e' || strAt src j == 'E')
-                then dieLoc loc "floating-point literals are not supported"
-                else (val, j, col + (j - i))
+    let digits j = if j < n && isDigit (strAt src j) then digits (j + 1) else j
+        whole = digits i
+        frac = if whole + 1 < n && strAt src whole == '.' && isDigit (strAt src (whole + 1))
+               then digits (whole + 1) else whole
+        floating end = (TkFloat (strSlice src i (end - i)), end)
+        integer j acc = if j == whole then acc else integer (j + 1) (acc * 10 + (strAt src j - '0'))
+    in if frac < n && (strAt src frac == 'e' || strAt src frac == 'E') then
+         let j = frac + 1
+             start = if j < n && (strAt src j == '+' || strAt src j == '-') then j + 1 else j
+             end = digits start
+         in if start == end then dieLoc loc "expected digits in floating-point exponent" else floating end
+       else if frac /= whole then floating frac
+       else (TkInt (integer i 0), whole)
 
 -- Scan possibly qualified ConId chain: A, A.B, A.B.x, A.B.Con, A.B.+
 scanQualCon :: Str -> Int -> Int -> Int -> Str -> (TokKind, Int, Int)
@@ -404,10 +410,10 @@ lexSource file src =
                                              (s, i1, ln1, cl1) -> go i1 ln1 cl1 (Token loc (TkStr s) : acc)
                                  else if c == '\''
                                       then case scanChar loc src n (i + 1) line (col + 1) of
-                                             (ch, i1, ln1, cl1) -> go i1 ln1 cl1 (Token loc (TkInt ch) : acc)
+                                             (ch, i1, ln1, cl1) -> go i1 ln1 cl1 (Token loc (TkChar ch) : acc)
                                  else if isDigit c
-                                      then case scanNumber loc src n i line col of
-                                             (val, j, cl1) -> go j line cl1 (Token loc (TkInt val) : acc)
+                                      then case scanNumber loc src n i of
+                                             (tk, j) -> go j line (col + (j - i)) (Token loc tk : acc)
                                  else if isUpper c
                                       then case scanQualCon src n i col "" of
                                              (tk, j, cl1) -> go j line cl1 (Token loc tk : acc)

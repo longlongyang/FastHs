@@ -6,7 +6,7 @@
 
 ## 1. Bootstrap Architecture & Seed
 
-FastHs is **fully self-hosted** and requires neither MicroHs nor GHC. A deterministic LLVM IR seed is committed at `bootstrap/fhs.ll.gz` (~1.2 MB, compressed from the stage2 fixpoint IR via `gzip -9 -n`), so building and bootstrapping FastHs requires only `clang`, `gzip`, and `make`.
+FastHs is **fully self-hosted**. The repository includes a deterministic LLVM IR seed at `bootstrap/fhs.ll.gz` (1.25 MiB after compressing the stage2 fixpoint with `gzip -9 -n`). Building from the seed requires `clang`, `gzip`, and `make`.
 
 Three-stage bootstrap pipeline:
 
@@ -44,14 +44,14 @@ make clean
 
 The seed and both self-hosted stages were verified on Linux x86-64 (Intel Core i7-9750H, clang 18.1.3).
 
-- Stage2 emitted `9.63 MiB` of stage3 LLVM IR in `1.21 s` (`0.60 s` user, `0.61 s` sys) with a peak RSS of `1,115,036 KiB`.
-- Compiling and linking the stage2 `bin/fhs` took `11.97 s` and produced an `825 KiB` native executable.
+- Stage2 emitted `10.00 MiB` of stage3 LLVM IR in `1.26 s` (`0.85 s` user, `0.40 s` sys) with a peak RSS of `1,203,748 KiB`.
+- Compiling and linking the stage2 `bin/fhs` took `13.01 s` and produced an `866 KiB` native executable.
 - **Byte-for-byte comparison**: both `cmp bin/fhs.ll build/fhs-stage3.ll` and `gzip -dc bootstrap/fhs.ll.gz | cmp - bin/fhs.ll` exit 0.
 - **Fixpoint SHA-256**:
 
 ```text
-0af236f5d955fb202003c6fa56716ebfe4ede7532c9eca44db9d20e42ab65724  bin/fhs.ll
-0af236f5d955fb202003c6fa56716ebfe4ede7532c9eca44db9d20e42ab65724  build/fhs-stage3.ll
+d57f09cab47a2fd45c6df4b6855c0591488561264db0320820795fffbd787a61  bin/fhs.ll
+d57f09cab47a2fd45c6df4b6855c0591488561264db0320820795fffbd787a61  build/fhs-stage3.ll
 ```
 
 ## 4. Updating the Seed (`update-seed`)

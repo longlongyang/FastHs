@@ -107,6 +107,8 @@ builtinTypeScope :: StrMap [Str]
 builtinTypeScope =
   smFromList
     [ ("Int",  ["Int"])
+    , ("Float", ["Float"])
+    , ("Double", ["Double"])
     , ("Bool", ["Bool"])
     , ("Str",  ["Str"])
     , ("Ref",  ["Ref"])
@@ -308,6 +310,8 @@ patBoundVars p0 =
   let go (PWild _)            acc = acc
       go (PVar _ v)           acc = v : acc
       go (PInt _ _)           acc = acc
+      go (PFloat _ _)         acc = acc
+      go (PChar _ _)          acc = acc
       go (PStr _ _)           acc = acc
       go (PCon _ _ ps)        acc = foldl (\a x -> go x a) acc ps
       go (PInfixChain _ p os) acc = foldl (\a (_, _, r) -> go r a) (go p acc) os
@@ -442,6 +446,8 @@ renamePat sc pat =
     PWild loc          -> PWild loc
     PVar loc v         -> PVar loc v
     PInt loc n         -> PInt loc n
+    PFloat loc s       -> PFloat loc s
+    PChar loc n        -> PChar loc n
     PStr loc _         -> dieLoc loc "string literal patterns are not supported"
     PCon loc q ps      -> PCon loc (resolveCon sc loc q) (map (renamePat sc) ps)
     PInfixChain loc p0 ops ->
@@ -471,6 +477,8 @@ renameExpr sc locals expr =
     EVar loc q        -> EVar loc (resolveVal sc locals loc q)
     ECon loc q        -> ECon loc (resolveCon sc loc q)
     EInt loc n        -> EInt loc n
+    EFloat loc s      -> EFloat loc s
+    EChar loc n       -> EChar loc n
     EStr loc s        -> EStr loc s
     EPrim loc p       -> EPrim loc p
     EApp loc f a      -> EApp loc (renameExpr sc locals f) (renameExpr sc locals a)

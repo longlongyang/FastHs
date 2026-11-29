@@ -26,7 +26,7 @@ flowchart LR
 
 各阶段职责：
 
-1. **词法与缩进布局（`Fhs.Lexer`、`Fhs.Layout`）**：将字符字面量映射为整数、拒绝浮点字面量，并实现 Haskell 2010 缩进布局规则（含括号深度隔离、`DoAndIfThenElse` 与 `let`/`where` 块闭合）。
+1. **词法与缩进布局（`Fhs.Lexer`、`Fhs.Layout`）** 保留小数和科学计数法字面量的原文，供确定精度后舍入，区分字符编码和数值字面量，并实现 Haskell 2010 缩进布局规则。
 2. **语法分析（`Fhs.Syntax`、`Fhs.Parser`）** 解析类、实例和带约束的类型签名，并保留运算符链供后续按优先级重组。
 3. **模块加载与重命名（`Fhs.Loader`、`Fhs.Rename`）**：按导入依赖拓扑加载模块，隐式注入 `FastPrelude`，通过调度场算法（shunting-yard）按优先级重组表达式与模式运算符，并区分局部与规范化全局名。
 4. **核心降级（`Fhs.Desugar`）**：
@@ -36,6 +36,7 @@ flowchart LR
 5. **类型推导（`Fhs.Types`、`Fhs.Classes`、`Fhs.Infer`）** 根据实例签名检查每个方法体，在顶层绑定组泛化前利用实例和超类声明化简约束。局部绑定保持单态。
 6. **静态闭包消除与单态化（`Fhs.Spec`）**：
    - 从 `main` 开始，根据具体类型选中方法的实例实现或默认实现。该函数进入已有的特化缓存，方法作为高阶参数传递时也走同一路径。
+   - 选中内置的 `Float` 或 `Double` 实例后，将十进制字面量一次舍入到对应精度。MIR 保存位宽和精确位模式，LLVM 输出带类型的常量、算术指令及 IEEE 比较指令。
    - 维护编译期值 `Val = VAtom Atom | VClo Clo`，采用直接风格（无嵌套递归 CPS 闭包）进行特化与记忆化（`StrMap` 索引）；
    - 将局部 lambda 与局部递归函数组（`LamGroup`）提升为顶层一阶函数，捕获变量展平为普通参数；
    - 对 `FastPrelude.$` 与 `FastPrelude.withRegion` 做语法级扁平化与 η-展开，确保 `withRegion` 内部体在 `inRegion = True` 上下文中求值；
@@ -65,9 +66,10 @@ flowchart LR
   - 全部动态分配来自全局 `.bss` 静态数组 `static uint8_t fast_pool[FAST_POOL_SIZE]`（默认 1 GiB，可通过 `--pool=BYTES` 调整；≥ 2 GiB 时编译器自动传递 `-mcmodel=medium -no-pie`）。未触碰的虚拟页不占用物理内存（RSS）。
   - 区域栈最大深度 256，8 字节对齐 bump 指针分配，`region_exit` O(1) 复位水位线；溢出即输出诊断并以退出码 1 终止。
 - **数据布局与 ABI**：
-  - `Int` -> `i64`，`Bool` -> `i1`，`()`/`World` -> `i8`，`Str` -> `{ ptr, i64 }`，`MBox`/`MRef` -> `ptr`，非装箱 ADT -> `%Ln = type { i64, ... }`（首个字段为构造子 tag）。
+  - `Int` -> `i64`，`Float` -> `float`，`Double` -> `double`，`Bool` -> `i1`，`()`/`World` -> `i8`，`Str` -> `{ ptr, i64 }`，`MBox`/`MRef` -> `ptr`，非装箱 ADT -> `%Ln = type { i64, ... }`（首个字段为构造子 tag）。
   - 跨 C 运行时边界时，`Str` 拆分为 `(ptr, i64)` 传入，返回 `Str` 通过调用方提供的 `FastStr *out` 指针写回，规避平台结构体传参 ABI 差异。
   - 非装箱聚合参数通过 `ptr` 只读借用传递，非装箱聚合返回值通过隐藏首参 `ptr %out` 写回调用方栈槽。
+- **浮点数的文本转换**在编译器和运行时共用同一个十进制解析器。解析器用固定大小的栈缓冲区将输入与精确的二进制舍入中点比较。格式化选择能读回原值的最短有效数字，链接器会移除程序未使用的转换与输入输出函数。
 - **无分配安全论证**：
   - `rt/fastrt.c` 不包含 `<stdlib.h>`/`<stdio.h>`，不使用任何堆分配器；`nm -u fastrt.o` 仅包含 11 个 POSIX 底层符号（`write`、`read`、`open`、`close`、`lseek`、`_exit`、`fork`、`execve`、`waitpid`、`environ`、`__errno_location`）。
   - 生成的 LLVM IR 仅允许声明 `@fast_rt_*` 与 `@llvm.*`；`tests/run.sh` 同时使用 `nm -D` 验证最终可执行文件不含任何 `malloc`/`free`/`mmap`/`sbrk`/C++ `operator new` 符号。

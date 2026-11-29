@@ -11,10 +11,29 @@ FastHs 是一门**严格求值（strict / call-by-value）、无通用堆分配�
 ### 基础类型与字面量
 
 - `Int`：64 位有符号整数（二补码），支持十进制与 `0x...` 十六进制字面量。除法 `quot`/`rem` 在除零或 `INT64_MIN `quot` (-1)` 时触发确定性运行时陷阱。
+- `Float` 和 `Double` 分别对应 IEEE 754 binary32 和 binary64，支持十进制小数与科学计数法。
 - `Bool`：`False`、`True`；`&&` 与 `||` 为短路求值。
 - `Char`：类型别名 `type Char = Int`，字符字面量 `'a'`、`'\n'`、`'\\'`、`'\x41'` 等在词法阶段直接映射为整数编码。
 - `Str`：不可变字节切片 `{ ptr, i64 }`，带边界检查；字符串字面量存放在只读常量段。
 - 单位与元组：`()` 以及任意元数 `(a, b, ...)`（非装箱栈/寄存器值类型）。
+
+### 浮点数与数值推导
+
+```haskell
+half :: Fractional a => a -> a
+half x = x / 2
+
+main = do
+  printFloat  (half 1.25e2)                 -- 62.5
+  printDouble ((16777216.0 + 1) - 16777216.0) -- 1.0
+  printFloat  ((16777216.0 + 1) - 16777216.0) -- 0.0
+```
+
+- `Num` 提供 `+`、`-`、`*`、`negate`、`abs` 和 `fromInteger`，`Fractional` 提供 `/` 和 `fromDecimal`。顶层函数可以保留数值约束。需要具体类型时，未确定的分数运算或小数字面量默认用 `Double`，仅有整数运算时默认用 `Int`。用类型注解或 `printFloat` 等调用即可选定精度。
+- 带小数点或指数的字面量（如 `3.14`、`-0.0`、`1e5`、`2.5E-3`）直接舍入到目标精度，中点取偶。小数点两侧、指数标记及其可选正负号之后都必须有数字。纯整数字面量经 `fromInteger :: Int -> a` 转换，超过有符号 64 位范围的浮点常量可用小数点或指数表示。
+- 浮点运算保留正负零，并支持次正规数、无穷和 NaN。与 NaN 比较时，`/=` 为真，`==` 和四个大小比较均为假。数值字面量模式使用 `==` 匹配。
+- `floatToDouble` 与 `doubleToFloat` 显式转换精度。`truncateFloat` 和 `truncateDouble` 向零截断为 `Int`，对非有限值或超出 `Int` 范围的值报错。
+- `readFloat`、`readDouble` 从标准输入按空白分隔读取数值。`printFloat`、`printDouble` 输出可按原精度读回的十进制文本并换行。`showFloat`、`showDouble` 返回 `Str`，需要在 `withRegion` 内调用。[完整示例](../tests/ok/float.hs)
 
 ### 代数数据类型与递归装箱
 
@@ -22,7 +41,7 @@ FastHs 是一门**严格求值（strict / call-by-value）、无通用堆分配�
 - 编译器通过对所有 `data` 声明的类型依赖图计算强连通分量（SCC）自动判断装箱性：
   - **非递归 ADT**（如 `Maybe a`、`Either a b`、`Ordering`、元组）：采用栈/寄存器值表示（`MData`），可在区域外自由构造与返回。
   - **递归/互递归 ADT**（如 `[a]`、`StrMap v`、`IntMap v`、AST）：自动标记为装箱类型（`MBox`）。无参构造子（如 `[]`、`Nothing`-like 递归空节点）使用静态常量单元（`RConstCell`），无需区域；带参构造子在当前活动区域内通过 bump 分配（`RAlloc`）。
-- 列表语法：`[]`、`(:)`、`[e1, e2, ...]`、有限区间 `[a..b]` 与 `[a,b..c]`。
+- 列表支持 `[]`、`(:)`、`[e1, e2, ...]`，以及元素类型为 `Int` 的有限区间 `[a..b]` 与 `[a,b..c]`。
 
 ### 函数、高阶函数与闭包消除
 
@@ -62,7 +81,7 @@ main = printInt (twice (Just 21))
 - `withRegion :: Int -> IO a -> IO a` 从静态 `.bss` 池按 LIFO 栈规则划出一块指定字节容量的区域，离开时 O(1) 整体回收。支持最多 256 层嵌套，超出容量触发确定性运行时陷阱 `region capacity exceeded`。
 - 静态逃逸检查：
   - 任何区域分配（装箱构造子、`strAppend`/`showInt`/`readFile`/`newRef` 等）必须在活动区域内进行；
-  - `withRegion` 的返回值类型必须是**区域无关（region-free）**类型（`Int`、`Bool`、`()` 或仅含区域无关字段的非装箱 ADT），禁止将 `Str`、装箱 ADT 或 `Ref` 逃逸出区域；
+  - `withRegion` 可以返回**区域无关（region-free）**类型，包括 `Int`、`Float`、`Double`、`Bool`、`()` 和仅含区域无关字段的非装箱 ADT。
   - 区域内定义的局部变量离开区域后立即失效。
 - `Ref a`：区域内分配的可变引用（`newRef` / `readRef` / `writeRef`），元素类型 `a` 必须为区域无关类型（静态规则 R10 强制检查），彻底杜绝悬空指针。
 
@@ -78,7 +97,6 @@ main = printInt (twice (Just 21))
 | 不支持的特性 | 报错信息（子串） | 对应测试 |
 |---|---|---|
 | 记录语法（`data P = P { x :: Int }`、构造/更新/模式） | `record syntax is not supported` | `tests/err/record.hs` |
-| 浮点数字面量（`3.14`、`1e5`） | `floating-point literals are not supported` | `tests/err/float.hs` |
 | 列表推导式（`[x | x <- xs]`） | `list comprehensions are not supported` | `tests/err/list_comprehension.hs` |
 | 无限列表区间（`[1..]`、`[1,2..]`） | `infinite list ranges are not supported` | 语法解析器 |
 | `deriving`（非空列表） | `deriving is not supported` | 语法解析器 |
@@ -96,9 +114,9 @@ main = printInt (twice (Just 21))
 
 ## 3. `FastPrelude` API 概览
 
-`lib/FastPrelude.hs` 提供零 GC 的核心标准库（完整 API 已由 `tests/ok/prelude_api.hs` 覆盖验证）：
+`lib/FastPrelude.hs` 提供零 GC 的核心标准库。常用接口的测试见 [prelude_api.hs](../tests/ok/prelude_api.hs) 与 [float.hs](../tests/ok/float.hs)。
 
-- **算术、位运算与比较**：`+`、`-`、`*`、`quot`、`rem`、`negate`、`abs`、`min`、`max`、`==`、`/=`、`<`、`<=`、`>`、`>=`、`andI`、`orI`、`xorI`、`shlI`、`shrI`
+- **算术、位运算与比较**：`+`、`-`、`*`、`/`、`quot`、`rem`、`negate`、`abs`、`min`、`max`、`==`、`/=`、`<`、`<=`、`>`、`>=`、`andI`、`orI`、`xorI`、`shlI`、`shrI`
 - **布尔与组合子**：`&&`、`||`、`not`、`otherwise`、`id`、`const`、`.`、`flip`、`$`、`fst`、`snd`、`Maybe`、`Either`、`Ordering`
 - **字符与字符串**：`ord`、`chr`、`isDigit`、`isUpper`、`isLower`、`isAlpha`、`isAlphaNum`、`isSpace`、`strLen`、`strAt`、`strSlice`、`strEq`、`strCmp`、`strAppend`、`showInt`、`strFromChars`、`strToChars`、`strConcat`、`strNull`
 - **尾递归列表库**：`reverse`、`map`、`filter`、`foldl`、`foldr`、`length`、`++`、`concat`、`concatMap`、`zip`、`zipWith`、`unzip`、`null`、`head`、`tail`、`last`、`init`、`take`、`drop`、`splitAt`、`span`、`takeWhile`、`dropWhile`、`replicate`、`sum`、`and`、`or`、`any`、`all`、`elemBy`、`lookupBy`、`enumFromTo`、`enumFromThenTo`

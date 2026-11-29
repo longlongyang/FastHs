@@ -52,7 +52,9 @@ collectDeclDeps d acc =
 collectPatDeps :: Pat -> [Str] -> [Str]
 collectPatDeps pat acc =
   case pat of
-    PInt _ _            -> "FastPrelude.==" : acc
+    PInt _ _            -> "FastPrelude.fromInteger" : "FastPrelude.==" : acc
+    PFloat _ _          -> "FastPrelude.fromDecimal" : "FastPrelude.==" : acc
+    PChar _ _           -> "FastPrelude.==" : acc
     PCon _ _ ps         -> foldl (\a p -> collectPatDeps p a) acc ps
     PInfix _ l _ r      -> collectPatDeps r (collectPatDeps l acc)
     PAs _ _ p           -> collectPatDeps p acc
@@ -74,6 +76,8 @@ collectExprDeps expr acc =
   case expr of
     EVar _ q@(QName (Just _) _) -> showQName q : acc
     EVar _ _                    -> acc
+    EInt _ _                    -> "FastPrelude.fromInteger" : acc
+    EFloat _ _                  -> "FastPrelude.fromDecimal" : acc
     EApp _ f a                  -> collectExprDeps a (collectExprDeps f acc)
     ELam _ ps b                 -> collectExprDeps b (foldl (\a p -> collectPatDeps p a) acc ps)
     ELet _ ds b                 -> collectExprDeps b (foldl (\a d -> collectDeclDeps d a) acc ds)
@@ -261,6 +265,21 @@ zonkExp sub genMap patchGlobals e0 =
 -- Whole-Program SCC Inference Driver
 -- =========================================================================
 
+-- Default only numeric metas that will not be quantified in this group.
+-- A fractional use wins even if an integer literal also occurs at that type.
+defaultNumbers :: [Int] -> InferState -> InferState
+defaultNumbers keep (InferState sub next wanted) =
+  let choose defaults (_, IsIn cls ty) =
+        if strEq cls "FastPrelude.Num" || strEq cls "FastPrelude.Fractional" then
+          case applySubst sub ty of
+            TMeta m -> if elemInt m keep then defaults
+                       else if strEq cls "FastPrelude.Fractional" then imInsert m (TCon "Double" []) defaults
+                       else if imMember m defaults then defaults else imInsert m tyInt defaults
+            _ -> defaults
+        else defaults
+      defaults = foldl choose imEmpty wanted
+  in InferState (foldl (\s (m, t) -> imInsert m t s) sub (imToList defaults)) next wanted
+
 inferContext :: ClassEnv -> InferState -> IntMap Ty -> [Str] -> Maybe [Pred] -> [Pred]
 inferContext env (InferState sub _ wanted) genMap tvs declared =
   let givens = case declared of { Just ps -> ps; Nothing -> [] }
@@ -337,10 +356,11 @@ inferSCC members tbl0 gs0 nextId0 =
                       Nothing      -> dieLoc loc (strAppend "internal error: missing sig for " g)
             s1 = unifyAt loc (eTy e) sigTy s
         in inferExp tbl1 [] e s1
-      infSt1 = foldl inferOne (InferState emptySubst (csNextMeta convSt1) []) rawItems
-      sub = isSubst infSt1
+      inferred = foldl inferOne (InferState emptySubst (csNextMeta convSt1) []) rawItems
       -- 4. Generalize unsigned globals (if any)
-      allFreeMs = nubInt (concatMap (\(_, m) -> freeMetasTy (applySubst sub (TMeta m))) unsList)
+      allFreeMs = nubInt (concatMap (\(_, m) -> freeMetasTy (applySubst (isSubst inferred) (TMeta m))) unsList)
+      infSt1 = defaultNumbers allFreeMs inferred
+      sub = isSubst infSt1
       genMap = foldl (\mp (k, m) -> imInsert m (TVar (strAppend "$a" (showInt k))) mp) imEmpty (zipIdx allFreeMs)
       finalizeUns (t, patch) (g, m) =
         let ty0   = applySubst sub (TMeta m)
