@@ -555,11 +555,92 @@ bindPreAllocated loc envInner ((orig, pre):rest) acc = do
     Nothing -> return inner
 
 -- Pattern match compiler
+failPoints :: Tables -> [EPat] -> EAlts -> Int
+failPoints tbl ps (EAlts alts _) =
+  sum (map (patFailPoints tbl) ps) + sum (map altFailPoints alts)
+  where
+    conFail ci = if ciNewtype ci || length (ciAll ci) <= 1 then 0 else 1
+    patFailPoints t pat =
+      case pat of
+        EParen p            -> patFailPoints t p
+        ELazy _ p           -> patFailPoints t p
+        EAt _ p             -> patFailPoints t p
+        EVar v
+          | isDummyIdent v  -> 0
+          | otherwise       -> maybe 0 conFail (lookupConInfo t v)
+        ELit _ _            -> 1
+        ENegApp (ELit _ _)  -> 1
+        ETuple ps'          -> sum (map (patFailPoints t) ps')
+        EListish (LList ps') -> length ps' + 1 + sum (map (patFailPoints t) ps')
+        ECon c              -> maybe 1 conFail (lookupConInfo t (conFromECon c))
+        EApp _ _ ->
+          let (hd, args) = peelEApp pat []
+              cf = case hd of
+                     ECon c -> maybe 1 conFail (lookupConInfo t (conFromECon c))
+                     EVar i -> maybe 1 conFail (lookupConInfo t i)
+                     _      -> 1
+          in cf + sum (map (patFailPoints t) args)
+        _                   -> 1
+    altFailPoints (stmts, _) = sum (map stmtFail stmts)
+    stmtFail (SThen _)   = 1
+    stmtFail (SBind _ _) = 1
+    stmtFail _           = 0
+
+expSizeUpTo :: Int -> Exp -> Int
+expSizeUpTo limit = go 0
+  where
+    go acc _ | acc >= limit = acc
+    go acc (Exp _ _ nd) =
+      let acc1 = acc + 1
+      in if acc1 >= limit then acc1
+         else case nd of
+           CVar _          -> acc1
+           CGlobal _ _     -> acc1
+           CCon _ _        -> acc1
+           CLit _          -> acc1
+           CStr _          -> acc1
+           CTrap _         -> acc1
+           CApp f args     -> goList (go acc1 f) args
+           CLam _ _ _ b    -> go acc1 b
+           CLet _ r b      -> go (go acc1 r) b
+           CLetRec _ bs b  -> go (goList acc1 (map snd bs)) b
+           CIf c t e       -> go (go (go acc1 c) t) e
+           CCase s _ as md ->
+             let a1 = go acc1 s
+                 a2 = goList a1 [ b | (_, _, b) <- as ]
+             in case md of
+                  Nothing -> a2
+                  Just d  -> go a2 d
+    goList acc [] = acc
+    goList acc (e:es)
+      | acc >= limit = acc
+      | otherwise    = goList (go acc e) es
+
 matchRows :: Tables -> LocalEnv -> SLoc -> [Ident] -> [([EPat], EAlts)] -> ConvM Exp -> ConvM Exp
 matchRows _ _ _ _ [] mkFail = mkFail
-matchRows tbl env loc xs ((ps, alts) : rows) mkFail =
-  let nextFail = matchRows tbl env loc xs rows mkFail
-  in matchPats tbl env (zip xs ps) (\env' -> convAlts tbl env' loc alts nextFail) nextFail
+matchRows tbl env loc xs ((ps, alts) : rows) mkFail
+  | null rows || failPoints tbl ps alts <= 1 =
+      let nextFail = matchRows tbl env loc xs rows mkFail
+      in matchPats tbl env (zip xs ps) (\env' -> convAlts tbl env' loc alts nextFail) nextFail
+  | otherwise = do
+      failExp <- matchRows tbl env loc xs rows mkFail
+      if expSizeUpTo 41 failExp <= 40
+        then
+          let nextFail = matchRows tbl env loc xs rows mkFail
+          in matchPats tbl env (zip xs ps) (\env' -> convAlts tbl env' loc alts nextFail) nextFail
+        else do
+          jn  <- freshLocal (mkIdentSLoc loc "$fail")
+          u   <- freshLocal (mkIdentSLoc loc "$u")
+          uid <- freshId
+          lam <- mkExp loc (CLam loc uid [(u, tyUnit)] failExp)
+          let callFail = do
+                f <- mkVar loc jn
+                unitE <- case lookupConInfo tbl (mkIdent "()") of
+                           Just ci -> convConInfo loc ci
+                           Nothing -> mhsError "internal error: unit constructor missing"
+                mkExp loc (CApp f [unitE])
+          body <- matchPats tbl env (zip xs ps) (\env' -> convAlts tbl env' loc alts callFail) callFail
+          mkExp loc (CLet jn lam body)
 
 desugarListPat :: SLoc -> [EPat] -> EPat
 desugarListPat loc []     = EVar (mkIdentSLoc loc "Data.List_Type.[]")
