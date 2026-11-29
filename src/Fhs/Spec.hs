@@ -176,7 +176,7 @@ isSupportedPrim p =
   strEq p "fast.printInt" || strEq p "fast.readInt" ||
   strEq p "fast.putStr" || strEq p "fast.putInt" || strEq p "fast.putChar" || strEq p "fast.flush" ||
   strEq p "fast.openOut" || strEq p "fast.close" || strEq p "fast.fileExists" || strEq p "fast.readFile" ||
-  strEq p "fast.argCount" || strEq p "fast.argAt" || strEq p "fast.envHas" || strEq p "fast.envGet" ||
+  strEq p "fast.hostPlatform" || strEq p "fast.argCount" || strEq p "fast.argAt" || strEq p "fast.envHas" || strEq p "fast.envGet" ||
   strEq p "fast.procReset" || strEq p "fast.procArg" || strEq p "fast.procRun" ||
   strEq p "fast.exit" || strEq p "fast.panic" ||
   strEq p "fast.withRegion" || strEq p "fast.newRef" || strEq p "fast.readRef" || strEq p "fast.writeRef" ||

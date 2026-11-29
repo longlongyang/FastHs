@@ -1,11 +1,26 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stddef.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <io.h>
+#include <process.h>
+#include <stdio.h>   /* SEEK_SET and SEEK_END */
+#include <sys/stat.h>
+#else
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
+#ifdef __APPLE__
+#include <crt_externs.h>
+#include <sys/mman.h>
+#define environ (*_NSGetEnviron())
+#else
 extern char **environ;
+#endif
+#endif
 
 #ifndef FAST_POOL_SIZE
 #define FAST_POOL_SIZE (1024ULL * 1024ULL * 1024ULL)
@@ -37,7 +52,11 @@ typedef struct {
     char buf[FD_BUF_SIZE];
 } FdSlot;
 
+#if defined(_WIN32) || (defined(__APPLE__) && FAST_POOL_SIZE >= 2147483648ULL)
+static unsigned char *fast_pool;
+#else
 static unsigned char fast_pool[FAST_POOL_SIZE];
+#endif
 static FastRegion reg_stack[MAX_REGION_DEPTH];
 static int reg_depth = 0;
 
@@ -47,8 +66,10 @@ static char in_buf[IN_BUF_SIZE];
 static size_t in_pos = 0;
 static size_t in_len = 0;
 
+#ifndef _WIN32
 static char path_buf[PATH_BUF_SIZE];
 static char exec_path_buf[PATH_BUF_SIZE];
+#endif
 
 static int32_t g_argc = 0;
 static char **g_argv = 0;
@@ -57,19 +78,6 @@ static char proc_buf[PROC_BUF_SIZE];
 static size_t proc_buf_pos = 0;
 static char *proc_argv[PROC_MAX_ARGS + 1];
 static int proc_argc = 0;
-
-static void write_all(int fd, const char *p, size_t n) {
-    size_t off = 0;
-    while (off < n) {
-        ssize_t r = write(fd, p + off, n - off);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (r == 0) break;
-        off += (size_t)r;
-    }
-}
 
 static size_t cstr_len(const char *s) {
     size_t n = 0;
@@ -80,6 +88,48 @@ static size_t cstr_len(const char *s) {
 static void copy_bytes(char *dst, const char *src, size_t n) {
     for (size_t i = 0; i < n; i++) {
         dst[i] = src[i];
+    }
+}
+
+extern int fast_main(int32_t argc, char **argv);
+__attribute__((noreturn)) void fast_rt_panic(const char *msg);
+
+#ifdef _WIN32
+#include "windows.inc"
+#else
+#define os_read  read
+#define os_write write
+#define os_close close
+#define os_seek  lseek
+typedef char PathChar;
+
+int main(int argc, char **argv) {
+    return fast_main(argc, argv);
+}
+#endif
+
+int64_t fast_rt_host_platform(void) {
+#if defined(_WIN32)
+    return 2;
+#elif defined(__APPLE__)
+    return 1;
+#elif defined(__x86_64__)
+    return 0;
+#else
+    return 3;
+#endif
+}
+
+static void write_all(int fd, const char *p, size_t n) {
+    size_t off = 0;
+    while (off < n) {
+        int64_t r = os_write(fd, p + off, n - off);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        off += (size_t)r;
     }
 }
 
@@ -196,6 +246,15 @@ void *fast_rt_alloc(int64_t size) {
     if (aligned > r->limit || req > r->limit - aligned) {
         fast_rt_panic("region capacity exceeded");
     }
+#ifdef _WIN32
+    win_commit_pool(aligned + req);
+#elif defined(__APPLE__) && FAST_POOL_SIZE >= 2147483648ULL
+    if (!fast_pool) {
+        void *base = mmap(0, FAST_POOL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (base == MAP_FAILED) fast_rt_panic("cannot reserve region pool");
+        fast_pool = base;
+    }
+#endif
     void *ptr = (void *)(fast_pool + aligned);
     r->pos = aligned + req;
     return ptr;
@@ -279,9 +338,9 @@ void fast_rt_print_int(int64_t x) {
 /* Stdin integer reader */
 static int next_char(void) {
     if (in_pos >= in_len) {
-        ssize_t r;
+        int64_t r;
         do {
-            r = read(0, in_buf, IN_BUF_SIZE);
+            r = os_read(0, in_buf, IN_BUF_SIZE);
         } while (r < 0 && errno == EINTR);
         if (r <= 0) {
             return -1;
@@ -330,7 +389,8 @@ int64_t fast_rt_read_int(void) {
 #include "float.inc"
 
 /* File I/O */
-static const char *copy_path(const char *p, int64_t len) {
+#ifndef _WIN32
+static const PathChar *copy_path(const char *p, int64_t len) {
     if (len < 0 || (size_t)len >= PATH_BUF_SIZE) {
         fast_rt_panic("path too long");
     }
@@ -339,9 +399,13 @@ static const char *copy_path(const char *p, int64_t len) {
     return path_buf;
 }
 
+#define os_open_out(p) open((p), O_WRONLY | O_CREAT | O_TRUNC, 0644)
+#define os_open_in(p)  open((p), O_RDONLY)
+#endif
+
 int64_t fast_rt_open_out(const char *p, int64_t len) {
-    const char *path = copy_path(p, len);
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    const PathChar *path = copy_path(p, len);
+    int fd = os_open_out(path);
     if (fd < 0) {
         fast_rt_panic("openOut: cannot open file for writing");
     }
@@ -362,48 +426,48 @@ void fast_rt_close(int64_t fd64) {
         }
     }
     if (fd != 1 && fd != 2) {
-        close(fd);
+        os_close(fd);
     }
 }
 
 int8_t fast_rt_file_exists(const char *p, int64_t len) {
-    const char *path = copy_path(p, len);
-    int fd = open(path, O_RDONLY);
+    const PathChar *path = copy_path(p, len);
+    int fd = os_open_in(path);
     if (fd >= 0) {
-        close(fd);
+        os_close(fd);
         return 1;
     }
     return 0;
 }
 
 void fast_rt_read_file(FastStr *out, const char *p, int64_t len) {
-    const char *path = copy_path(p, len);
-    int fd = open(path, O_RDONLY);
+    const PathChar *path = copy_path(p, len);
+    int fd = os_open_in(path);
     if (fd < 0) {
         fast_rt_panic("readFile: cannot open file");
     }
-    off_t sz = lseek(fd, 0, SEEK_END);
+    int64_t sz = os_seek(fd, 0, SEEK_END);
     if (sz < 0) {
-        close(fd);
+        os_close(fd);
         fast_rt_panic("readFile: lseek failed");
     }
-    if (lseek(fd, 0, SEEK_SET) < 0) {
-        close(fd);
+    if (os_seek(fd, 0, SEEK_SET) < 0) {
+        os_close(fd);
         fast_rt_panic("readFile: lseek rewind failed");
     }
     char *buf = (char *)fast_rt_alloc((int64_t)sz);
     size_t got = 0;
     while (got < (size_t)sz) {
-        ssize_t r = read(fd, buf + got, (size_t)sz - got);
+        int64_t r = os_read(fd, buf + got, (size_t)sz - got);
         if (r < 0) {
             if (errno == EINTR) continue;
-            close(fd);
+            os_close(fd);
             fast_rt_panic("readFile: read failed");
         }
         if (r == 0) break;
         got += (size_t)r;
     }
-    close(fd);
+    os_close(fd);
     out->ptr = buf;
     out->len = (int64_t)got;
 }
@@ -495,11 +559,15 @@ void fast_rt_arg_at(FastStr *out, int64_t idx) {
     if (idx < 0 || idx >= (int64_t)g_argc) {
         fast_rt_panic("argAt: index out of bounds");
     }
+#ifdef _WIN32
+    win_load_args();
+#endif
     const char *s = g_argv[idx];
     out->ptr = s;
     out->len = (int64_t)cstr_len(s);
 }
 
+#ifndef _WIN32
 static const char *lookup_env(const char *name, int64_t len) {
     if (!environ || len < 0) return 0;
     for (char **e = environ; *e; e++) {
@@ -514,6 +582,8 @@ static const char *lookup_env(const char *name, int64_t len) {
     }
     return 0;
 }
+
+#endif
 
 int8_t fast_rt_env_has(const char *p, int64_t len) {
     return lookup_env(p, len) ? 1 : 0;
@@ -530,7 +600,7 @@ void fast_rt_env_get(FastStr *out, const char *p, int64_t len) {
     out->len = (int64_t)cstr_len(v);
 }
 
-/* Subprocess execution via fork + execve + waitpid (zero malloc) */
+/* Collect subprocess arguments without invoking a shell. */
 void fast_rt_proc_reset(void) {
     proc_buf_pos = 0;
     proc_argc = 0;
@@ -553,6 +623,7 @@ void fast_rt_proc_arg(const char *p, int64_t len) {
     proc_argv[proc_argc] = 0;
 }
 
+#ifndef _WIN32
 static int has_slash(const char *s) {
     for (size_t i = 0; s[i] != '\0'; i++) {
         if (s[i] == '/') return 1;
@@ -560,11 +631,16 @@ static int has_slash(const char *s) {
     return 0;
 }
 
+#endif
+
 int64_t fast_rt_proc_run(void) {
     if (proc_argc <= 0) {
         fast_rt_panic("system: empty command");
     }
     fast_rt_flush();
+#ifdef _WIN32
+    return win_run_process();
+#else
     pid_t pid = fork();
     if (pid < 0) {
         fast_rt_panic("system: fork failed");
@@ -618,4 +694,5 @@ int64_t fast_rt_proc_run(void) {
         return (int64_t)(128 + WTERMSIG(status));
     }
     return 1;
+#endif
 }

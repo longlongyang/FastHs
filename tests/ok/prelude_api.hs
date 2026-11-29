@@ -53,7 +53,8 @@ main = withRegion (1024 * 1024) $ do
   hClose fd
   ex <- fileExists fp
   content <- readFile fp
-  rc <- system ["true"]
+  child <- getEnv "FASTHS_TEST_CHILD"
+  rc <- system [case child of { Just p -> p; Nothing -> panic "missing test child" }]
   printInt (b2i ex + strLen content + rc)
   if False
     then do

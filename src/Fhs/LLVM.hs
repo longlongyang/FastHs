@@ -180,7 +180,7 @@ emitLLVMToFd fd (MProg layouts funs mainFn) = do
   mapM_ (\(s, (sym, _)) -> when (not (strEq sym "@.empty_str")) $ hPutStrLn fd (emitBytesDef sym s)) (reverse strList)
   mapM_ (\(layIdx, tag, sym) -> hPutStrLn fd (emitConstCellDef layouts layIdx tag sym)) (reverse cellList)
   hPutStrLn fd ""
-  hPutStrLn fd "define i32 @main(i32 %argc, ptr %argv) {"
+  hPutStrLn fd "define i32 @fast_main(i32 %argc, ptr %argv) {"
   hPutStrLn fd "entry:"
   hPutStrLn fd "  call void @fast_rt_init(i32 %argc, ptr %argv)"
   hPutStrLn fd (strConcat ["  %_main_res = call i8 @", mainFn, "(i8 0)"])
@@ -229,6 +229,7 @@ emitHeader fd =
     , "declare void @fast_rt_str_poke(ptr, i64, i64, i64)"
     , "declare void @fast_rt_str_copy(ptr, i64, i64, ptr, i64)"
     , "declare i64 @fast_rt_arg_count()"
+    , "declare i64 @fast_rt_host_platform()"
     , "declare void @fast_rt_arg_at(ptr, i64)"
     , "declare i8 @fast_rt_env_has(ptr, i64)"
     , "declare void @fast_rt_env_get(ptr, ptr, i64)"
@@ -839,11 +840,12 @@ emitIoAndRefPrim fd dst p ops st =
         emitLn fd (strConcat ["call void @fast_rt_read_file(ptr ", varPtr dst, ", ptr ", sp, ", i64 ", sl, ")"])
         return st1
       _ -> badPrim p
-  else if strEq p "fast.argCount" then
+  else if strEq p "fast.argCount" || strEq p "fast.hostPlatform" then
     case ops of
       [_] -> do
         let (t, st1) = freshTmp st
-        emitLn fd (strAppend t " = call i64 @fast_rt_arg_count()")
+        let fn = if strEq p "fast.argCount" then "@fast_rt_arg_count()" else "@fast_rt_host_platform()"
+        emitLn fd (strConcat [t, " = call i64 ", fn])
         emitLn fd (strConcat ["store i64 ", t, ", ptr ", varPtr dst])
         return st1
       _ -> badPrim p

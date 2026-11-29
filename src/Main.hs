@@ -62,8 +62,42 @@ parseArgs (a : rest) o@(Opts incs out lvl onlyLL mf pool dTok dAst dCore dFirst 
       Nothing -> parseArgs rest (Opts incs out lvl onlyLL mf pool dTok dAst dCore dFirst dMir st (Just a))
       Just _  -> die (strAppend "multiple input files: " a)
 
+-- The runtime supplies the host at execution time, so all hosts emit the same IR.
+primHostPlatform :: World -> Int
+primHostPlatform = _primitive "fast.hostPlatform"
+
+hostPath :: Bool -> Str -> Str
+hostPath windows path =
+  if windows && strIndexOf '\\' path >= 0
+  then strFromChars (map (\c -> if c == '\\' then '/' else c) (strToChars path))
+  else path
+
+outputPaths :: Bool -> Str -> (Str, Str)
+outputPaths windows arg =
+  let ll = strEndsWith ".ll" arg
+      n = strLen arg
+      exe = windows && n >= 4 && strAt arg (n - 4) == '.'
+            && orI (strAt arg (n - 3)) 32 == 'e' && orI (strAt arg (n - 2)) 32 == 'x'
+            && orI (strAt arg (n - 1)) 32 == 'e'
+      base = if ll || exe then dropExt arg else arg
+  in (if ll then arg else strAppend base ".ll",
+      if windows && not exe then strAppend base ".exe" else if ll then base else arg)
+
+linkFlags :: Int -> Maybe Int -> [Str]
+linkFlags host pool =
+  if host == 1 then ["-Wl,-dead_strip", "-Wl,-stack_size,0x10000000"]
+  else if host == 2 then ["-fms-runtime-lib=dll", "-Wl,/nodefaultlib:libcmt", "-Xlinker", "/OPT:REF", "-Xlinker", "/STACK:268435456"]
+  else ["-Wl,--gc-sections"] ++
+       (case pool of
+          Just sz -> if host == 0 && sz >= 2147483648 then ["-mcmodel=medium", "-no-pie"] else []
+          Nothing -> [])
+
 compilePipeline :: Opts -> Str -> IO ()
-compilePipeline (Opts incs out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir _ _) target =
+compilePipeline (Opts incs out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir _ _) input = do
+  host <- IO primHostPlatform
+  let windows = host == 2
+      path = hostPath windows
+      target = path input
   if dTok || dAst then do
     src <- readFile target
     let toks = applyLayout (lexSource target src)
@@ -71,8 +105,8 @@ compilePipeline (Opts incs out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir _
     when dAst $ putStrLn (showModuleSummary (parseModule toks))
   else do
     mDir <- getEnv "FASTHS_DIR"
-    let fastHsDir = case mDir of { Just d -> d; Nothing -> "." }
-    (mainMod, mods) <- loadProgram incs fastHsDir target
+    let fastHsDir = case mDir of { Just d -> path d; Nothing -> "." }
+    (mainMod, mods) <- loadProgram (map path incs) fastHsDir target
     let rmods = renameProgram mods
         tbl   = buildTables rmods
         cprog = inferAllGlobals tbl
@@ -91,26 +125,21 @@ compilePipeline (Opts incs out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir _
     case checkMirProgram mf mprog of
       Left err -> die err
       Right () -> return ()
-    let outArg = case out of { Just p -> p; Nothing -> "a.out" }
-        (llPath, binPath) =
-          if strEndsWith ".ll" outArg
-          then (outArg, dropExt outArg)
-          else (strAppend outArg ".ll", outArg)
+    let outArg = case out of { Just p -> path p; Nothing -> if windows then "a.exe" else "a.out" }
+        (llPath, binPath) = outputPaths windows outArg
     emitLLVMToFile llPath mprog
     when (not onlyLL) $ do
+      cc <- getEnv "CLANG"
       let rtPath = pathJoin (pathJoin fastHsDir "rt") "fastrt.c"
-          modelArgs =
-            case mPool of
-              Just sz -> if sz >= 2147483648 then ["-mcmodel=medium", "-no-pie"] else []
-              Nothing -> []
+          clang = case cc of { Just c -> c; Nothing -> "clang" }
           poolArgs =
             case mPool of
               Just sz -> [strConcat ["-DFAST_POOL_SIZE=", showInt sz, "ULL"]]
               Nothing -> []
           clangArgs =
-            ["clang", strAppend "-O" (showInt lvl), "-Wno-override-module", "-fno-stack-protector", "-fno-builtin",
-             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
-            ++ modelArgs ++ poolArgs ++ [llPath, rtPath, "-o", binPath]
+            [clang, strAppend "-O" (showInt lvl), "-Wno-override-module", "-fno-stack-protector", "-fno-builtin",
+             "-ffunction-sections", "-fdata-sections"]
+            ++ linkFlags host mPool ++ poolArgs ++ [llPath, rtPath, "-o", binPath]
       rc <- system clangArgs
       when (rc /= 0) $
         die (strConcat ["clang failed with exit code ", showInt rc, ": ", strJoin " " clangArgs])

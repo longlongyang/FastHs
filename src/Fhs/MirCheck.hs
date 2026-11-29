@@ -498,7 +498,7 @@ primSig p =
   else if strEq p "fast.close"      then Just ([MInt, MUnit], MUnit)
   else if strEq p "fast.fileExists" then Just ([MStr, MUnit], MBool)
   else if strEq p "fast.readFile"   then Just ([MStr, MUnit], MStr)
-  else if strEq p "fast.argCount"   then Just ([MUnit], MInt)
+  else if strEq p "fast.argCount" || strEq p "fast.hostPlatform" then Just ([MUnit], MInt)
   else if strEq p "fast.argAt"      then Just ([MInt, MUnit], MStr)
   else if strEq p "fast.envHas"     then Just ([MStr, MUnit], MBool)
   else if strEq p "fast.envGet"     then Just ([MStr, MUnit], MStr)
