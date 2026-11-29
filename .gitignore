@@ -8,4 +8,6 @@ bench/build/
 .mhscache
 a.out
 a.out.ll
+/a.exe
+/a.ll
 *~
