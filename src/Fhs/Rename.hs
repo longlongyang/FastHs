@@ -7,39 +7,53 @@ import Fhs.Syntax
 -- Module Exports & Scope Building
 -- =========================================================================
 
--- ModExports types cons vals fixities
-data ModExports = ModExports (StrMap Str) (StrMap Str) (StrMap Str) (StrMap (Assoc, Int))
+-- ModExports types cons vals fixities classes
+data ModExports = ModExports (StrMap Str) (StrMap Str) (StrMap Str) (StrMap (Assoc, Int)) (StrMap Str)
 
 meTypes :: ModExports -> StrMap Str
-meTypes (ModExports t _ _ _) = t
+meTypes (ModExports t _ _ _ _) = t
 
 meCons :: ModExports -> StrMap Str
-meCons (ModExports _ c _ _) = c
+meCons (ModExports _ c _ _ _) = c
 
 meVals :: ModExports -> StrMap Str
-meVals (ModExports _ _ v _) = v
+meVals (ModExports _ _ v _ _) = v
 
 meFix :: ModExports -> StrMap (Assoc, Int)
-meFix (ModExports _ _ _ f) = f
+meFix (ModExports _ _ _ f _) = f
 
--- Scope modName types cons vals fixities
-data Scope = Scope Str (StrMap [Str]) (StrMap [Str]) (StrMap [Str]) (StrMap (Assoc, Int))
+meClasses :: ModExports -> StrMap Str
+meClasses (ModExports _ _ _ _ c) = c
+
+-- Scope types cons vals fixities classes
+data Scope = Scope (StrMap [Str]) (StrMap [Str]) (StrMap [Str]) (StrMap (Assoc, Int)) (StrMap [Str])
 
 scTypes :: Scope -> StrMap [Str]
-scTypes (Scope _ t _ _ _) = t
+scTypes (Scope t _ _ _ _) = t
 
 scCons :: Scope -> StrMap [Str]
-scCons (Scope _ _ c _ _) = c
+scCons (Scope _ c _ _ _) = c
 
 scVals :: Scope -> StrMap [Str]
-scVals (Scope _ _ _ v _) = v
+scVals (Scope _ _ v _ _) = v
 
 scFix :: Scope -> StrMap (Assoc, Int)
-scFix (Scope _ _ _ _ f) = f
+scFix (Scope _ _ _ f _) = f
+
+scClasses :: Scope -> StrMap [Str]
+scClasses (Scope _ _ _ _ c) = c
 
 collectExports :: Module -> ModExports
 collectExports (Module _ mname _ decls) =
-  let go [] ts cs vs fx = ModExports ts cs vs fx
+  let addClass m (DClass loc _ nm _ _) =
+        if smMember nm m then dieLoc loc (strAppend "duplicate class: " nm)
+        else smInsert nm (qualName mname nm) m
+      addClass m _ = m
+      classes = foldl addClass smEmpty decls
+      go [] ts cs vs fx =
+        case filter (\nm -> smMember nm ts) (smKeys classes) of
+          nm : _ -> die (strAppend "duplicate type or class: " (qualName mname nm))
+          [] -> ModExports ts cs vs fx classes
       go (d:ds) ts cs vs fx =
         case d of
           DFixity _ assoc prec ops ->
@@ -55,7 +69,9 @@ collectExports (Module _ mname _ decls) =
             let ts1 = smInsert nm (qualName mname nm) ts
                 cs1 = smInsert c (qualName mname c) cs
             in go ds ts1 cs1 vs fx
-          DSig _ nms _ ->
+          DClass _ _ _ _ members -> go (members ++ ds) ts cs vs fx
+          DInstance _ _ _ _ _ -> go ds ts cs vs fx
+          DSig _ nms _ _ ->
             let vs1 = foldl (\m v -> smInsert v (qualName mname v) m) vs nms
             in go ds ts cs vs1 fx
           DEqn _ nm _ _ ->
@@ -114,26 +130,26 @@ builtinFixScope = smFromList [(":", (AssocRight, 5))]
 
 buildScope :: StrMap ModExports -> Module -> Scope
 buildScope expMap (Module _ mname imps _) =
-  let addImp (ts, cs, vs, fx) (ImportDecl _ isQual impMod alias _ isEmpty) =
-        if isEmpty then (ts, cs, vs, fx)
+  let addImp scope@(Scope ts cs vs fx classes) (ImportDecl _ isQual impMod alias _ isEmpty) =
+        if isEmpty then scope
         else case smLookup impMod expMap of
-               Nothing -> (ts, cs, vs, fx)
+               Nothing -> scope
                Just me ->
                  let qPfx = case alias of { Just al -> al; Nothing -> impMod }
                      ts1 = addMapEntries isQual qPfx (meTypes me) ts
                      cs1 = addMapEntries isQual qPfx (meCons me) cs
                      vs1 = addMapEntries isQual qPfx (meVals me) vs
                      fx1 = mergeFixMap (meFix me) fx
-                 in (ts1, cs1, vs1, fx1)
-      (tsI, csI, vsI, fxI) = foldl addImp (builtinTypeScope, builtinConScope, smEmpty, builtinFixScope) imps
+                 in Scope ts1 cs1 vs1 fx1 (addMapEntries isQual qPfx (meClasses me) classes)
+      imported@(Scope tsI csI vsI fxI clsI) = foldl addImp (Scope builtinTypeScope builtinConScope smEmpty builtinFixScope smEmpty) imps
   in case smLookup mname expMap of
-       Nothing -> Scope mname tsI csI vsI fxI
+       Nothing -> imported
        Just me ->
          let tsL = overrideLocalEntries mname (meTypes me) tsI
              csL = overrideLocalEntries mname (meCons me) csI
              vsL = overrideLocalEntries mname (meVals me) vsI
              fxL = mergeFixMap (meFix me) fxI
-         in Scope mname tsL csL vsL fxL
+         in Scope tsL csL vsL fxL (overrideLocalEntries mname (meClasses me) clsI)
 
 -- =========================================================================
 -- Name Resolution Helpers
@@ -341,8 +357,18 @@ renameTopDecl sc mname d =
       in [DData loc (qualName mname nm) vs cons1]
     DNewtype loc nm vs (ConDecl cloc c fts) ->
       [DNewtype loc (qualName mname nm) vs (ConDecl cloc (qualName mname c) (map (renameType sc (Just vs)) fts))]
-    DSig loc nms ty ->
-      [DSig loc (map (qualName mname) nms) (renameType sc Nothing ty)]
+    DClass loc ctx nm v members ->
+      [DClass loc (map (renameConstraint sc) ctx) (qualName mname nm) v
+         (concatMap (renameClassMember sc mname) members)]
+    DInstance loc ctx q ty members ->
+      let cls = splitCanonQName (lookupScopeName loc "class" (scClasses sc) q)
+      in case qnameMod cls of
+           Just owner ->
+             [DInstance loc (map (renameConstraint sc) ctx) cls (renameType sc Nothing ty)
+                (concatMap (renameInstanceMember sc owner) members)]
+           Nothing -> dieLoc loc "expected a qualified class name after renaming"
+    DSig loc nms ctx ty ->
+      [DSig loc (map (qualName mname) nms) (map (renameConstraint sc) ctx) (renameType sc Nothing ty)]
     DEqn loc nm pats rhs ->
       let pats1 = map (renamePat sc) pats
           locals = extendLocals (concatMap patBoundVars pats1) smEmpty
@@ -351,6 +377,22 @@ renameTopDecl sc mname d =
     DPatBind loc _ _ ->
       dieLoc loc "top-level pattern bindings are not supported"
 
+renameConstraint :: Scope -> PConstraint -> PConstraint
+renameConstraint sc (PConstraint loc q v) =
+  PConstraint loc (splitCanonQName (lookupScopeName loc "class" (scClasses sc) q)) v
+
+renameClassMember :: Scope -> Str -> Decl -> [Decl]
+renameClassMember sc owner d =
+  case d of
+    DSig _ _ _ _    -> renameTopDecl sc owner d
+    DEqn _ _ _ _    -> renameTopDecl sc owner d
+    DFixity _ _ _ _ -> []
+    _ -> die "expected a method signature, default equation or fixity in class"
+
+renameInstanceMember :: Scope -> Str -> Decl -> [Decl]
+renameInstanceMember sc owner d@(DEqn _ _ _ _) = renameTopDecl sc owner d
+renameInstanceMember _ _ _ = die "expected a method equation in instance"
+
 renameLocalDecl :: Scope -> StrMap () -> Decl -> [Decl]
 renameLocalDecl sc locals d =
   case d of
@@ -358,8 +400,11 @@ renameLocalDecl sc locals d =
     DType loc _ _ _   -> dieLoc loc "local type declarations are not supported"
     DData loc _ _ _   -> dieLoc loc "local data declarations are not supported"
     DNewtype loc _ _ _ -> dieLoc loc "local newtype declarations are not supported"
-    DSig loc nms ty ->
-      [DSig loc nms (renameType sc Nothing ty)]
+    DClass loc _ _ _ _ -> dieLoc loc "local class declarations are not supported"
+    DInstance loc _ _ _ _ -> dieLoc loc "local instance declarations are not supported"
+    DSig loc nms ctx ty ->
+      if null ctx then [DSig loc nms [] (renameType sc Nothing ty)]
+      else dieLoc loc "local bindings are monomorphic; move the constrained signature to top level"
     DEqn loc nm pats rhs ->
       let pats1 = map (renamePat sc) pats
           locals1 = extendLocals (concatMap patBoundVars pats1) locals

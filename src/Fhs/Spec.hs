@@ -2,6 +2,7 @@ module Fhs.Spec where
 import Fhs.Util
 import Fhs.StrMap
 import Fhs.Types
+import Fhs.Classes
 import Fhs.Desugar
 import Fhs.Infer
 
@@ -211,7 +212,7 @@ specMain mainMod st =
       mainId = qualName mainMod "main"
   in case lookupSig tbl mainId of
        Nothing -> die (strConcat ["module ", mainMod, " does not define main"])
-       Just (tvs, sigTy) ->
+       Just (Scheme tvs _ sigTy) ->
          if not (null tvs) || not (tyEq sigTy (TFun tyWorld tyUnit))
          then die (strAppend "main must have type IO (), got: " (showTy sigTy))
          else
@@ -336,7 +337,7 @@ headType tbl h =
   case h of
     HGlobal g ts ->
       case lookupSig tbl g of
-        Just (tvs, sigTy) -> substTy (zip tvs ts) sigTy
+        Just (Scheme tvs _ sigTy) -> substTy (zip tvs ts) sigTy
         Nothing -> die (strAppend "internal error: missing sig for " g)
     HCon c ts ->
       case lookupConInfo tbl c of
@@ -404,6 +405,15 @@ flattenCApp (Exp _ _ (CApp f as)) =
   in (f0, as0 ++ as)
 flattenCApp e = (e, [])
 
+-- Direct calls, partial applications and higher-order arguments must all
+-- use the same resolved head in the specialization cache.
+globalHead :: Tables -> SLoc -> Str -> [Ty] -> Ty -> Head
+globalHead tbl loc nm args ty =
+  let (g, ts) = resolveMethod (tblClasses tbl) loc nm args
+  in case lookupPrim tbl g of
+       Just p  -> HPrim p ty loc
+       Nothing -> HGlobal g ts
+
 transApp :: Env -> Exp -> [Val] -> SpecState -> (FExp, SpecState)
 transApp env e0@(Exp ty loc node) vs st =
   let inReg = envInRegion env
@@ -411,12 +421,7 @@ transApp env e0@(Exp ty loc node) vs st =
   in case node of
        CVar x -> applyVal inReg loc (lookupEnv loc x env) vs st
        CGlobal g ts ->
-         case lookupPrim tbl g of
-           Just p ->
-             let pty = headType tbl (HGlobal g ts)
-             in applyClo inReg loc (Clo (HPrim p pty loc) []) vs st
-           Nothing ->
-             applyClo inReg loc (Clo (HGlobal g ts) []) vs st
+         applyClo inReg loc (Clo (globalHead tbl loc g ts ty) []) vs st
        CCon c ts ->
          if strEq c "True" then
            if null vs then (FAtom (ABool True), st)
@@ -627,10 +632,7 @@ transVal env e@(Exp ty loc node) st =
     case node of
       CVar x -> (lookupEnv loc x env, [], st)
       CGlobal g ts ->
-        let tbl = spTables st
-        in case lookupPrim tbl g of
-             Just p  -> (VClo (Clo (HPrim p ty loc) []), [], st)
-             Nothing -> (VClo (Clo (HGlobal g ts) []), [], st)
+        (VClo (Clo (globalHead (spTables st) loc g ts ty) []), [], st)
       CCon c ts ->
         (VClo (Clo (HCon c ts) []), [], st)
       CApp f args ->
@@ -825,7 +827,7 @@ checkLimits st h vs =
 
 instBody :: Bool -> Head -> [Val] -> SpecState -> (FExp, SpecState)
 instBody inReg (HGlobal g ts) vs st =
-  let ((tvs, _), body0) = getGlobalCore (spCore st) g
+  let (Scheme tvs _ _, body0) = getGlobalCore (spCore st) g
       body = substTysExp (zip tvs ts) body0
   in transApp (Env [] ts inReg) body vs st
 instBody inReg (HLam lg j outerTys envFresh) vs st =

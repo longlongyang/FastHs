@@ -146,8 +146,8 @@ parseDecls ts acc =
 parseDecl :: [Token] -> (Decl, [Token])
 parseDecl ts =
   case ts of
-    (Token loc TkClass    : _) -> dieLoc loc "type classes are not supported"
-    (Token loc TkInstance : _) -> dieLoc loc "type classes are not supported"
+    (Token loc TkClass    : r) -> parseClassOrInstance True loc r
+    (Token loc TkInstance : r) -> parseClassOrInstance False loc r
     (Token loc TkForeign  : _) -> dieLoc loc "foreign declarations are not supported"
     (Token loc TkDefault  : _) -> dieLoc loc "default declarations are not supported"
     (Token loc TkInfix    : r) -> parseFixityDecl loc AssocNone r
@@ -157,6 +157,21 @@ parseDecl ts =
     (Token loc TkData     : r) -> parseDataDecl loc r
     (Token loc TkNewtype  : r) -> parseNewtypeDecl loc r
     _                          -> parseValOrSigDecl ts
+
+parseClassOrInstance :: Bool -> SLoc -> [Token] -> (Decl, [Token])
+parseClassOrInstance isClass loc ts =
+  let (ctx, hd, rest) = parseQualifiedType ts
+      (members, end) = case rest of
+                         (Token _ TkWhere : r) -> parseDeclBlock r
+                         _                     -> ([], rest)
+  in case hd of
+       PTApp _ (PTCon _ cls) arg ->
+         if isClass then
+           case (cls, arg) of
+             (QName Nothing nm, PTVar _ v) -> (DClass loc ctx nm v members, end)
+             _ -> dieLoc loc "expected class C a with a single type parameter"
+         else (DInstance loc ctx cls arg members, end)
+       _ -> dieLoc loc "expected a single-parameter class or instance head"
 
 parseFixityDecl :: SLoc -> Assoc -> [Token] -> (Decl, [Token])
 parseFixityDecl loc assoc ts =
@@ -293,12 +308,12 @@ parseValOrSigDecl ts =
        Just (vloc, v, r1) ->
          case r1 of
            (Token _ TkDColon : rTy) ->
-             let (ty, rEnd) = parseType rTy
-             in (DSig vloc [v] ty, rEnd)
+             let (ctx, ty, rEnd) = parseQualifiedType rTy
+             in (DSig vloc [v] ctx ty, rEnd)
            (Token _ TkComma : _) ->
              let (nms, rTy) = parseSigNames [v] r1
-                 (ty, rEnd) = parseType rTy
-             in (DSig vloc nms ty, rEnd)
+                 (ctx, ty, rEnd) = parseQualifiedType rTy
+             in (DSig vloc nms ctx ty, rEnd)
            (Token _ TkEq : _) ->
              let (rhs, rEnd) = parseRhs True r1
              in (DEqn vloc v [] rhs, rEnd)
@@ -434,11 +449,24 @@ canStartTypeAtom (Token _ TkLParen     : _) = True
 canStartTypeAtom (Token _ TkLBrack     : _) = True
 canStartTypeAtom _                          = False
 
+parseQualifiedType :: [Token] -> ([PConstraint], PType, [Token])
+parseQualifiedType ts =
+  let (ty, rest) = parseType ts
+      constraint (PTApp l (PTCon _ cls) (PTVar _ v)) = PConstraint l cls v
+      constraint t = dieLoc (ptypeLoc t) "expected a constraint of the form C a"
+  in case rest of
+       (Token _ TkDArrow : r) ->
+         let ctx = case ty of
+                     PTTuple _ items -> map constraint items
+                     _               -> [constraint ty]
+             (body, end) = parseType r
+         in (ctx, body, end)
+       _ -> ([], ty, rest)
+
 parseType :: [Token] -> (PType, [Token])
 parseType ts =
   let (t1, ts1) = parseTypeApp ts
   in case ts1 of
-       (Token loc TkDArrow : _) -> dieLoc loc "type classes are not supported"
        (Token loc TkRArrow : r) ->
          let (t2, ts2) = parseType r
          in (PTFun loc t1 t2, ts2)

@@ -65,6 +65,14 @@ for src in ok/*.hs; do
     if ! check_ll_declares "$ll" "$label"; then
       continue
     fi
+    if [ "$base" = "class" ] && [ "$opt" = "O0" ]; then
+      int_defs="$(grep -Ec '^define .*@fh[0-9]+_ClassSupport_API_score_inst_Int\(' "$ll")"
+      if [ "$int_defs" -eq 1 ] && ! grep -Eq 'unusedMethod|score_inst_Str|unused (default|Int) method' "$ll"; then
+        pass "class specialization emits only used methods and shares repeated calls"
+      else
+        fail "class specialization" "unexpected method definitions in emitted LLVM"
+      fi
+    fi
     extra_args=""
     if [ -f "$argsf" ]; then
       extra_args="$(cat "$argsf")"

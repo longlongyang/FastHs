@@ -6,7 +6,9 @@
 
 **FastHs** 是一门**严格求值、无通用堆分配（no-`malloc`）、无追踪 GC（no-GC）**的 Haskell 方言及其**完全自举（self-hosted）**原生编译器。它将源代码经由带类型与存储信息的中间表示（MIR）编译为 LLVM IR，并通过 `clang` 生成原生可执行文件。
 
-FastHs 保留了类型推导、代数数据类型（ADT）、模式匹配、泛型以及可静态特化的高阶函数与捕获局部 lambda；同时在编译期消除所有闭包，并使用显式 LIFO 静态池区域（`withRegion`）管理所有动态对象，且在关闭优化（`-O0`）时仍强制执行完整的静态安全检查（MirCheck R1–R10）。
+FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型、可静态特化的高阶函数与捕获局部变量的 lambda。所有闭包都在编译期消除，动态对象由显式 LIFO 静态池区域（`withRegion`）管理，在 `-O0` 下也会执行完整的静态安全检查（MirCheck R1–R10）。
+
+用 `class` 声明单参数类型类，用 `instance` 为具体类型实现方法。编译器只为从 `main` 可达的方法生成特化代码。[类型类示例](docs/LANGUAGE.zh-CN.md#单参数类型类)
 
 ## 快速开始
 
@@ -17,7 +19,7 @@ git clone https://github.com/longlong921/FastHs.git
 cd FastHs
 make                  # 从 bootstrap/fhs.ll.gz 构建 bin/fhs0，再自举编译 bin/fhs
 make bootstrap-check  # 验证 stage2 与 stage3 的 LLVM IR 逐字节一致（不动点）
-make test             # 运行全部 60 项测试（含 -O0/-O2、错误拒绝、运行时陷阱与无分配检查）
+make test             # 运行完整测试套件
 ```
 
 ### Hello World 示例
@@ -82,13 +84,14 @@ FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
 
 ## 项目状态与无分配保证
 
-- **完全自举**：17 个模块（`src/Main.hs` + `src/Fhs/*.hs`）由 FastHs 自身编译，stage2 与 stage3 输出的 9.0 MB LLVM IR 逐字节一致，且仓库已移除 MicroHs 与 stage0 依赖（历史快照保留在 Git 标签 `stage0-microhs`）。
+- FastHs **编译自身的所有模块**（`src/Main.hs` 和 `src/Fhs/*.hs`），stage2 与 stage3 输出的 LLVM IR 逐字节一致。stage0 的历史快照保留在 Git 标签 `stage0-microhs`。
 - **无通用堆分配 / 无追踪 GC**：`tests/run.sh` 通过 `nm` 校验生成的原生二进制与 `rt/fastrt.c` 不包含 `malloc`/`calloc`/`realloc`/`free`/`mmap`/`sbrk`/stdio/GC 符号；自举编译器 `bin/fhs` 自身同样仅依赖原始 POSIX 系统调用。
-- **测试覆盖**：`make test` 共 **60 项测试全部通过**（MirCheck 7/7 自检、18 个功能测试的 `-O0`/`-O2`、11 个编译期拒绝测试、5 个运行时陷阱测试的 `-O0`/`-O2`、2 项无分配符号校验）。
+- **测试套件**（`make test`）覆盖 MirCheck 自检、`-O0` 和 `-O2` 下的程序执行、编译期诊断、运行时陷阱、无分配符号校验，以及 LLVM IR 中实际生成的方法。
 
 ## 已知限制
 
-- 不支持类型类（`class`/`instance`）、记录语法（record）、浮点数、`deriving`（`deriving ()` 除外）、列表推导式与无限列表区间（编译期直接报错拒绝）。
+- 记录语法（record）、浮点数、列表推导式与无限列表区间会在编译期报错。
+- 自动派生实例的 `deriving (Eq)` 等子句会报错，目前只接受空子句 `deriving ()`。
 - 局部 `let`/`where` 绑定保持单态（不支持局部多态，需提升到顶层）；递归局部绑定仅限函数。
 - 多分支深度模式匹配生成的 `$fail` 连接点回退调用不会被转换为尾调用循环，深度递归时建议在运行环境设置 `ulimit -s unlimited`（`Makefile` 已自动处理）。
 - 编译器自身构建默认保留 4 GiB 静态虚拟 `.bss` 池（按需缺页，自编译实际峰值 RSS 约 1.0 GiB），并在池大小 ≥ 2 GiB 时自动传递 `-mcmodel=medium -no-pie`。

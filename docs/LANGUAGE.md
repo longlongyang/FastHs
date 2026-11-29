@@ -31,6 +31,32 @@ FastHs is a **strict (call-by-value), no-general-heap-allocation, no-tracing-GC*
 - All closures are eliminated at compile time by `Spec`: captured variables become ordinary parameters with zero heap closures. Ordinary calls and recursion are supported without forcing full inlining; self-tail-recursive functions with scalar parameters lower to MIR loops (`SLoop`/`SContinue`).
 - Supports expression/pattern type annotations `(e :: T)`, operator sections `(1 +)`, `(+ 1)`, `do` notation, `if/then/else`, `case ... of`, as-patterns `xs@(y:ys)`, and integer literal patterns.
 
+### Single-parameter type classes
+
+```haskell
+class Score a where
+  score :: a -> Int
+
+instance Score Int where
+  score n = n
+
+instance Score a => Score (Maybe a) where
+  score Nothing  = 0
+  score (Just x) = score x
+
+twice :: Score a => a -> Int
+twice x = score x + score x
+
+main = printInt (twice (Just 21))
+```
+
+This program prints `42`. Starting from `main`, the compiler specializes `twice` for `Maybe Int` and `score` for both `Maybe Int` and `Int`. Repeated calls share generated functions. Instance selection takes place at compile time and the program calls the selected methods directly.
+
+- A class parameter ranges over first-order types. Methods can have defaults and their result type can select the instance. Superclasses, multiple constraints such as `(Score a, Score b) => ...`, and inferred top-level constraints are supported.
+- Instance heads must be fully applied types such as `Int`, `[a]` or `Maybe a`. Each constraint in an instance context applies to a variable in its head. FastHs expands type synonyms and newtypes, so they share instances with their expanded type.
+- The compiler type-checks all implementations and emits LLVM definitions only for reachable methods. An empty import such as `import M ()` brings the module's instances into the program.
+- A call with no matching instance produces `no instance for`. If two instance heads for the same class can match the same type, the compiler reports `overlapping instances for`. [Missing instance example](../tests/err/class.hs) · [Overlapping instances example](../tests/err/class_overlap.hs)
+
 ### Explicit Regions (`withRegion`) & Mutable Cells (`Ref a`)
 
 - `withRegion :: Int -> IO a -> IO a` carves a LIFO region of the requested byte capacity from the static `.bss` pool and reclaims it in O(1) on exit (up to 256 nested regions; exceeding capacity triggers deterministic trap `region capacity exceeded`).
@@ -51,7 +77,6 @@ The following features are rejected during lexing, parsing, desugaring, speciali
 
 | Unsupported Feature | Error Message (substring) | Test |
 |---|---|---|
-| Type classes (`class`/`instance`/`=>`) | `type classes are not supported` | `tests/err/class.hs` |
 | Record syntax (`data P = P { x :: Int }`, construction/update/pattern) | `record syntax is not supported` | `tests/err/record.hs` |
 | Floating-point literals (`3.14`, `1e5`) | `floating-point literals are not supported` | `tests/err/float.hs` |
 | List comprehensions (`[x | x <- xs]`) | `list comprehensions are not supported` | `tests/err/list_comprehension.hs` |

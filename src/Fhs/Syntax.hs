@@ -36,12 +36,16 @@ data ImportDecl = ImportDecl SLoc Bool Str (Maybe Str) Bool Bool
 
 data ConDecl = ConDecl SLoc Str [PType]
 
+data PConstraint = PConstraint SLoc QName Str
+
 data Decl
   = DFixity SLoc Assoc Int [Str]
   | DType SLoc Str [Str] PType
   | DData SLoc Str [Str] [ConDecl]
   | DNewtype SLoc Str [Str] ConDecl
-  | DSig SLoc [Str] PType
+  | DClass SLoc [PConstraint] Str Str [Decl]
+  | DInstance SLoc [PConstraint] QName PType [Decl]
+  | DSig SLoc [Str] [PConstraint] PType
   | DEqn SLoc Str [Pat] Rhs
   | DPatBind SLoc Pat Rhs
 
@@ -181,12 +185,23 @@ showDeclSummary (DData _ nm vs cs) =
 showDeclSummary (DNewtype _ nm vs (ConDecl _ c ts)) =
   strConcat ["newtype ", nm, if null vs then "" else strAppend " " (strJoin " " vs),
              " = ", c, if null ts then "" else strAppend " " (strJoin " " (map showPType ts))]
-showDeclSummary (DSig _ nms ty) =
-  strConcat [strJoin ", " nms, " :: ", showPType ty]
+showDeclSummary (DClass _ ctx nm v ds) =
+  strConcat ["class ", showContext ctx, nm, " ", v, showMembers ds]
+showDeclSummary (DInstance _ ctx cls ty ds) =
+  strConcat ["instance ", showContext ctx, showQName cls, " ", showPType ty, showMembers ds]
+showDeclSummary (DSig _ nms ctx ty) =
+  strConcat [strJoin ", " nms, " :: ", showContext ctx, showPType ty]
 showDeclSummary (DEqn _ nm ps _) =
   strConcat ["eqn ", nm, if null ps then "" else strAppend " " (strJoin " " (map showPat ps)), " = ..."]
 showDeclSummary (DPatBind _ p _) =
   strConcat ["patbind ", showPat p, " = ..."]
+
+showContext :: [PConstraint] -> Str
+showContext [] = ""
+showContext cs = strConcat ["(", strJoin ", " (map (\(PConstraint _ q v) -> strConcat [showQName q, " ", v]) cs), ") => "]
+
+showMembers :: [Decl] -> Str
+showMembers ds = strConcat [" where { ", strJoin "; " (map showDeclSummary ds), " }"]
 
 showImport :: ImportDecl -> Str
 showImport (ImportDecl _ q m a h e) =

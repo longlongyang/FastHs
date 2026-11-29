@@ -4,6 +4,7 @@ import Fhs.StrMap
 import Fhs.IntMap
 import Fhs.Syntax
 import Fhs.Types
+import Fhs.Classes
 import Fhs.Rename(patBoundVars)
 
 -- =========================================================================
@@ -40,38 +41,42 @@ data Node
 -- Global Tables
 -- =========================================================================
 
--- Tables typeEnv sigs fcns prims cons dataInfos
+-- Tables typeEnv sigs fcns prims cons dataInfos classes
 data Tables = Tables
   TypeEnv
-  (StrMap ([Str], Ty))
+  (StrMap Scheme)
   (StrMap (SLoc, [Decl]))
   (StrMap Str)
   (StrMap ConInfo)
   (StrMap DataInfo)
+  ClassEnv
 
 tblTypeEnv :: Tables -> TypeEnv
-tblTypeEnv (Tables te _ _ _ _ _) = te
+tblTypeEnv (Tables te _ _ _ _ _ _) = te
 
-tblSigs :: Tables -> StrMap ([Str], Ty)
-tblSigs (Tables _ s _ _ _ _) = s
+tblSigs :: Tables -> StrMap Scheme
+tblSigs (Tables _ s _ _ _ _ _) = s
 
 tblFcns :: Tables -> StrMap (SLoc, [Decl])
-tblFcns (Tables _ _ f _ _ _) = f
+tblFcns (Tables _ _ f _ _ _ _) = f
 
 tblPrims :: Tables -> StrMap Str
-tblPrims (Tables _ _ _ p _ _) = p
+tblPrims (Tables _ _ _ p _ _ _) = p
 
 tblCons :: Tables -> StrMap ConInfo
-tblCons (Tables _ _ _ _ c _) = c
+tblCons (Tables _ _ _ _ c _ _) = c
 
 tblData :: Tables -> StrMap DataInfo
-tblData (Tables _ _ _ _ _ d) = d
+tblData (Tables _ _ _ _ _ d _) = d
 
-insertSig :: Str -> ([Str], Ty) -> Tables -> Tables
-insertSig g sc (Tables te sigs fcns prims cons datas) =
-  Tables te (smInsert g sc sigs) fcns prims cons datas
+tblClasses :: Tables -> ClassEnv
+tblClasses (Tables _ _ _ _ _ _ c) = c
 
-lookupSig :: Tables -> Str -> Maybe ([Str], Ty)
+insertSig :: Str -> Scheme -> Tables -> Tables
+insertSig g sc (Tables te sigs fcns prims cons datas ce) =
+  Tables te (smInsert g sc sigs) fcns prims cons datas ce
+
+lookupSig :: Tables -> Str -> Maybe Scheme
 lookupSig tbl g = smLookup g (tblSigs tbl)
 
 lookupPrim :: Tables -> Str -> Maybe Str
@@ -120,11 +125,13 @@ builtinDatas =
 buildTables :: [Module] -> Tables
 buildTables mods =
   let tenv = foldl addModTypeEnv emptyTypeEnv mods
-      tbl0 = Tables tenv smEmpty smEmpty smEmpty builtinCons builtinDatas
-      tbl1 = foldl addModTables tbl0 mods
+      ds = concatMap (\(Module _ _ _ decls) -> decls) mods
+      base = foldl addDeclTable (Tables tenv smEmpty smEmpty smEmpty builtinCons builtinDatas emptyClassEnv) ds
+      classes = buildClassEnv tenv (tblData base) ds
+      tbl1 = foldl addClassBinding base (classBindings classes)
       -- Reverse accumulated equation lists so they stay in source order
       fcnsRev = smFromList (map (\(k, (loc, ds)) -> (k, (loc, reverse ds))) (smToList (tblFcns tbl1)))
-      tbl2 = Tables (tblTypeEnv tbl1) (tblSigs tbl1) fcnsRev (tblPrims tbl1) (tblCons tbl1) (tblData tbl1)
+      tbl2 = Tables tenv (tblSigs tbl1) fcnsRev (tblPrims tbl1) (tblCons tbl1) (tblData tbl1) classes
   in markBoxedData tbl2
 
 addModTypeEnv :: TypeEnv -> Module -> TypeEnv
@@ -141,30 +148,35 @@ addDeclTypeEnv te@(TypeEnv syns nts) d =
         _    -> dieLoc loc "newtype must have exactly one field"
     _ -> te
 
-addModTables :: Tables -> Module -> Tables
-addModTables tbl (Module _ _ _ decls) = foldl addDeclTable tbl decls
+addClassBinding :: Tables -> (Str, Scheme, [Decl]) -> Tables
+addClassBinding tbl (nm, sig, ds) =
+  let addEqn t (DEqn l _ ps rhs) = addDeclTable t (DEqn l nm ps rhs)
+      addEqn _ _ = die "internal error: invalid method equation"
+  in if smMember nm (tblSigs tbl) || smMember nm (tblFcns tbl) || smMember nm (tblPrims tbl)
+     then die (strAppend "duplicate method or top-level binding: " nm)
+     else foldl addEqn (insertSig nm sig tbl) ds
 
 isPrimDecl :: Decl -> Maybe (Str, Str)
 isPrimDecl (DEqn _ nm [] (Rhs _ [GuardedRhs _ [] (EPrim _ p)] [])) = Just (nm, p)
 isPrimDecl _ = Nothing
 
 addDeclTable :: Tables -> Decl -> Tables
-addDeclTable tbl@(Tables te sigs fcns prims cons datas) d =
+addDeclTable tbl@(Tables te sigs fcns prims cons datas ce) d =
   case d of
-    DSig loc nms pty ->
-      let sc = ptypeToScheme loc te pty
+    DSig loc nms ctx pty ->
+      let sc = ptypeToScheme loc te ctx pty
           sigs1 = foldl (\m nm -> smInsert nm sc m) sigs nms
-      in Tables te sigs1 fcns prims cons datas
+      in Tables te sigs1 fcns prims cons datas ce
     DEqn loc nm _ _ ->
       case isPrimDecl d of
         Just (_, p) ->
-          Tables te sigs fcns (smInsert nm p prims) cons datas
+          Tables te sigs fcns (smInsert nm p prims) cons datas ce
         Nothing ->
           let fcns1 =
                 case smLookup nm fcns of
                   Nothing        -> smInsert nm (loc, [d]) fcns
                   Just (l0, acc) -> smInsert nm (l0, d : acc) fcns
-          in Tables te sigs fcns1 prims cons datas
+          in Tables te sigs fcns1 prims cons datas ce
     DData loc qd tvs cdecls ->
       let allCs = map (\(ConDecl _ c _) -> c) cdecls
           di = DataInfo tvs allCs loc False
@@ -172,15 +184,15 @@ addDeclTable tbl@(Tables te sigs fcns prims cons datas) d =
             let ftys = map (\ft -> expandTy cloc te (ptypeToTy ft)) fts
             in smInsert qc (ConInfo qc qd tvs tag ftys allCs False) m
           cons1 = foldl addCon cons (zipIdx cdecls)
-      in Tables te sigs fcns prims cons1 (smInsert qd di datas)
+      in Tables te sigs fcns prims cons1 (smInsert qd di datas) ce
     DNewtype _ qd tvs (ConDecl cloc qc fts) ->
       let ftys = map (\ft -> expandTy cloc te (ptypeToTy ft)) fts
           ci = ConInfo qc qd tvs 0 ftys [qc] True
-      in Tables te sigs fcns prims (smInsert qc ci cons) datas
+      in Tables te sigs fcns prims (smInsert qc ci cons) datas ce
     _ -> tbl
 
 markBoxedData :: Tables -> Tables
-markBoxedData (Tables te sigs fcns prims cons datas) =
+markBoxedData (Tables te sigs fcns prims cons datas ce) =
   let dList = smToList datas
       n = length dList
       nameToIdx = foldl (\m (i, (nm, _)) -> smInsert nm i m) smEmpty (zipIdx dList)
@@ -206,7 +218,7 @@ markBoxedData (Tables te sigs fcns prims cons datas) =
       datas1 = foldl (\m (i, (nm, DataInfo vs cs l _)) ->
                         smInsert nm (DataInfo vs cs l (imMember i boxedIdx)) m)
                      smEmpty (zipIdx dList)
-  in Tables te sigs fcns prims cons datas1
+  in Tables te sigs fcns prims cons datas1 ce
 
 -- =========================================================================
 -- Conversion State & Fresh Helpers
@@ -261,7 +273,7 @@ convConInfo loc ci st =
 convGlobal :: Tables -> SLoc -> Str -> ConvState -> (Exp, ConvState)
 convGlobal tbl loc g st =
   case lookupSig tbl g of
-    Just (tvs, _) ->
+    Just (Scheme tvs _ _) ->
       let (ms, st1) = freshMetas (length tvs) st
       in mkExp loc (CGlobal g ms) st1
     Nothing -> dieLoc loc (strAppend "unknown global identifier: " g)
@@ -502,7 +514,7 @@ groupLocalDecls ds =
   let go []     acc = reverse acc
       go (d:rs) acc =
         case d of
-          DSig _ _ _     -> go rs acc
+          DSig _ _ _ _   -> go rs acc
           DPatBind l p r -> go rs (LDPat l p r : acc)
           DEqn l nm _ _  ->
             let (same, others) = partitionEqn nm rs [] []

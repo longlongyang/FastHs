@@ -4,6 +4,7 @@ import Fhs.StrMap
 import Fhs.IntMap
 import Fhs.Syntax
 import Fhs.Types
+import Fhs.Classes
 import Fhs.Desugar
 
 -- =========================================================================
@@ -11,21 +12,21 @@ import Fhs.Desugar
 -- =========================================================================
 
 -- CoreProg tables globals nextId
-data CoreProg = CoreProg Tables (StrMap (([Str], Ty), Exp)) Int
+data CoreProg = CoreProg Tables (StrMap (Scheme, Exp)) Int
 
 cpTables :: CoreProg -> Tables
 cpTables (CoreProg t _ _) = t
 
-cpGlobals :: CoreProg -> StrMap (([Str], Ty), Exp)
+cpGlobals :: CoreProg -> StrMap (Scheme, Exp)
 cpGlobals (CoreProg _ g _) = g
 
 cpNextId :: CoreProg -> Int
 cpNextId (CoreProg _ _ i) = i
 
-lookupGlobalCore :: CoreProg -> Str -> Maybe (([Str], Ty), Exp)
+lookupGlobalCore :: CoreProg -> Str -> Maybe (Scheme, Exp)
 lookupGlobalCore (CoreProg _ gs _) g = smLookup g gs
 
-getGlobalCore :: CoreProg -> Str -> (([Str], Ty), Exp)
+getGlobalCore :: CoreProg -> Str -> (Scheme, Exp)
 getGlobalCore (CoreProg _ gs _) g =
   case smLookup g gs of
     Just res -> res
@@ -111,19 +112,19 @@ collectExprDeps expr acc =
 -- Inference State & Unification
 -- =========================================================================
 
--- InferState subst nextMeta
-data InferState = InferState Subst Int
+-- Wanted predicates retain the call site for instance diagnostics.
+data InferState = InferState Subst Int [(SLoc, Pred)]
 
 isSubst :: InferState -> Subst
-isSubst (InferState s _) = s
+isSubst (InferState s _ _) = s
 
 freshInferMeta :: InferState -> (Ty, InferState)
-freshInferMeta (InferState s m) = (TMeta m, InferState s (m + 1))
+freshInferMeta (InferState s m ws) = (TMeta m, InferState s (m + 1) ws)
 
 unifyAt :: SLoc -> Ty -> Ty -> InferState -> InferState
-unifyAt loc t1 t2 (InferState s m) =
+unifyAt loc t1 t2 (InferState s m ws) =
   case unify t1 t2 s of
-    Right s' -> InferState s' m
+    Right s' -> InferState s' m ws
     Left msg ->
       dieLoc loc (strAppend "type inference failed (polymorphic local bindings are not supported; move them to top level): " msg)
 
@@ -138,7 +139,10 @@ inferExp tbl env (Exp ty loc node) st =
         Nothing -> dieLoc loc (strAppend "internal error: unbound local var during inference: " x)
     CGlobal g ts ->
       case lookupSig tbl g of
-        Just (tvs, gty) -> unifyAt loc ty (substTy (zip tvs ts) gty) st
+        Just (Scheme tvs ctx gty) ->
+          let sub = zip tvs ts
+              InferState s m ws = unifyAt loc ty (substTy sub gty) st
+          in InferState s m (foldl (\acc p -> (loc, substPred sub p) : acc) ws ctx)
         Nothing -> dieLoc loc (strAppend "internal error: missing signature for global: " g)
     CCon c ts ->
       case lookupConInfo tbl c of
@@ -257,6 +261,21 @@ zonkExp sub genMap patchGlobals e0 =
 -- Whole-Program SCC Inference Driver
 -- =========================================================================
 
+inferContext :: ClassEnv -> InferState -> IntMap Ty -> [Str] -> Maybe [Pred] -> [Pred]
+inferContext env (InferState sub _ wanted) genMap tvs declared =
+  let givens = case declared of { Just ps -> ps; Nothing -> [] }
+      add loc acc p@(IsIn _ ty) =
+        if not (null (freeMetasTy ty)) || any (\v -> not (elemStr v tvs)) (freeTyVarsTy ty)
+        then dieLoc loc (strAppend "ambiguous class constraint: " (showPred p))
+        else case declared of
+               Just _ -> dieLoc loc (strAppend "missing constraint: " (showPred p))
+               Nothing -> if any (\q -> impliesPred env q p) acc then acc
+                          else p : filter (\q -> not (impliesPred env p q)) acc
+      solve acc (loc, IsIn cls ty) =
+        let t = substMetaTy genMap (applySubst sub ty)
+        in foldl (add loc) acc (reducePred env loc givens (IsIn cls t))
+  in foldl solve givens wanted
+
 checkPrimSigs :: Tables -> [(Str, Str)] -> Bool
 checkPrimSigs _   []          = True
 checkPrimSigs tbl ((g, _) : r) =
@@ -271,7 +290,10 @@ inferAllGlobals tbl0 =
   else
     let fcnList = smToList (tblFcns tbl0)
         n = length fcnList
-        nameToIdx = foldl (\m (i, (nm, _)) -> smInsert nm i m) smEmpty (zipIdx fcnList)
+        -- A signed callee already has its full scheme. Only unsigned
+        -- callees tie the knot of a monomorphic inference group.
+        nameToIdx = foldl (\m (i, (nm, _)) -> if smMember nm (tblSigs tbl0) then m else smInsert nm i m)
+                          smEmpty (zipIdx fcnList)
         adj = map (\(i, (_, (_, eqns))) ->
                      let deps = collectDeclsDeps eqns
                          idxs = foldl (\acc d ->
@@ -291,7 +313,7 @@ inferAllGlobals tbl0 =
           in processAll rest tbl1 gs1 nextId1
     in processAll sccs tbl0 smEmpty 1
 
-inferSCC :: [(Str, (SLoc, [Decl]))] -> Tables -> StrMap (([Str], Ty), Exp) -> Int -> (Tables, StrMap (([Str], Ty), Exp), Int)
+inferSCC :: [(Str, (SLoc, [Decl]))] -> Tables -> StrMap (Scheme, Exp) -> Int -> (Tables, StrMap (Scheme, Exp), Int)
 inferSCC members tbl0 gs0 nextId0 =
   let -- 1. Assign fresh metas to unsigned globals in this SCC
       prep [] t meta uns = (t, meta, reverse uns)
@@ -299,7 +321,7 @@ inferSCC members tbl0 gs0 nextId0 =
         case lookupSig t g of
           Just _  -> prep rs t meta uns
           Nothing ->
-            let t1 = insertSig g ([], TMeta meta) t
+            let t1 = insertSig g (Scheme [] [] (TMeta meta)) t
             in prep rs t1 (meta + 1) ((g, meta) : uns)
       (tbl1, meta1, unsList) = prep members tbl0 0 []
       -- 2. Desugar all members in this SCC
@@ -311,11 +333,11 @@ inferSCC members tbl0 gs0 nextId0 =
       -- 3. Infer all members with shared InferState
       inferOne s (g, loc, e) =
         let sigTy = case lookupSig tbl1 g of
-                      Just (_, ty) -> ty
+                      Just (Scheme _ _ ty) -> ty
                       Nothing      -> dieLoc loc (strAppend "internal error: missing sig for " g)
             s1 = unifyAt loc (eTy e) sigTy s
         in inferExp tbl1 [] e s1
-      infSt1 = foldl inferOne (InferState emptySubst (csNextMeta convSt1)) rawItems
+      infSt1 = foldl inferOne (InferState emptySubst (csNextMeta convSt1) []) rawItems
       sub = isSubst infSt1
       -- 4. Generalize unsigned globals (if any)
       allFreeMs = nubInt (concatMap (\(_, m) -> freeMetasTy (applySubst sub (TMeta m))) unsList)
@@ -324,15 +346,19 @@ inferSCC members tbl0 gs0 nextId0 =
         let ty0   = applySubst sub (TMeta m)
             genTy = zonkAndGenTy sub genMap ty0
             tvs   = freeTyVarsTy genTy
-            t1    = insertSig g (tvs, genTy) t
+            ctx   = inferContext (tblClasses t) infSt1 genMap tvs Nothing
+            t1    = insertSig g (Scheme tvs ctx genTy) t
             p1    = smInsert g (map TVar tvs) patch
         in (t1, p1)
       (tbl2, patchMap) = foldl finalizeUns (tbl1, smEmpty) unsList
       -- 5. Zonk and store all members
       storeOne gs (g, loc, e) =
-        let sig = case lookupSig tbl2 g of
-                    Just s  -> s
-                    Nothing -> dieLoc loc (strAppend "internal error: missing finalized sig for " g)
+        let sig = case lookupSig tbl0 g of
+                    Just (Scheme vs ctx ty) ->
+                      Scheme vs (inferContext (tblClasses tbl0) infSt1 genMap vs (Just ctx)) ty
+                    Nothing -> case lookupSig tbl2 g of
+                                 Just s  -> s
+                                 Nothing -> dieLoc loc (strAppend "internal error: missing finalized sig for " g)
             ze = zonkExp sub genMap patchMap e
         in smInsert g (sig, ze) gs
       gs1 = foldl storeOne gs0 rawItems

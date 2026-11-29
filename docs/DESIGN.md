@@ -6,7 +6,7 @@
 
 ## 1. Compilation Pipeline
 
-The self-hosted FastHs compiler consists of `src/Main.hs` and 16 modules under `src/Fhs/`:
+The self-hosted FastHs compiler consists of `src/Main.hs` and the modules under `src/Fhs/`.
 
 ```mermaid
 flowchart LR
@@ -27,14 +27,15 @@ flowchart LR
 Stage responsibilities:
 
 1. **Lexer & Layout (`Fhs.Lexer`, `Fhs.Layout`)**: maps character literals to `Int`, rejects floating-point literals, and applies Haskell 2010 indentation layout (with bracket-depth isolation, `DoAndIfThenElse`, and `let`/`where` block closing).
-2. **Parser (`Fhs.Syntax`, `Fhs.Parser`)**: recursive-descent parser keeping operator chains flat for fixity resolution; rejects type classes, records, list comprehensions, and infinite ranges upfront.
+2. **Parser (`Fhs.Syntax`, `Fhs.Parser`)** reads class and instance declarations and qualified signatures. It keeps operator chains flat for fixity resolution.
 3. **Loader & Renamer (`Fhs.Loader`, `Fhs.Rename`)**: topologically loads modules, injects `FastPrelude`, resolves expression/pattern operator precedence via shunting-yard, and distinguishes local vs. canonical qualified global names.
 4. **Desugaring (`Fhs.Desugar`)**:
    - Lowers `do`, operator sections, guards, lists, and tuples into Core AST;
    - Computes Kosaraju SCCs (`stronglyConnCompInt`) to mark recursive boxed `data` types and split local `let`/`where` bindings (rejecting recursive non-function values);
    - Implements sequential pattern-match compilation with **join-point sharing**: when a row has > 1 failure points and the fall-through exceeds 40 AST nodes, emits `let $fail = \($u :: ()) -> tail`, reducing multi-row nested pattern compilation from exponential to linear while keeping small fall-throughs inline so simple self-tail-recursive loops remain `SLoop`s.
-5. **Type Inference (`Fhs.Types`, `Fhs.Infer`)**: performs SCC-ordered Hindley-Milner type inference and generalization for top-level bindings (allowing omitted top-level signatures) while keeping local bindings monomorphic.
+5. **Type inference (`Fhs.Types`, `Fhs.Classes`, `Fhs.Infer`)** checks each method implementation against its instance signature. It reduces class constraints through the instance and superclass declarations before generalizing each group of top-level bindings. Local bindings remain monomorphic.
 6. **Static Closure Elimination & Monomorphization (`Fhs.Spec`)**:
+   - Starting at `main`, resolve each method to its implementation or default using the concrete class argument. The resolved function enters the ordinary specialization cache, including when passed to a higher-order function.
    - Tracks compile-time values `Val = VAtom Atom | VClo Clo` in direct style (zero nested recursive CPS closures) with `StrMap`-indexed memoization;
    - Lifts local lambdas and recursive lambda groups (`LamGroup`) to top-level first-order functions with captured variables flattened into ordinary parameters;
    - Syntactically flattens `FastPrelude.$` and special-cases `FastPrelude.withRegion` so region bodies evaluate with `inRegion = True`;

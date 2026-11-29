@@ -31,6 +31,32 @@ FastHs 是一门**严格求值（strict / call-by-value）、无通用堆分配�
 - 所有闭包在编译期通过静态特化（`Spec`）消除：捕获变量转为普通参数，不产生任何堆闭包对象。允许普通函数调用与递归，不要求全部内联；纯标量参数的自尾递归函数自动降级为 MIR 循环（`SLoop`/`SContinue`）。
 - 支持表达式与模式上的类型注解 `(e :: T)`、操作符节 `(1 +)`、`(+ 1)`、`do` 语法糖、`if/then/else`、`case ... of`、as-模式 `xs@(y:ys)` 与字面量模式。
 
+### 单参数类型类
+
+```haskell
+class Score a where
+  score :: a -> Int
+
+instance Score Int where
+  score n = n
+
+instance Score a => Score (Maybe a) where
+  score Nothing  = 0
+  score (Just x) = score x
+
+twice :: Score a => a -> Int
+twice x = score x + score x
+
+main = printInt (twice (Just 21))
+```
+
+这个程序输出 `42`。编译器从 `main` 开始，生成 `twice (Maybe Int)`、`score (Maybe Int)` 和 `score Int` 的特化。重复调用复用已生成的函数。实例选择在编译期完成，运行时直接调用选中的方法。
+
+- 类参数是一阶类型。方法可以有默认实现，也可以通过返回类型选定实例。支持超类、多个约束（如 `(Score a, Score b) => ...`）和顶层函数的约束推导。
+- 实例头须为完整类型，例如 `Int`、`[a]` 或 `Maybe a`。实例上下文中的每个约束都使用实例头里的一个类型变量。沿用 FastHs 的类型展开规则，`type` 别名和 `newtype` 与展开后的类型共享实例。
+- 所有实例方法都会经过类型检查，只有沿调用关系可达的方法才会生成 LLVM 定义。导入 `M ()` 可以只引入模块中的实例。
+- 调用处缺少实例时，编译器报告 `no instance for`。同一类型类的两个实例头能匹配同一个类型时，编译器报告 `overlapping instances for`。[缺少实例示例](../tests/err/class.hs) · [实例重叠示例](../tests/err/class_overlap.hs)
+
 ### 显式区域（`withRegion`）与可变单元（`Ref a`）
 
 - `withRegion :: Int -> IO a -> IO a` 从静态 `.bss` 池按 LIFO 栈规则划出一块指定字节容量的区域，离开时 O(1) 整体回收。支持最多 256 层嵌套，超出容量触发确定性运行时陷阱 `region capacity exceeded`。
@@ -51,7 +77,6 @@ FastHs 是一门**严格求值（strict / call-by-value）、无通用堆分配�
 
 | 不支持的特性 | 报错信息（子串） | 对应测试 |
 |---|---|---|
-| 类型类（`class`/`instance`/`=>`） | `type classes are not supported` | `tests/err/class.hs` |
 | 记录语法（`data P = P { x :: Int }`、构造/更新/模式） | `record syntax is not supported` | `tests/err/record.hs` |
 | 浮点数字面量（`3.14`、`1e5`） | `floating-point literals are not supported` | `tests/err/float.hs` |
 | 列表推导式（`[x | x <- xs]`） | `list comprehensions are not supported` | `tests/err/list_comprehension.hs` |

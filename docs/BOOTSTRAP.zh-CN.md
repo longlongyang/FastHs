@@ -28,7 +28,7 @@ make
 # 2. 不动点校验：用 bin/fhs 再次编译自身，逐字节比对 stage2、stage3 与种子
 make bootstrap-check
 
-# 3. 使用自举后的 bin/fhs 运行全部 60 项测试
+# 3. 使用自举后的 bin/fhs 运行完整测试套件
 make test
 
 # 4. 运行基准测试（在无 MicroHs 环境下对比 FastHs 与 C -O2）
@@ -42,16 +42,16 @@ make clean
 
 ## 3. 实测不动点证据
 
-在 Linux x86-64（Intel Core i7-9750H，clang 18.1.3）上执行 `make clean && make && make bootstrap-check`：
+在 Linux x86-64（Intel Core i7-9750H，clang 18.1.3）上验证了种子及两轮自编译的结果。
 
-- **Stage2 -> Stage3 自编译耗时**：`1.05 s`（用户态 `0.63 s`，系统态 `0.40 s`），峰值物理内存（RSS）约 `1.00 GiB`（`1,052,684 KB`），生成 `9.0 MB` LLVM IR。
-- **Stage2 完整编译 + 链接耗时**：`11.27 s`，生成 `762 KB` 原生可执行文件 `bin/fhs`（零 `malloc`/GC 依赖）。
+- Stage2 生成 `9.63 MiB` 的 stage3 LLVM IR 用时 `1.21 s`（用户态 `0.60 s`，系统态 `0.61 s`），峰值 RSS 为 `1,115,036 KiB`。
+- 编译并链接 stage2 的 `bin/fhs` 用时 `11.97 s`，生成的原生可执行文件大小为 `825 KiB`。
 - **逐字节比对结果**：`cmp bin/fhs.ll build/fhs-stage3.ll` 与 `gzip -dc bootstrap/fhs.ll.gz | cmp - bin/fhs.ll` 均以退出码 0 通过。
 - **不动点 SHA-256**：
 
 ```text
-1fea15dfdac8ecb523402e12b1117068b64491a100c2821da4c2664b2c7944bd  bin/fhs.ll
-1fea15dfdac8ecb523402e12b1117068b64491a100c2821da4c2664b2c7944bd  build/fhs-stage3.ll
+0af236f5d955fb202003c6fa56716ebfe4ede7532c9eca44db9d20e42ab65724  bin/fhs.ll
+0af236f5d955fb202003c6fa56716ebfe4ede7532c9eca44db9d20e42ab65724  build/fhs-stage3.ll
 ```
 
 ## 4. 修改源码后更新种子（`update-seed`）

@@ -92,9 +92,8 @@ loadDeps dirs visiting loaded order m@(Module _ mname imps _) = do
 
 loadImpList :: [Str] -> StrMap () -> StrMap () -> [Module] -> [ImportDecl] -> IO (StrMap (), [Module])
 loadImpList _ _ loaded order [] = return (loaded, order)
-loadImpList dirs visiting loaded order (ImportDecl iloc _ im _ _ isEmpty : rest) =
-  if isEmpty then loadImpList dirs visiting loaded order rest
-  else if smMember im loaded then loadImpList dirs visiting loaded order rest
+loadImpList dirs visiting loaded order (ImportDecl iloc _ im _ _ _ : rest) =
+  if smMember im loaded then loadImpList dirs visiting loaded order rest
   else if smMember im visiting then dieLoc iloc (strAppend "cyclic module import: " im)
   else do
     mp <- findModFile dirs im

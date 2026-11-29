@@ -1,1 +1,1 @@
-type classes are not supported
+no instance for ClassErr.MyEq Bool

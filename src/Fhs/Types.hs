@@ -178,12 +178,25 @@ expandTy loc env ty0 =
       applyExtra _ _ = dieLoc loc "higher-kinded type application after synonym/newtype expansion is not supported"
   in go 0 ty0
 
-ptypeToScheme :: SLoc -> TypeEnv -> PType -> ([Str], Ty)
-ptypeToScheme loc env pt =
-  let raw = ptypeToTy pt
-      ty  = expandTy loc env raw
-      fvs = freeTyVarsTy ty
-  in (fvs, ty)
+data Pred = IsIn Str Ty
+data Scheme = Scheme [Str] [Pred] Ty
+
+showPred :: Pred -> Str
+showPred (IsIn cls ty) = strConcat [cls, " ", showTy ty]
+
+substPred :: [(Str, Ty)] -> Pred -> Pred
+substPred sub (IsIn cls ty) = IsIn cls (substTy sub ty)
+
+contextPreds :: [Str] -> [PConstraint] -> [Pred]
+contextPreds vs = map (\(PConstraint loc cls v) ->
+  if elemStr v vs then IsIn (showQName cls) (TVar v)
+  else dieLoc loc (strAppend "ambiguous constraint variable: " v))
+
+ptypeToScheme :: SLoc -> TypeEnv -> [PConstraint] -> PType -> Scheme
+ptypeToScheme loc env ctx pt =
+  let ty = expandTy loc env (ptypeToTy pt)
+      vs = freeTyVarsTy ty
+  in Scheme vs (contextPreds vs ctx) ty
 
 -- =========================================================================
 -- Unification

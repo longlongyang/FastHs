@@ -80,7 +80,7 @@ compilePipeline (Opts incs out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir _
     when dCore $ do
       putStrLn (strConcat ["core: ", mainMod, " (", showInt (length rmods), " modules, ", showInt (smSize (cpGlobals cprog)), " globals)"])
       case lookupGlobalCore cprog mainId of
-        Just ((tvs, ty), e) ->
+        Just (Scheme tvs _ ty, e) ->
           putStrLn (strConcat [mainId, " :: ", if null tvs then "" else strConcat ["forall ", strJoin " " tvs, ". "], showTy ty, "\n", showCoreExp e])
         Nothing ->
           putStrLn (strConcat ["(no main defined in ", mainMod, ")"])

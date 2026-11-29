@@ -6,7 +6,7 @@
 
 ## 1. 编译流水线
 
-FastHs 自举编译器由 `src/Main.hs` 与 `src/Fhs/` 下 16 个模块组成，完整流水线如下：
+FastHs 自举编译器由 `src/Main.hs` 与 `src/Fhs/` 下的模块组成。
 
 ```mermaid
 flowchart LR
@@ -27,14 +27,15 @@ flowchart LR
 各阶段职责：
 
 1. **词法与缩进布局（`Fhs.Lexer`、`Fhs.Layout`）**：将字符字面量映射为整数、拒绝浮点字面量，并实现 Haskell 2010 缩进布局规则（含括号深度隔离、`DoAndIfThenElse` 与 `let`/`where` 块闭合）。
-2. **语法分析（`Fhs.Syntax`、`Fhs.Parser`）**：递归下降解析器，保持运算符链扁平以便后续按中缀优先级重组；在语法阶段即拒绝类型类、记录语法、列表推导式、无限区间等不支持特性。
+2. **语法分析（`Fhs.Syntax`、`Fhs.Parser`）** 解析类、实例和带约束的类型签名，并保留运算符链供后续按优先级重组。
 3. **模块加载与重命名（`Fhs.Loader`、`Fhs.Rename`）**：按导入依赖拓扑加载模块，隐式注入 `FastPrelude`，通过调度场算法（shunting-yard）按优先级重组表达式与模式运算符，并区分局部与规范化全局名。
 4. **核心降级（`Fhs.Desugar`）**：
    - 将 `do`、运算符节、守卫、列表与元组降级为 Core AST；
    - 通过 Kosaraju 强连通分量（`stronglyConnCompInt`）自动标记递归装箱数据类型，并对局部 `let`/`where` 做依赖分组（拒绝递归非函数值）；
    - 顺序模式匹配编译器引入**连接点（join-point）共享**：当一行模式的失败点数 > 1 且剩余回退分支超过 40 个 AST 节点时，生成局部连接点 `let $fail = \($u :: ()) -> tail`，将多行嵌套模式编译复杂度从指数级降至线性级；同时保留小回退分支内联，确保简单尾递归循环仍能降级为 `SLoop`。
-5. **类型推导（`Fhs.Types`、`Fhs.Infer`）**：按全局调用图 SCC 执行 Hindley-Milner 类型推导与泛化，允许顶层函数省略签名，局部绑定保持单态。
+5. **类型推导（`Fhs.Types`、`Fhs.Classes`、`Fhs.Infer`）** 根据实例签名检查每个方法体，在顶层绑定组泛化前利用实例和超类声明化简约束。局部绑定保持单态。
 6. **静态闭包消除与单态化（`Fhs.Spec`）**：
+   - 从 `main` 开始，根据具体类型选中方法的实例实现或默认实现。该函数进入已有的特化缓存，方法作为高阶参数传递时也走同一路径。
    - 维护编译期值 `Val = VAtom Atom | VClo Clo`，采用直接风格（无嵌套递归 CPS 闭包）进行特化与记忆化（`StrMap` 索引）；
    - 将局部 lambda 与局部递归函数组（`LamGroup`）提升为顶层一阶函数，捕获变量展平为普通参数；
    - 对 `FastPrelude.$` 与 `FastPrelude.withRegion` 做语法级扁平化与 η-展开，确保 `withRegion` 内部体在 `inRegion = True` 上下文中求值；

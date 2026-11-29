@@ -6,7 +6,9 @@
 
 **FastHs** is a **strict, no-general-heap-allocation (no-`malloc`), no-tracing-GC** Haskell dialect and its **fully self-hosted** native compiler. It compiles source code through a typed, storage-annotated intermediate representation (MIR) to LLVM IR and links native executables with `clang`.
 
-FastHs retains type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO static-pool regions (`withRegion`), and full static safety verification (MirCheck R1–R10) runs unconditionally even at `-O0`.
+FastHs supports type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO static-pool regions (`withRegion`), and full static safety verification (MirCheck R1–R10) runs unconditionally even at `-O0`.
+
+Use `class` to declare a single-parameter type class and `instance` to implement its methods for a type. The compiler specializes only the methods reachable from `main`. [Type class example](docs/LANGUAGE.md#single-parameter-type-classes)
 
 ## Quick Start
 
@@ -17,7 +19,7 @@ git clone https://github.com/longlong921/FastHs.git
 cd FastHs
 make                  # builds bin/fhs0 from bootstrap/fhs.ll.gz, then self-compiles bin/fhs
 make bootstrap-check  # verifies byte-identical fixpoint between stage2, stage3, and seed
-make test             # runs all 60 tests (-O0/-O2, compile rejections, runtime traps, no-alloc checks)
+make test             # runs the full test suite
 ```
 
 ### Hello World Example
@@ -82,13 +84,14 @@ Environment: Intel Core i7-9750H @ 2.60GHz, Ubuntu clang 18.1.3, GHC 9.12.4 (via
 
 ## Status & No-Allocation Guarantee
 
-- **Fully self-hosted**: All 17 compiler modules (`src/Main.hs` + `src/Fhs/*.hs`) are compiled by FastHs itself; stage2 and stage3 emit byte-identical 9.0 MB LLVM IR. MicroHs and stage0 have been removed from the working tree (the stage0 snapshot is preserved under Git tag `stage0-microhs`).
+- FastHs **compiles all its own modules** (`src/Main.hs` and `src/Fhs/*.hs`). Stage2 and stage3 emit byte-identical LLVM IR. The stage0 snapshot is preserved under Git tag `stage0-microhs`.
 - **No general heap allocation / no tracing GC**: `tests/run.sh` verifies via `nm` that neither generated binaries nor `rt/fastrt.c` reference `malloc`/`calloc`/`realloc`/`free`/`mmap`/`sbrk`/stdio/GC symbols; the self-hosted `bin/fhs` binary itself only links raw POSIX syscalls.
-- **Test suite**: `make test` passes **60/60 tests** (MirCheck 7/7 self-test, 18 `ok/` programs at `-O0` and `-O2`, 11 `err/` compile-time rejections, 5 `rt/` runtime traps at `-O0` and `-O2`, and 2 no-alloc symbol checks).
+- The **test suite** (`make test`) covers MirCheck, execution at `-O0` and `-O2`, compile-time diagnostics, runtime traps, no-allocation symbol checks, and the method definitions present in emitted LLVM IR.
 
 ## Known Limitations
 
-- Type classes (`class`/`instance`), record syntax, floating-point literals, `deriving` (other than `deriving ()`), list comprehensions, and infinite list ranges are not supported and are explicitly rejected at compile time.
+- Record syntax, floating-point literals, list comprehensions, and infinite list ranges are explicitly rejected at compile time.
+- Automatic instance derivation such as `deriving (Eq)` is rejected. Only the empty clause `deriving ()` is accepted.
 - Local `let`/`where` bindings are monomorphic (polymorphic helpers must be lifted to top level); recursive local bindings must be functions.
 - Join-point fall-through calls (`$fail`) generated for multi-row nested pattern matches are normal calls rather than loops; setting `ulimit -s unlimited` is recommended for deep recursion (handled automatically by `Makefile`).
 - The self-hosted compiler defaults to a 4 GiB virtual `.bss` pool (demand-paged; peak RSS during self-compilation is ~1.0 GiB) and automatically passes `-mcmodel=medium -no-pie` when `--pool` ≥ 2 GiB.
