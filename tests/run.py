@@ -135,6 +135,7 @@ def suite(tmp):
     ENV["TMPDIR"] = str(tmp)
     child = tmp / ("process child" + EXT)
     ENV["FASTHS_TEST_CHILD"] = str(child)
+    ENV["PATH"] = str(tmp) + os.pathsep + ENV.get("PATH", "")
     checked([FHS, "process_child.hs", "-o", child])
     msg = checked([FHS, "--selftest-mircheck"])
     check("MirCheck self-test", b"mircheck selftest: 7/7 rejected as expected" in msg, msg)

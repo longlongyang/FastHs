@@ -135,7 +135,12 @@ def main():
         variants.append(("MicroHs", "mhs"))
     variants.append(("C", "c_o2"))
     comparisons = [label for tool, label in variants if label in ("ghc_o2", "mhs")]
-    rev = output("git", "-C", ROOT, "rev-parse", "--short", "HEAD")
+    rev = "unversioned checkout"
+    if shutil.which("git"):
+        git = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short", "HEAD"],
+                             text=True, capture_output=True)
+        if git.returncode == 0:
+            rev = git.stdout.strip()
     lines = ["# Benchmark Results", "", f"- Host: {platform.system()} {platform.machine()}, {cpu_name()}",
              f"- Clang: {output(CLANG, '--version').splitlines()[0]}", f"- FastHs rev: {rev}"]
     if GHC:
