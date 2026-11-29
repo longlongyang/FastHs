@@ -65,7 +65,7 @@ def sample(binary, data):
                 raise subprocess.CalledProcessError(proc.returncode, binary)
             rss = windows_peak_rss(proc)
         # The Windows C and GHC text streams write CRLF for these numeric lines.
-        return elapsed / 1e6, rss, actual.replace(b"\\r\\n", b"\\n")
+        return elapsed / 1e6, rss, actual.replace(b"\r\n", b"\n")
 
     # An external timer isolates the child's peak RSS from Python's pre-exec
     # resident set, which can exceed the entire working set of a compiled program.
@@ -85,7 +85,7 @@ def sample(binary, data):
 def measure(binary, value, expected):
     times, peaks = [], []
     for _ in range(RUNS):
-        ms, rss, actual = sample(binary, (value + "\\n").encode())
+        ms, rss, actual = sample(binary, (value + "\n").encode())
         if expected is None:
             expected = actual
         elif actual != expected:
