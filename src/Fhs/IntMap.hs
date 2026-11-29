@@ -5,6 +5,10 @@ data IntMap v = ITip | IBin Int Int v (IntMap v) (IntMap v)
 imEmpty :: IntMap v
 imEmpty = ITip
 
+imNull :: IntMap v -> Bool
+imNull ITip = True
+imNull _    = False
+
 imHeight :: IntMap v -> Int
 imHeight ITip             = 0
 imHeight (IBin h _ _ _ _) = h
