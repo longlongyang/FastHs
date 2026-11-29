@@ -56,22 +56,25 @@ FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
 
 ## Benchmark Summary
 
-Environment: Intel Core i7-9750H @ 2.60GHz, Ubuntu clang 18.1.3, Linux x86-64 (min wall time / max RSS over 3 runs; GHC is not installed on this machine; see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
+Environment: Intel Core i7-9750H @ 2.60GHz, Ubuntu clang 18.1.3, GHC 9.12.4 (via Nix), Linux x86-64 (see [docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 
-### Runtime Performance
+### Runtime Performance (Standard Workloads)
 
-| Benchmark | Input | FastHs `-O2` (ms / RSS) | FastHs `-O0` (ms / RSS) | MicroHs (ms / RSS) | C `clang -O2` (ms / RSS) | Speedup vs MicroHs | Ratio vs C `-O2` |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `fib` | `32` | 9.52 ms / 1388 KB | 23.18 ms / 1388 KB | 1204.30 ms / 789624 KB | 9.33 ms / 1700 KB | **126.5x** | 1.02x |
-| `loop` | `5000000` | 9.76 ms / 1388 KB | 55.00 ms / 1388 KB | 2618.77 ms / 789544 KB | 8.43 ms / 1700 KB | **268.3x** | 1.16x |
-| `adt` | `50000` | 18.75 ms / 1388 KB | 116.86 ms / 1388 KB | 1777.11 ms / 789620 KB | 7.21 ms / 1700 KB | **94.8x** | 2.60x |
-| `lists` | `50000` | 35.03 ms / 6580 KB | 114.90 ms / 6580 KB | 1072.20 ms / 789576 KB | 18.27 ms / 5284 KB | **30.6x** | 1.92x |
+| Benchmark | Input | FastHs `-O2` (ms / RSS) | GHC 9.12 `-O2` (ms / RSS) | MicroHs (ms / RSS) | C `clang -O2` (ms / RSS) | vs. GHC `-O2` | vs. MicroHs | vs. C `-O2` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fib` | `32` | **9.48 ms** / 1388 KB | 21.13 ms / 5584 KB | 1204.30 ms / 789624 KB | 9.23 ms / 1700 KB | **2.23x** | **127.0x** | 1.03x |
+| `loop` | `5000000` | **8.72 ms** / 1388 KB | 40.74 ms / 5696 KB | 2618.77 ms / 789544 KB | 8.70 ms / 1700 KB | **4.67x** | **300.3x** | 1.00x |
+| `adt` | `50000` | **19.92 ms** / 1388 KB | 26.91 ms / 9724 KB | 1777.11 ms / 789620 KB | 7.97 ms / 1700 KB | **1.35x** | **89.2x** | 2.50x |
+| `lists` | `50000` | 35.60 ms / **6580 KB** | **26.66 ms** / 11420 KB | 1072.20 ms / 789576 KB | 17.69 ms / 5284 KB | **0.75x** | **30.1x** | 2.01x |
+
+> Heavy steady-state workloads (excluding startup overhead): `fib 38` **2.23x**, `loop 100000000` **5.98x**, `adt 500000` **1.20x**, `lists 100000` **0.69x** vs. GHC 9.12 `-O2`; binary size **27–31 KB** vs. GHC **1.3 MB**.
 
 ### Compile Speed
 
 | Target | Compiler | Compile Time |
 |---|---|---:|
-| `bench/fasths/adt.hs` | FastHs self-hosted (`bin/fhs -O2`) | **360.0 ms** |
+| `bench/fasths/adt.hs` | FastHs self-hosted (`bin/fhs -O2`) | **383.8 ms** |
+| `bench/haskell/adt.hs` | GHC 9.12.4 (`ghc -O2`) | 640.7 ms |
 | `bench/fasths/adt.hs` | FastHs stage0 (MicroHs-hosted, `-O2`) | 1134.1 ms |
 | `bench/haskell/adt.hs` | MicroHs (`mhs` + `cc -O3`) | 28467.1 ms |
 | `src/Main.hs` (17 modules, `-S`) | FastHs self-hosted (`bin/fhs -O1 -S`) | **1060.3 ms** |

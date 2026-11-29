@@ -13,12 +13,17 @@ FASTHS_DIR="${FASTHS_DIR:-$ROOT}"
 STAGE0_FHS="${STAGE0_FHS:-$ROOT/MicroHs/bin/fhs}"
 MHS="${MHS:-$ROOT/MicroHs/bin/mhs}"
 MHSDIR="${MHSDIR:-$ROOT/MicroHs}"
+GHC="${GHC:-$(command -v ghc || true)}"
 RUNS="${RUNS:-3}"
 
 CPU="$(lscpu | awk -F: '/Model name/{gsub(/^[ \t]+/,"",$2); print $2; exit}')"
 CLANG_VER="$(clang --version | head -n 1)"
 MHS_REV="$(git -C "$ROOT/MicroHs" rev-parse --short HEAD 2>/dev/null || echo "N/A")"
 FHS_REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo "uncommitted")"
+GHC_VER="N/A"
+if [ -n "$GHC" ] && [ -x "$GHC" ]; then
+  GHC_VER="$("$GHC" --version)"
+fi
 
 # Measure wall time (ms) and max RSS (KB) over RUNS iterations, taking min wall ms and max RSS.
 measure_bin() {
@@ -55,10 +60,14 @@ measure_compile_ms() {
   awk -v ns="$((t1 - t0))" 'BEGIN { printf "%.1f", ns / 1000000.0 }'
 }
 
-BENCH_LIST="fib:32 loop:5000000 adt:50000 lists:50000"
-HAS_MHS_GLOBAL=0
+BENCH_LIST="${BENCH_LIST:-fib:32 loop:5000000 adt:50000 lists:50000}"
+HAS_MHS=0
 if [ -x "$MHS" ]; then
-  HAS_MHS_GLOBAL=1
+  HAS_MHS=1
+fi
+HAS_GHC=0
+if [ -n "$GHC" ] && [ -x "$GHC" ]; then
+  HAS_GHC=1
 fi
 
 OUT_MD="$BENCH_DIR/results.md"
@@ -68,20 +77,40 @@ OUT_MD="$BENCH_DIR/results.md"
   echo "- CPU: $CPU"
   echo "- Clang: $CLANG_VER"
   echo "- FastHs rev: \`$FHS_REV\` (self-hosted compiler: \`$FHS\`)"
-  if [ "$HAS_MHS_GLOBAL" -eq 1 ]; then
+  if [ "$HAS_GHC" -eq 1 ]; then
+    echo "- GHC: $GHC_VER"
+  fi
+  if [ "$HAS_MHS" -eq 1 ]; then
     echo "- MicroHs rev: \`$MHS_REV\` (executable compiled via \`mhs\` + \`cc -O3\`)"
   fi
-  echo "- Repetitions: min wall time of $RUNS runs; GHC not installed on this machine"
+  echo "- Repetitions: min wall time / max RSS of $RUNS runs"
   echo ""
   echo "## Runtime Performance"
   echo ""
-  if [ "$HAS_MHS_GLOBAL" -eq 1 ]; then
-    echo "| Benchmark | Input | FastHs -O2 (ms / RSS) | FastHs -O0 (ms / RSS) | MicroHs (ms / RSS) | C clang -O2 (ms / RSS) | Speedup vs MicroHs | Ratio vs C -O2 |"
-    echo "|---|---:|---:|---:|---:|---:|---:|---:|"
-  else
-    echo "| Benchmark | Input | FastHs -O2 (ms / RSS) | FastHs -O0 (ms / RSS) | C clang -O2 (ms / RSS) | Ratio vs C -O2 |"
-    echo "|---|---:|---:|---:|---:|---:|"
+  hdr="| Benchmark | Input | FastHs -O2 (ms / RSS) | FastHs -O0 (ms / RSS)"
+  sep="|---|---:|---:|---:"
+  if [ "$HAS_GHC" -eq 1 ]; then
+    hdr="$hdr | GHC -O2 (ms / RSS) | GHC -O0 (ms / RSS)"
+    sep="$sep|---:|---:"
   fi
+  if [ "$HAS_MHS" -eq 1 ]; then
+    hdr="$hdr | MicroHs (ms / RSS)"
+    sep="$sep|---:"
+  fi
+  hdr="$hdr | C clang -O2 (ms / RSS)"
+  sep="$sep|---:"
+  if [ "$HAS_GHC" -eq 1 ]; then
+    hdr="$hdr | Speedup vs GHC -O2"
+    sep="$sep|---:"
+  fi
+  if [ "$HAS_MHS" -eq 1 ]; then
+    hdr="$hdr | Speedup vs MicroHs"
+    sep="$sep|---:"
+  fi
+  hdr="$hdr | Ratio vs C -O2 |"
+  sep="$sep|---:|"
+  echo "$hdr"
+  echo "$sep"
 } > "$OUT_MD"
 
 for item in $BENCH_LIST; do
@@ -100,21 +129,47 @@ for item in $BENCH_LIST; do
   diff -u "$BUILD/out_c2_$name" "$BUILD/out_fhs0_$name"
 
   ratio_c="$(awk -v f="$fhs2_ms" -v c="$c2_ms" 'BEGIN { printf "%.2fx", (c > 0 ? f / c : 0) }')"
+  row="| \`$name\` | \`$inp\` | ${fhs2_ms} ms / ${fhs2_rss} KB | ${fhs0_ms} ms / ${fhs0_rss} KB"
 
-  if [ "$HAS_MHS_GLOBAL" -eq 1 ] && [ -f "$BENCH_DIR/haskell/$name.hs" ]; then
-    MHSDIR="$MHSDIR" "$MHS" -i"$BENCH_DIR/haskell" "$BENCH_DIR/haskell/$name.hs" -o "$BUILD/mhs_$name" >/dev/null
-    read -r mhs_ms mhs_rss <<< "$(measure_bin "$BUILD/mhs_$name" "$inp" "$BUILD/out_mhs_$name")"
-    diff -u "$BUILD/out_c2_$name" "$BUILD/out_mhs_$name"
-    speedup="$(awk -v m="$mhs_ms" -v f="$fhs2_ms" 'BEGIN { printf "%.1fx", (f > 0 ? m / f : 0) }')"
-    printf '| `%s` | `%s` | %s ms / %s KB | %s ms / %s KB | %s ms / %s KB | %s ms / %s KB | **%s** | %s |\n' \
-      "$name" "$inp" "$fhs2_ms" "$fhs2_rss" "$fhs0_ms" "$fhs0_rss" "$mhs_ms" "$mhs_rss" "$c2_ms" "$c2_rss" "$speedup" "$ratio_c" >> "$OUT_MD"
-  elif [ "$HAS_MHS_GLOBAL" -eq 1 ]; then
-    printf '| `%s` | `%s` | %s ms / %s KB | %s ms / %s KB | N/A | %s ms / %s KB | N/A | %s |\n' \
-      "$name" "$inp" "$fhs2_ms" "$fhs2_rss" "$fhs0_ms" "$fhs0_rss" "$c2_ms" "$c2_rss" "$ratio_c" >> "$OUT_MD"
-  else
-    printf '| `%s` | `%s` | %s ms / %s KB | %s ms / %s KB | %s ms / %s KB | %s |\n' \
-      "$name" "$inp" "$fhs2_ms" "$fhs2_rss" "$fhs0_ms" "$fhs0_rss" "$c2_ms" "$c2_rss" "$ratio_c" >> "$OUT_MD"
+  ghc_speedup="N/A"
+  if [ "$HAS_GHC" -eq 1 ]; then
+    if [ -f "$BENCH_DIR/haskell/$name.hs" ]; then
+      mkdir -p "$BUILD/ghc_o2_${name}_dir" "$BUILD/ghc_o0_${name}_dir"
+      "$GHC" -O2 -outputdir "$BUILD/ghc_o2_${name}_dir" "$BENCH_DIR/haskell/$name.hs" -o "$BUILD/ghc_o2_$name" >/dev/null
+      "$GHC" -O0 -outputdir "$BUILD/ghc_o0_${name}_dir" "$BENCH_DIR/haskell/$name.hs" -o "$BUILD/ghc_o0_$name" >/dev/null
+      read -r ghc2_ms ghc2_rss <<< "$(measure_bin "$BUILD/ghc_o2_$name" "$inp" "$BUILD/out_ghc2_$name")"
+      read -r ghc0_ms ghc0_rss <<< "$(measure_bin "$BUILD/ghc_o0_$name" "$inp" "$BUILD/out_ghc0_$name")"
+      diff -u "$BUILD/out_c2_$name" "$BUILD/out_ghc2_$name"
+      diff -u "$BUILD/out_c2_$name" "$BUILD/out_ghc0_$name"
+      ghc_speedup="$(awk -v g="$ghc2_ms" -v f="$fhs2_ms" 'BEGIN { printf "%.2fx", (f > 0 ? g / f : 0) }')"
+      row="$row | ${ghc2_ms} ms / ${ghc2_rss} KB | ${ghc0_ms} ms / ${ghc0_rss} KB"
+    else
+      row="$row | N/A | N/A"
+    fi
   fi
+
+  mhs_speedup="N/A"
+  if [ "$HAS_MHS" -eq 1 ]; then
+    if [ -f "$BENCH_DIR/haskell/$name.hs" ]; then
+      MHSDIR="$MHSDIR" "$MHS" -i"$BENCH_DIR/haskell" "$BENCH_DIR/haskell/$name.hs" -o "$BUILD/mhs_$name" >/dev/null
+      read -r mhs_ms mhs_rss <<< "$(measure_bin "$BUILD/mhs_$name" "$inp" "$BUILD/out_mhs_$name")"
+      diff -u "$BUILD/out_c2_$name" "$BUILD/out_mhs_$name"
+      mhs_speedup="$(awk -v m="$mhs_ms" -v f="$fhs2_ms" 'BEGIN { printf "%.1fx", (f > 0 ? m / f : 0) }')"
+      row="$row | ${mhs_ms} ms / ${mhs_rss} KB"
+    else
+      row="$row | N/A"
+    fi
+  fi
+
+  row="$row | ${c2_ms} ms / ${c2_rss} KB"
+  if [ "$HAS_GHC" -eq 1 ]; then
+    row="$row | **${ghc_speedup}**"
+  fi
+  if [ "$HAS_MHS" -eq 1 ]; then
+    row="$row | **${mhs_speedup}**"
+  fi
+  row="$row | ${ratio_c} |"
+  echo "$row" >> "$OUT_MD"
 done
 
 {
@@ -128,12 +183,21 @@ done
 fhs_adt_ct="$(measure_compile_ms env FASTHS_DIR="$FASTHS_DIR" "$FHS" -O2 "$BENCH_DIR/fasths/adt.hs" -o "$BUILD/ct_fhs_adt")"
 echo "| \`bench/fasths/adt.hs\` | FastHs self-hosted (\`bin/fhs -O2\`) | ${fhs_adt_ct} ms |" >> "$OUT_MD"
 
+if [ "$HAS_GHC" -eq 1 ]; then
+  rm -rf "$BUILD/ct_ghc_o2_dir" "$BUILD/ct_ghc_o0_dir"
+  mkdir -p "$BUILD/ct_ghc_o2_dir" "$BUILD/ct_ghc_o0_dir"
+  ghc_adt_o2_ct="$(measure_compile_ms "$GHC" -O2 -fforce-recomp -outputdir "$BUILD/ct_ghc_o2_dir" "$BENCH_DIR/haskell/adt.hs" -o "$BUILD/ct_ghc_o2_adt")"
+  ghc_adt_o0_ct="$(measure_compile_ms "$GHC" -O0 -fforce-recomp -outputdir "$BUILD/ct_ghc_o0_dir" "$BENCH_DIR/haskell/adt.hs" -o "$BUILD/ct_ghc_o0_adt")"
+  echo "| \`bench/haskell/adt.hs\` | GHC (\`ghc -O2\`) | ${ghc_adt_o2_ct} ms |" >> "$OUT_MD"
+  echo "| \`bench/haskell/adt.hs\` | GHC (\`ghc -O0\`) | ${ghc_adt_o0_ct} ms |" >> "$OUT_MD"
+fi
+
 if [ -x "$STAGE0_FHS" ]; then
   s0_adt_ct="$(measure_compile_ms env FASTHS_DIR="$MHSDIR" "$STAGE0_FHS" -O2 "$BENCH_DIR/fasths/adt.hs" -o "$BUILD/ct_s0_adt")"
   echo "| \`bench/fasths/adt.hs\` | FastHs stage0 (MicroHs-hosted, \`-O2\`) | ${s0_adt_ct} ms |" >> "$OUT_MD"
 fi
 
-if [ "$HAS_MHS_GLOBAL" -eq 1 ]; then
+if [ "$HAS_MHS" -eq 1 ]; then
   mhs_adt_ct="$(measure_compile_ms env MHSDIR="$MHSDIR" "$MHS" -i"$BENCH_DIR/haskell" "$BENCH_DIR/haskell/adt.hs" -o "$BUILD/ct_mhs_adt")"
   echo "| \`bench/haskell/adt.hs\` | MicroHs (\`mhs\` + \`cc -O3\`) | ${mhs_adt_ct} ms |" >> "$OUT_MD"
 fi
