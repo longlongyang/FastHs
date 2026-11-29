@@ -3,6 +3,7 @@ set -u
 
 FHS="${FHS:-../bin/fhs}"
 FASTHS_DIR="${FASTHS_DIR:-..}"
+RT_C="${RT_C:-$FASTHS_DIR/fastrt/fastrt.c}"
 export FASTHS_DIR
 
 TMPDIR_RUN="$(mktemp -d)"
@@ -35,7 +36,7 @@ check_ll_declares() {
 # 1. MirCheck self-test
 out_self="$TMPDIR_RUN/selftest.out"
 if "$FHS" --selftest-mircheck >"$out_self" 2>&1; then
-  if grep -Fq "mircheck selftest: 5/5 rejected as expected" "$out_self"; then
+  if grep -Fq "mircheck selftest: 7/7 rejected as expected" "$out_self"; then
     pass "selftest-mircheck"
   else
     fail "selftest-mircheck" "unexpected output: $(cat "$out_self")"
@@ -50,6 +51,7 @@ for src in ok/*.hs; do
   base="$(basename "$src" .hs)"
   exp="ok/$base.out"
   inp="ok/$base.in"
+  argsf="ok/$base.args"
   for opt in O0 O2; do
     label="ok/$base (-$opt)"
     exe="$TMPDIR_RUN/${base}_${opt}"
@@ -63,11 +65,17 @@ for src in ok/*.hs; do
     if ! check_ll_declares "$ll" "$label"; then
       continue
     fi
+    extra_args=""
+    if [ -f "$argsf" ]; then
+      extra_args="$(cat "$argsf")"
+    fi
     if [ -f "$inp" ]; then
-      "$exe" <"$inp" >"$outf" 2>"$TMPDIR_RUN/${base}_${opt}.run.err"
+      # shellcheck disable=SC2086
+      TMPDIR="$TMPDIR_RUN" FASTHS_TEST_ENV="hello_env" "$exe" $extra_args <"$inp" >"$outf" 2>"$TMPDIR_RUN/${base}_${opt}.run.err"
       rc=$?
     else
-      "$exe" >"$outf" 2>"$TMPDIR_RUN/${base}_${opt}.run.err"
+      # shellcheck disable=SC2086
+      TMPDIR="$TMPDIR_RUN" FASTHS_TEST_ENV="hello_env" "$exe" $extra_args >"$outf" 2>"$TMPDIR_RUN/${base}_${opt}.run.err"
       rc=$?
     fi
     if [ "$rc" -ne 0 ]; then
@@ -160,15 +168,15 @@ else
 fi
 
 rt_obj="$TMPDIR_RUN/fastrt.o"
-if clang -O2 -fno-stack-protector -fno-builtin -c "$FASTHS_DIR/fastrt/fastrt.c" -o "$rt_obj" 2>"$TMPDIR_RUN/rt.err"; then
-  bad_rt="$(nm -u "$rt_obj" | awk '{print $NF}' | grep -Ev '^(write|read|_exit)$' || true)"
+if clang -O2 -fno-stack-protector -fno-builtin -c "$RT_C" -o "$rt_obj" 2>"$TMPDIR_RUN/rt.err"; then
+  bad_rt="$(nm -u "$rt_obj" | awk '{print $NF}' | grep -Ev '^(write|read|open|close|lseek|_exit|fork|execve|waitpid|environ|__errno_location)$' || true)"
   if [ -n "$bad_rt" ]; then
     fail "no-alloc/fastrt.o" "unexpected external symbols in fastrt.o: $bad_rt"
   else
     pass "no-alloc/fastrt.o"
   fi
 else
-  fail "no-alloc/fastrt.o" "failed to compile fastrt.c: $(cat "$TMPDIR_RUN/rt.err")"
+  fail "no-alloc/fastrt.o" "failed to compile $RT_C: $(cat "$TMPDIR_RUN/rt.err")"
 fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

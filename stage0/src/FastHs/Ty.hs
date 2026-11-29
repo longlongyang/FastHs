@@ -1,9 +1,10 @@
 module FastHs.Ty(
   Ty(..),
   showTy,
-  tyInt, tyBool, tyUnit, tyWorld,
+  tyInt, tyBool, tyUnit, tyWorld, tyStr,
+  identListCon, identStrCon, identRefCon,
   tyArrows, mkTFun, isFunTy,
-  freeTyVarsTy,
+  freeTyVarsTy, collectTConIdents,
   substTy,
   TypeEnv(..), emptyTypeEnv,
   rawETypeToTy,
@@ -11,14 +12,14 @@ module FastHs.Ty(
   etypeToScheme,
   Subst, emptySubst, applySubst, zonkTy, unify,
   MTy(..), Layout(..),
-  isScalarMTy, showMTy,
+  isScalarMTy, isRegionFree, showMTy,
   mtySize, layoutSize,
   ) where
 import Data.List(nub)
 import Data.Maybe(fromMaybe)
 import qualified Mhs.IntMap as IM
 import MicroHs.Error(mhsErrorLoc)
-import MicroHs.Expr(Expr(..), EType, IdKind(..), idKindIdent, getArrow, getImplies, tupleConstr, getTupleConstr, getSLoc)
+import MicroHs.Expr(Expr(..), EType, Listish(..), IdKind(..), idKindIdent, getArrow, getImplies, tupleConstr, getTupleConstr, getSLoc)
 import MicroHs.Ident
 import qualified MicroHs.IdentMap as M
 
@@ -36,11 +37,17 @@ showTy (TFun a b)    = "(" ++ showTy a ++ " -> " ++ showTy b ++ ")"
 showTy (TVar v)      = unIdent v
 showTy (TMeta n)     = "?m" ++ show n
 
-tyInt, tyBool, tyUnit, tyWorld :: Ty
+identListCon, identStrCon, identRefCon :: Ident
+identListCon = mkIdent "Data.List_Type.[]"
+identStrCon  = mkIdent "FastPrelude.Str"
+identRefCon  = mkIdent "FastPrelude.Ref"
+
+tyInt, tyBool, tyUnit, tyWorld, tyStr :: Ty
 tyInt   = TCon (mkIdent "Primitives.Int") []
 tyBool  = TCon (mkIdent "Data.Bool_Type.Bool") []
 tyUnit  = TCon (mkIdent "()") []
 tyWorld = TCon (mkIdent "FastPrelude.World") []
+tyStr   = TCon identStrCon []
 
 tyArrows :: Ty -> ([Ty], Ty)
 tyArrows (TFun a b) = let (as, r) = tyArrows b in (a : as, r)
@@ -61,6 +68,14 @@ freeTyVarsTy = nub . go
     go (TVar v)    = [v]
     go (TMeta _)   = []
 
+collectTConIdents :: Ty -> [Ident]
+collectTConIdents = nub . go
+  where
+    go (TCon c ts) = c : concatMap go ts
+    go (TFun a b)  = go a ++ go b
+    go (TVar _)    = []
+    go (TMeta _)   = []
+
 substTy :: [(Ident, Ty)] -> Ty -> Ty
 substTy [] t = t
 substTy s  t = go t
@@ -78,8 +93,6 @@ data TypeEnv = TypeEnv {
 emptyTypeEnv :: TypeEnv
 emptyTypeEnv = TypeEnv M.empty M.empty
 
--- Convert MicroHs EType into raw Ty (before synonym/newtype expansion).
--- Strips outer EForalls and returns bound tyvars (if any) plus raw Ty.
 rawETypeToScheme :: EType -> ([Ident], Ty)
 rawETypeToScheme (EForall _ vs t) =
   let (vs', ty) = rawETypeToScheme t
@@ -97,8 +110,10 @@ rawETypeToTy (EParen t) = rawETypeToTy t
 rawETypeToTy (ETuple ts) =
   let n = length ts
   in TCon (tupleConstr noSLoc n) (map rawETypeToTy ts)
-rawETypeToTy (EListish _) =
-  mhsErrorLoc noSLoc "lists are not supported (recursive data needs region allocation)"
+rawETypeToTy (EListish (LList [et])) =
+  TCon identListCon [rawETypeToTy et]
+rawETypeToTy e@(EListish _) =
+  mhsErrorLoc (getSLoc e) ("unsupported list type syntax: " ++ show e)
 rawETypeToTy e =
   let (hd, args) = peelApp e []
   in case hd of
@@ -107,6 +122,8 @@ rawETypeToTy e =
              if null args
              then TVar i
              else mhsErrorLoc (getSLoc i) "higher-kinded type variables are not supported"
+         | unIdent i == "[]" || unIdent i == "Data.List_Type.[]" ->
+             TCon identListCon (map rawETypeToTy args)
          | otherwise ->
              case getTupleConstr i of
                Just 0 ->
@@ -122,6 +139,8 @@ rawETypeToTy e =
        ETuple ts | null args ->
          let n = length ts
          in TCon (tupleConstr noSLoc n) (map rawETypeToTy ts)
+       EListish (LList [et]) | null args ->
+         TCon identListCon [rawETypeToTy et]
        _ ->
          mhsErrorLoc (getSLoc e) $ "unsupported type form: " ++ show e
 
@@ -241,28 +260,48 @@ data MTy
   = MInt
   | MBool
   | MUnit
+  | MStr
   | MData Int
+  | MBox Int
+  | MRef MTy
   deriving (Eq, Show)
 
 data Layout = Layout {
-  lyName :: String,
-  lyCons :: [(String, [MTy])]
+  lyName  :: String,
+  lyCons  :: [(String, [MTy])],
+  lyBoxed :: Bool
   } deriving (Eq, Show)
 
 isScalarMTy :: MTy -> Bool
 isScalarMTy (MData _) = False
 isScalarMTy _         = True
 
+isRegionFree :: [Layout] -> MTy -> Bool
+isRegionFree _  MInt      = True
+isRegionFree _  MBool     = True
+isRegionFree _  MUnit     = True
+isRegionFree _  MStr      = False
+isRegionFree _  (MBox _)  = False
+isRegionFree _  (MRef _)  = False
+isRegionFree ls (MData i) =
+  all (all (isRegionFree ls) . snd) (lyCons (ls !! i))
+
 showMTy :: MTy -> String
 showMTy MInt      = "i64"
 showMTy MBool     = "bool"
 showMTy MUnit     = "unit"
+showMTy MStr      = "str"
 showMTy (MData i) = "L" ++ show i
+showMTy (MBox i)  = "box(L" ++ show i ++ ")"
+showMTy (MRef t)  = "ref(" ++ showMTy t ++ ")"
 
 mtySize :: [Layout] -> MTy -> Int
 mtySize _  MInt      = 8
 mtySize _  MBool     = 8
 mtySize _  MUnit     = 8
+mtySize _  MStr      = 16
+mtySize _  (MBox _)  = 8
+mtySize _  (MRef _)  = 8
 mtySize ls (MData i) = layoutSize ls i
 
 layoutSize :: [Layout] -> Int -> Int

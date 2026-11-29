@@ -26,6 +26,7 @@ data Atom
   | AInt Integer
   | ABool Bool
   | AUnit
+  | AStr String
   deriving (Eq, Show)
 
 data FExp
@@ -33,17 +34,23 @@ data FExp
   | FCall String [Atom]
   | FPrim String [Atom]
   | FCon MTy Int [Atom]
+  | FAlloc MTy Int [Atom]
+  | FConstCell MTy Int
+  | FRegion Atom FExp
   | FLet FVar FExp FExp
   | FIf Atom FExp FExp
   | FCase Atom [(Int, [FVar], FExp)] (Maybe FExp)
   | FTrap String
+  | FPanic Atom
+  | FExit Atom
   deriving (Show)
 
 data FFun = FFun {
-  ffName   :: String,
-  ffParams :: [FVar],
-  ffRet    :: MTy,
-  ffBody   :: FExp
+  ffName     :: String,
+  ffParams   :: [FVar],
+  ffRet      :: MTy,
+  ffInRegion :: Bool,
+  ffBody     :: FExp
   } deriving (Show)
 
 data FProg = FProg {
@@ -57,6 +64,7 @@ atomMTy (AVar (_, t)) = t
 atomMTy (AInt _)      = MInt
 atomMTy (ABool _)     = MBool
 atomMTy AUnit         = MUnit
+atomMTy (AStr _)      = MStr
 
 data Val
   = VAtom Atom
@@ -82,17 +90,18 @@ data Head
 
 data Env = Env {
   envVars     :: [(Ident, Val)],
-  envOuterTys :: [Ty]
+  envOuterTys :: [Ty],
+  envInRegion :: Bool
   }
 
 data SpecState = SpecState {
   spTables     :: Tables,
   spCore       :: CoreState,
   spLayouts    :: [Layout],
-  spLayoutMap  :: [(String, Int)],
+  spLayoutMap  :: M.Map Int,
   spDataStack  :: [String],
-  spMemo       :: [(String, String)],
-  spHeadCounts :: [(String, Int)],
+  spMemo       :: M.Map String,
+  spHeadCounts :: M.Map Int,
   spFuns       :: [FFun],
   spNextFun    :: Int,
   spNextVar    :: Int,
@@ -105,14 +114,27 @@ supportedPrims :: [String]
 supportedPrims =
   [ "+", "-", "*", "quot", "rem", "neg"
   , "==", "/=", "<", "<=", ">", ">="
+  , "fast.andI", "fast.orI", "fast.xorI", "fast.shlI", "fast.shrI"
+  , "fast.strLen", "fast.strAt", "fast.strSlice", "fast.strEq", "fast.strCmp"
+  , "fast.strAppend", "fast.showInt", "fast.strAlloc", "fast.strPoke", "fast.strCopy"
   , "fast.printInt", "fast.readInt"
+  , "fast.putStr", "fast.putInt", "fast.putChar", "fast.flush"
+  , "fast.openOut", "fast.close", "fast.fileExists", "fast.readFile"
+  , "fast.argCount", "fast.argAt", "fast.envHas", "fast.envGet"
+  , "fast.procReset", "fast.procArg", "fast.procRun"
+  , "fast.exit", "fast.panic"
+  , "fast.withRegion", "fast.newRef", "fast.readRef", "fast.writeRef"
   ]
 
+allocPrims :: [String]
+allocPrims =
+  [ "fast.strAppend", "fast.showInt", "fast.strAlloc", "fast.readFile", "fast.newRef" ]
+
 maxInstancesPerHead :: Int
-maxInstancesPerHead = 200
+maxInstancesPerHead = 5000
 
 maxTotalInstances :: Int
-maxTotalInstances = 2000
+maxTotalInstances = 1000000
 
 maxShapeDepth :: Int
 maxShapeDepth = 30
@@ -126,10 +148,10 @@ specializeProgram tbl mainMod =
         spTables     = tbl,
         spCore       = initCoreState,
         spLayouts    = [],
-        spLayoutMap  = [],
+        spLayoutMap  = M.empty,
         spDataStack  = [],
-        spMemo       = [],
-        spHeadCounts = [],
+        spMemo       = M.empty,
+        spHeadCounts = M.empty,
         spFuns       = [],
         spNextFun    = 0,
         spNextVar    = 0,
@@ -153,7 +175,7 @@ specMain mainMod = do
       if not (null tvs) || sigTy /= TFun tyWorld tyUnit
       then mhsErrorLoc (getSLoc mainId) ("main must have type IO (), got: " ++ showTy sigTy)
       else do
-        res <- callInst (HGlobal mainId []) [VAtom AUnit]
+        res <- callInst False (HGlobal mainId []) [VAtom AUnit]
         case res of
           FCall fn _ -> return fn
           _          -> mhsError "internal error: main specialization did not produce call"
@@ -184,12 +206,21 @@ sanitize s =
   let s' = map (\c -> if isAlphaNum c || c == '_' then c else '_') s
   in if null s' then "v" else s'
 
+replaceAt :: Int -> a -> [a] -> [a]
+replaceAt _ _ []     = []
+replaceAt 0 v (_:xs) = v : xs
+replaceAt i v (x:xs) = x : replaceAt (i - 1) v xs
+
 -- Monomorphic type representation and layout registration
 mtyOf :: SLoc -> Ty -> SpecM MTy
 mtyOf loc ty =
   case ty of
     TCon c [] | unIdent c == "Primitives.Int"     -> return MInt
     TCon c [] | unIdent c == "Data.Bool_Type.Bool" -> return MBool
+    TCon c [] | c == identStrCon                  -> return MStr
+    TCon c [et] | c == identRefCon -> do
+      emt <- mtyOf loc et
+      return (MRef emt)
     TCon d args -> do
       tbl <- gets spTables
       case lookupDataInfo tbl d of
@@ -197,29 +228,51 @@ mtyOf loc ty =
         Just di
           | null (diCons di) ->
               mhsErrorLoc (orSLoc (diLoc di) loc) ("unsupported primitive data type: " ++ showIdent d)
-          | [c] <- diCons di, Just ci <- lookupConInfo tbl c, null (ciFields ci) ->
+          | not (diBoxed di), [c] <- diCons di, Just ci <- lookupConInfo tbl c, null (ciFields ci) ->
               return MUnit
           | otherwise -> do
-              let key = showTy ty
+              let key  = showTy ty
+                  keyI = mkIdent key
               st <- get
-              case lookup key (spLayoutMap st) of
-                Just idx -> return (MData idx)
-                Nothing -> do
-                  if key `elem` spDataStack st || length (spDataStack st) > maxDataDepth
-                    then mhsErrorLoc (orSLoc (diLoc di) loc)
-                           ("recursive data type '" ++ showIdent d ++ "' requires region/pool allocation, which is not supported yet")
-                    else do
-                      put st { spDataStack = key : spDataStack st }
-                      conLayouts <- mapM (buildConLayout (orSLoc (diLoc di) loc) args) (diCons di)
-                      stAfter <- get
-                      let idx = length (spLayouts stAfter)
-                          ly  = Layout key conLayouts
-                      put stAfter {
-                        spDataStack = tail (spDataStack stAfter),
-                        spLayouts   = spLayouts stAfter ++ [ly],
-                        spLayoutMap = (key, idx) : spLayoutMap stAfter
-                        }
-                      return (MData idx)
+              case M.lookup keyI (spLayoutMap st) of
+                Just idx -> return (if diBoxed di then MBox idx else MData idx)
+                Nothing ->
+                  if diBoxed di
+                  then do
+                    if length (spDataStack st) > maxDataDepth
+                      then mhsErrorLoc (orSLoc (diLoc di) loc)
+                             ("unbounded recursive type instantiation: " ++ key)
+                      else do
+                        let idx = length (spLayouts st)
+                            placeholder = Layout key [] True
+                        put st {
+                          spDataStack = key : spDataStack st,
+                          spLayouts   = spLayouts st ++ [placeholder],
+                          spLayoutMap = M.insert keyI idx (spLayoutMap st)
+                          }
+                        conLayouts <- mapM (buildConLayout (orSLoc (diLoc di) loc) args) (diCons di)
+                        stAfter <- get
+                        put stAfter {
+                          spDataStack = tail (spDataStack stAfter),
+                          spLayouts   = replaceAt idx (Layout key conLayouts True) (spLayouts stAfter)
+                          }
+                        return (MBox idx)
+                  else do
+                    if key `elem` spDataStack st || length (spDataStack st) > maxDataDepth
+                      then mhsErrorLoc (orSLoc (diLoc di) loc)
+                             ("recursive data type '" ++ showIdent d ++ "' requires boxing")
+                      else do
+                        put st { spDataStack = key : spDataStack st }
+                        conLayouts <- mapM (buildConLayout (orSLoc (diLoc di) loc) args) (diCons di)
+                        stAfter <- get
+                        let idx = length (spLayouts stAfter)
+                            ly  = Layout key conLayouts False
+                        put stAfter {
+                          spDataStack = tail (spDataStack stAfter),
+                          spLayouts   = spLayouts stAfter ++ [ly],
+                          spLayoutMap = M.insert keyI idx (spLayoutMap stAfter)
+                          }
+                        return (MData idx)
     TFun _ _ ->
       mhsErrorLoc loc ("function value escapes into first-order context: " ++ showTy ty)
     TVar _ ->
@@ -301,7 +354,6 @@ headShortName (HLam lg j _ _) =
   then sanitize (unIdent (lgNames lg !! j))
   else "lam" ++ sanitize (show (lgUid lg))
 
--- Core -> first-order IR translation
 lookupEnv :: SLoc -> Ident -> Env -> Val
 lookupEnv loc x env =
   case lookup x (envVars env) of
@@ -313,121 +365,150 @@ extendEnv x v env = env { envVars = (x, v) : envVars env }
 
 transApp :: Env -> Exp -> [Val] -> SpecM FExp
 transApp env (Exp ty loc node) vs =
-  case node of
-    CVar x -> applyVal loc (lookupEnv loc x env) vs
-    CGlobal g ts -> do
-      tbl <- gets spTables
-      case lookupPrim tbl g of
-        Just p -> do
-          pty <- headType (HGlobal g ts)
-          applyClo loc (Clo (HPrim p pty loc) []) vs
-        Nothing ->
-          applyClo loc (Clo (HGlobal g ts) []) vs
-    CCon c ts
-      | unIdent c == "Data.Bool_Type.True"  ->
-          if null vs then return (FAtom (ABool True))
-          else mhsErrorLoc loc "internal error: True applied to arguments"
-      | unIdent c == "Data.Bool_Type.False" ->
-          if null vs then return (FAtom (ABool False))
-          else mhsErrorLoc loc "internal error: False applied to arguments"
-      | otherwise -> do
-          tbl <- gets spTables
-          case lookupConInfo tbl c of
-            Nothing -> mhsErrorLoc loc ("internal error: unknown constructor " ++ showIdent c)
-            Just ci
-              | not (ciNewtype ci) && null (ciFields ci) -> do
-                  mt <- mtyOf loc (TCon (ciType ci) ts)
-                  case mt of
-                    MUnit ->
-                      if null vs then return (FAtom AUnit)
-                      else mhsErrorLoc loc "internal error: unit value applied to arguments"
-                    _ -> applyClo loc (Clo (HCon c ts) []) vs
-              | otherwise ->
-                  applyClo loc (Clo (HCon c ts) []) vs
-    CLit n ->
-      if null vs then return (FAtom (AInt n))
-      else mhsErrorLoc loc "internal error: Int literal applied to arguments"
-    CApp f args
-      | null vs, length args == 2, CGlobal g [] <- eNode f, unIdent g == "FastPrelude.&&" -> do
-          let [a, b] = args
-          transVal env a $ \va -> case va of
-            VAtom atomA -> do
-              fb <- transApp env b []
-              return (FIf atomA fb (FAtom (ABool False)))
-            VClo _ -> mhsErrorLoc loc "internal error: non-bool in &&"
-      | null vs, length args == 2, CGlobal g [] <- eNode f, unIdent g == "FastPrelude.||" -> do
-          let [a, b] = args
-          transVal env a $ \va -> case va of
-            VAtom atomA -> do
-              fb <- transApp env b []
-              return (FIf atomA (FAtom (ABool True)) fb)
-            VClo _ -> mhsErrorLoc loc "internal error: non-bool in ||"
-      | otherwise ->
-          transArgs env args (\avs -> transApp env f (avs ++ vs))
-    CLam _ _ ps body ->
-      let n = length ps
-      in if length vs < n
-         then mhsErrorLoc loc "internal error: under-saturated lambda in transApp"
-         else
-           let (used, rest) = splitAt n vs
-               env' = env { envVars = zip (map fst ps) used ++ envVars env }
-           in transApp env' body rest
-    CLet x e b ->
-      transVal env e (\v -> transApp (extendEnv x v env) b vs)
-    CLetRec uid binds b ->
-      let names = map fst binds
-          lams  = map snd binds
-          lg    = LamGroup uid loc names lams
-          capVars = filter (`notElem` names) (concatMap freeVarsExp lams)
-          cap     = [ (v, lookupEnv loc v env) | v <- nubIdents capVars ]
-          recBinds = [ (nm, VClo (Clo (HLam lg j (envOuterTys env) cap) []))
-                     | (j, nm) <- zip [0..] names ]
-          env' = env { envVars = recBinds ++ envVars env }
-      in transApp env' b vs
-    CIf c t e ->
-      transVal env c $ \vc -> case vc of
-        VAtom ac -> do
-          ft <- transApp env t vs
-          fe <- transApp env e vs
-          return (FIf ac ft fe)
-        VClo _ -> mhsErrorLoc loc "internal error: function value in if condition"
-    CCase scrut scrutVar alts mdef ->
-      transVal env scrut $ \sv -> case sv of
-        VClo _ -> mhsErrorLoc loc "internal error: case on function value"
-        VAtom a -> do
-          let envS = extendEnv scrutVar (VAtom a) env
-          scMTy <- mtyOf (eLoc scrut) (eTy scrut)
-          case scMTy of
-            MBool -> do
-              let mTrue  = lookup (mkIdent "Data.Bool_Type.True")  [ (c, b) | (c, _, b) <- alts ]
-                  mFalse = lookup (mkIdent "Data.Bool_Type.False") [ (c, b) | (c, _, b) <- alts ]
-                  doDef  = case mdef of
-                             Just d  -> transApp envS d vs
-                             Nothing -> return (FTrap "pattern match failure")
-              ft <- maybe doDef (\b -> transApp envS b vs) mTrue
-              ff <- maybe doDef (\b -> transApp envS b vs) mFalse
-              return (FIf a ft ff)
-            MUnit ->
-              case alts of
-                ((_, _, b) : _) -> transApp envS b vs
-                [] -> case mdef of
-                        Just d  -> transApp envS d vs
-                        Nothing -> return (FTrap "pattern match failure")
-            MData layIdx -> do
-              st <- get
-              let tbl = spTables st
-                  Layout _ conLayouts = spLayouts st !! layIdx
-              alts' <- mapM (transCaseAlt tbl envS conLayouts vs) alts
-              mdef' <- if length alts' == length conLayouts
-                       then return Nothing
-                       else case mdef of
-                              Just d  -> Just <$> transApp envS d vs
-                              Nothing -> return Nothing
-              return (FCase a alts' mdef')
-            MInt ->
-              mhsErrorLoc loc "internal error: direct case on Int"
-    CTrap msg ->
-      return (FTrap msg)
+  let inReg = envInRegion env
+  in case node of
+       CVar x -> applyVal inReg loc (lookupEnv loc x env) vs
+       CGlobal g ts -> do
+         tbl <- gets spTables
+         case lookupPrim tbl g of
+           Just p -> do
+             pty <- headType (HGlobal g ts)
+             applyClo inReg loc (Clo (HPrim p pty loc) []) vs
+           Nothing ->
+             applyClo inReg loc (Clo (HGlobal g ts) []) vs
+       CCon c ts
+         | unIdent c == "Data.Bool_Type.True"  ->
+             if null vs then return (FAtom (ABool True))
+             else mhsErrorLoc loc "internal error: True applied to arguments"
+         | unIdent c == "Data.Bool_Type.False" ->
+             if null vs then return (FAtom (ABool False))
+             else mhsErrorLoc loc "internal error: False applied to arguments"
+         | otherwise -> do
+             tbl <- gets spTables
+             case lookupConInfo tbl c of
+               Nothing -> mhsErrorLoc loc ("internal error: unknown constructor " ++ showIdent c)
+               Just ci
+                 | not (ciNewtype ci) && null (ciFields ci) -> do
+                     mt <- mtyOf loc (TCon (ciType ci) ts)
+                     case mt of
+                       MUnit ->
+                         if null vs then return (FAtom AUnit)
+                         else mhsErrorLoc loc "internal error: unit value applied to arguments"
+                       _ -> applyClo inReg loc (Clo (HCon c ts) []) vs
+                 | otherwise ->
+                     applyClo inReg loc (Clo (HCon c ts) []) vs
+       CLit n ->
+         if null vs then return (FAtom (AInt n))
+         else mhsErrorLoc loc "internal error: Int literal applied to arguments"
+       CStr s ->
+         if null vs then return (FAtom (AStr s))
+         else mhsErrorLoc loc "internal error: Str literal applied to arguments"
+       CApp f args
+         | CGlobal g _ <- eNode f, unIdent g == "FastPrelude.$", (f1 : restArgs) <- args ->
+             let (f0, as0) = flattenCApp f1
+             in transApp env (Exp (eTy (Exp ty loc (CApp f args))) loc (CApp f0 (as0 ++ restArgs))) vs
+         | CGlobal g _ <- eNode f, unIdent g == "FastPrelude.withRegion", [capExp, actExp] <- args ->
+             case vs of
+               [wVal] -> do
+                 let retTy = case ty of
+                               TFun _ r -> r
+                               _        -> ty
+                 retMTy <- mtyOf loc retTy
+                 layouts <- gets spLayouts
+                 if not (isRegionFree layouts retMTy)
+                   then mhsErrorLoc loc ("value of type " ++ showTy retTy ++ " escapes region")
+                   else transVal env capExp $ \capV -> do
+                     capA <- expectAtom loc "withRegion capacity must be an Int" capV
+                     body <- transApp (env { envInRegion = True }) actExp [wVal]
+                     return (FRegion capA body)
+               (_ : _ : _) ->
+                 mhsErrorLoc loc "function value escapes region"
+               [] ->
+                 mhsErrorLoc loc "internal error: withRegion missing world argument"
+         | null vs, length args == 2, CGlobal g [] <- eNode f, unIdent g == "FastPrelude.&&" -> do
+             let [a, b] = args
+             transVal env a $ \va -> case va of
+               VAtom atomA -> do
+                 fb <- transApp env b []
+                 return (FIf atomA fb (FAtom (ABool False)))
+               VClo _ -> mhsErrorLoc loc "internal error: non-bool in &&"
+         | null vs, length args == 2, CGlobal g [] <- eNode f, unIdent g == "FastPrelude.||" -> do
+             let [a, b] = args
+             transVal env a $ \va -> case va of
+               VAtom atomA -> do
+                 fb <- transApp env b []
+                 return (FIf atomA (FAtom (ABool True)) fb)
+               VClo _ -> mhsErrorLoc loc "internal error: non-bool in ||"
+         | otherwise ->
+             transArgs env args (\avs -> transApp env f (avs ++ vs))
+       CLam _ _ ps body ->
+         let n = length ps
+         in if length vs < n
+            then mhsErrorLoc loc "internal error: under-saturated lambda in transApp"
+            else
+              let (used, rest) = splitAt n vs
+                  env' = env { envVars = zip (map fst ps) used ++ envVars env }
+              in transApp env' body rest
+       CLet x e b ->
+         transVal env e (\v -> transApp (extendEnv x v env) b vs)
+       CLetRec uid binds b ->
+         let names = map fst binds
+             lams  = map snd binds
+             lg    = LamGroup uid loc names lams
+             capVars = filter (`notElem` names) (concatMap freeVarsExp lams)
+             cap     = [ (v, lookupEnv loc v env) | v <- nubIdents capVars ]
+             recBinds = [ (nm, VClo (Clo (HLam lg j (envOuterTys env) cap) []))
+                        | (j, nm) <- zip [0..] names ]
+             env' = env { envVars = recBinds ++ envVars env }
+         in transApp env' b vs
+       CIf c t e ->
+         transVal env c $ \vc -> case vc of
+           VAtom ac -> do
+             ft <- transApp env t vs
+             fe <- transApp env e vs
+             return (FIf ac ft fe)
+           VClo _ -> mhsErrorLoc loc "internal error: function value in if condition"
+       CCase scrut scrutVar alts mdef ->
+         transVal env scrut $ \sv -> case sv of
+           VClo _ -> mhsErrorLoc loc "internal error: case on function value"
+           VAtom a -> do
+             let envS = extendEnv scrutVar (VAtom a) env
+             scMTy <- mtyOf (eLoc scrut) (eTy scrut)
+             case scMTy of
+               MBool -> do
+                 let mTrue  = lookup (mkIdent "Data.Bool_Type.True")  [ (c, b) | (c, _, b) <- alts ]
+                     mFalse = lookup (mkIdent "Data.Bool_Type.False") [ (c, b) | (c, _, b) <- alts ]
+                     doDef  = case mdef of
+                                Just d  -> transApp envS d vs
+                                Nothing -> return (FTrap "pattern match failure")
+                 ft <- maybe doDef (\b -> transApp envS b vs) mTrue
+                 ff <- maybe doDef (\b -> transApp envS b vs) mFalse
+                 return (FIf a ft ff)
+               MUnit ->
+                 case alts of
+                   ((_, _, b) : _) -> transApp envS b vs
+                   [] -> case mdef of
+                           Just d  -> transApp envS d vs
+                           Nothing -> return (FTrap "pattern match failure")
+               MData layIdx -> transDataCase envS a layIdx alts mdef vs
+               MBox  layIdx -> transDataCase envS a layIdx alts mdef vs
+               _ ->
+                 mhsErrorLoc loc ("internal error: direct case on non-ADT type " ++ showMTy scMTy)
+       CTrap msg ->
+         return (FTrap msg)
+
+transDataCase :: Env -> Atom -> Int -> [(Ident, [(Ident, Ty)], Exp)] -> Maybe Exp -> [Val] -> SpecM FExp
+transDataCase envS a layIdx alts mdef vs = do
+  st <- get
+  let tbl = spTables st
+      Layout _ conLayouts _ = spLayouts st !! layIdx
+  alts' <- mapM (transCaseAlt tbl envS conLayouts vs) alts
+  mdef' <- if length alts' == length conLayouts
+           then return Nothing
+           else case mdef of
+                  Just d  -> Just <$> transApp envS d vs
+                  Nothing -> return Nothing
+  return (FCase a alts' mdef')
 
 transCaseAlt :: Tables -> Env -> [(String, [MTy])] -> [Val] -> (Ident, [(Ident, Ty)], Exp) -> SpecM (Int, [FVar], FExp)
 transCaseAlt tbl envS conLayouts vs (conId, fbinds, body) =
@@ -462,57 +543,132 @@ transVal env e@(Exp ty loc node) k
             Nothing -> k (VClo (Clo (HGlobal g ts) []))
         CCon c ts ->
           k (VClo (Clo (HCon c ts) []))
-        CApp f args ->
-          transArgs env args $ \avs ->
-            transVal env f $ \vf -> case vf of
-              VClo (Clo h us) -> k (VClo (Clo h (us ++ avs)))
-              VAtom _ -> mhsErrorLoc loc "internal error: applying non-function value"
+        CApp f args
+          | CGlobal g _ <- eNode f, unIdent g == "FastPrelude.$", (f1 : restArgs) <- args ->
+              let (f0, as0) = flattenCApp f1
+              in transVal env (Exp ty loc (CApp f0 (as0 ++ restArgs))) k
+          | CGlobal g _ <- eNode f, unIdent g == "FastPrelude.withRegion", [_, _] <- args ->
+              etaExpandVal env e k
+          | otherwise ->
+              transArgs env args $ \avs ->
+                transVal env f $ \vf -> case vf of
+                  VClo (Clo h us) -> k (VClo (Clo h (us ++ avs)))
+                  VAtom _ -> mhsErrorLoc loc "internal error: applying non-function value"
         CLam lamLoc uid _ _ ->
           let lg = LamGroup uid lamLoc [] [e]
               cap = [ (v, lookupEnv loc v env) | v <- nubIdents (freeVarsExp e) ]
           in k (VClo (Clo (HLam lg 0 (envOuterTys env) cap) []))
-        _ -> do
-          -- Eta-expand dynamic function-valued expression (CIf, CCase, CLet, CLetRec, CTrap)
-          let (paramTys, retTy) = tyArrows ty
-          etaUid <- freshEtaUid
-          params <- mapM (\ (idx, pt) -> do
-                            let nm = mkIdentSLoc loc ("$eta_" ++ show (negate etaUid) ++ "_" ++ show idx)
-                            return (nm, pt)) (zip [0 :: Int ..] paramTys)
-          let argExps = [ Exp pt loc (CVar nm) | (nm, pt) <- params ]
-              bodyExp = Exp retTy loc (CApp e argExps)
-              lamExp  = Exp ty loc (CLam loc etaUid params bodyExp)
-              lg      = LamGroup etaUid loc [] [lamExp]
-              cap     = [ (v, lookupEnv loc v env) | v <- nubIdents (freeVarsExp lamExp) ]
-          k (VClo (Clo (HLam lg 0 (envOuterTys env) cap) []))
+        _ -> etaExpandVal env e k
+
+flattenCApp :: Exp -> (Exp, [Exp])
+flattenCApp (Exp _ _ (CApp f as)) =
+  let (f0, as0) = flattenCApp f
+  in (f0, as0 ++ as)
+flattenCApp e = (e, [])
+
+etaExpandVal :: Env -> Exp -> (Val -> SpecM FExp) -> SpecM FExp
+etaExpandVal env e@(Exp ty loc _) k = do
+  let (paramTys, retTy) = tyArrows ty
+  etaUid <- freshEtaUid
+  params <- mapM (\ (idx, pt) -> do
+                    let nm = mkIdentSLoc loc ("$eta_" ++ show (negate etaUid) ++ "_" ++ show idx)
+                    return (nm, pt)) (zip [0 :: Int ..] paramTys)
+  let argExps = [ Exp pt loc (CVar nm) | (nm, pt) <- params ]
+      bodyExp = Exp retTy loc (CApp e argExps)
+      lamExp  = Exp ty loc (CLam loc etaUid params bodyExp)
+      lg      = LamGroup etaUid loc [] [lamExp]
+      cap     = [ (v, lookupEnv loc v env) | v <- nubIdents (freeVarsExp lamExp) ]
+  k (VClo (Clo (HLam lg 0 (envOuterTys env) cap) []))
 
 transArgs :: Env -> [Exp] -> ([Val] -> SpecM FExp) -> SpecM FExp
 transArgs _ [] k = k []
 transArgs env (a:as) k =
   transVal env a (\v -> transArgs env as (\vs -> k (v : vs)))
 
-applyVal :: SLoc -> Val -> [Val] -> SpecM FExp
-applyVal _   (VAtom a) [] = return (FAtom a)
-applyVal loc (VAtom _) _  = mhsErrorLoc loc "internal error: atom applied to arguments"
-applyVal loc (VClo c)  vs = applyClo loc c vs
+applyVal :: Bool -> SLoc -> Val -> [Val] -> SpecM FExp
+applyVal _     _   (VAtom a) [] = return (FAtom a)
+applyVal _     loc (VAtom _) _  = mhsErrorLoc loc "internal error: atom applied to arguments"
+applyVal inReg loc (VClo c)  vs = applyClo inReg loc c vs
 
-applyClo :: SLoc -> Clo -> [Val] -> SpecM FExp
-applyClo loc (Clo h us) vs = do
+applyClo :: Bool -> SLoc -> Clo -> [Val] -> SpecM FExp
+applyClo inReg loc (Clo h us) vs = do
   let allArgs = us ++ vs
   ar <- headArity h
   if length allArgs == ar
-    then callClo loc h allArgs
+    then callClo inReg loc h allArgs
     else mhsErrorLoc loc ("internal error: closure arity mismatch for " ++ headDisplayName h
                           ++ ": expected " ++ show ar ++ ", got " ++ show (length allArgs))
 
-callClo :: SLoc -> Head -> [Val] -> SpecM FExp
-callClo loc h vs =
+callClo :: Bool -> SLoc -> Head -> [Val] -> SpecM FExp
+callClo inReg loc h vs =
   case h of
-    HPrim p _ ploc -> do
-      if p `notElem` supportedPrims
-        then mhsErrorLoc (orSLoc ploc loc) ("primitive '" ++ p ++ "' is not supported by the FastHs backend")
+    HPrim "fast.withRegion" ty ploc ->
+      case vs of
+        [capV, actV, wV] -> do
+          let eloc = orSLoc ploc loc
+          capA <- expectAtom eloc "withRegion capacity must be an Int" capV
+          _wA  <- expectAtom eloc "withRegion world token must be unit" wV
+          let (_, retTy) = tyArrows ty
+          retMTy <- mtyOf eloc retTy
+          layouts <- gets spLayouts
+          if not (isRegionFree layouts retMTy)
+            then mhsErrorLoc eloc ("value of type " ++ showTy retTy ++ " escapes region")
+            else do
+              body <- applyVal True eloc actV [wV]
+              return (FRegion capA body)
+        (_ : _ : _ : _ : _) ->
+          mhsErrorLoc (orSLoc ploc loc) "function value escapes region"
+        _ -> mhsErrorLoc (orSLoc ploc loc) "internal error: fast.withRegion arity mismatch"
+
+    HPrim "fast.panic" _ ploc ->
+      case vs of
+        (msgV : _) -> do
+          msgA <- expectAtom (orSLoc ploc loc) "panic message must be a Str" msgV
+          return (FPanic msgA)
+        [] -> mhsErrorLoc (orSLoc ploc loc) "internal error: fast.panic with 0 args"
+
+    HPrim "fast.exit" _ ploc ->
+      case vs of
+        (codeV : _wV : _) -> do
+          codeA <- expectAtom (orSLoc ploc loc) "exitWith code must be an Int" codeV
+          return (FExit codeA)
+        _ -> mhsErrorLoc (orSLoc ploc loc) "internal error: fast.exit arity mismatch"
+
+    HPrim "fast.newRef" _ ploc -> do
+      let eloc = orSLoc ploc loc
+      if not inReg
+        then mhsErrorLoc eloc "allocation outside of any region (wrap the computation in withRegion)"
         else do
-          atoms <- mapM (expectAtom (orSLoc ploc loc) ("function value passed to primitive '" ++ p ++ "'")) vs
-          return (FPrim p atoms)
+          atoms <- mapM (expectAtom eloc "function value passed to newRef") vs
+          case atoms of
+            [valA, _wA] -> do
+              layouts <- gets spLayouts
+              if not (isRegionFree layouts (atomMTy valA))
+                then mhsErrorLoc eloc "Ref contents must be region-free"
+                else return (FPrim "fast.newRef" atoms)
+            _ -> mhsErrorLoc eloc "internal error: fast.newRef arity mismatch"
+
+    HPrim "fast.writeRef" _ ploc -> do
+      let eloc = orSLoc ploc loc
+      atoms <- mapM (expectAtom eloc "function value passed to writeRef") vs
+      case atoms of
+        [_refA, valA, _wA] -> do
+          layouts <- gets spLayouts
+          if not (isRegionFree layouts (atomMTy valA))
+            then mhsErrorLoc eloc "Ref contents must be region-free"
+            else return (FPrim "fast.writeRef" atoms)
+        _ -> mhsErrorLoc eloc "internal error: fast.writeRef arity mismatch"
+
+    HPrim p _ ploc -> do
+      let eloc = orSLoc ploc loc
+      if p `notElem` supportedPrims
+        then mhsErrorLoc eloc ("primitive '" ++ p ++ "' is not supported by the FastHs backend")
+        else if p `elem` allocPrims && not inReg
+          then mhsErrorLoc eloc "allocation outside of any region (wrap the computation in withRegion)"
+          else do
+            atoms <- mapM (expectAtom eloc ("function value passed to primitive '" ++ p ++ "'")) vs
+            return (FPrim p atoms)
+
     HCon c ts -> do
       tbl <- gets spTables
       case lookupConInfo tbl c of
@@ -520,7 +676,7 @@ callClo loc h vs =
         Just ci
           | ciNewtype ci ->
               case vs of
-                (v0 : rest) -> applyVal loc v0 rest
+                (v0 : rest) -> applyVal inReg loc v0 rest
                 []          -> mhsErrorLoc loc "internal error: newtype constructor with 0 args"
           | otherwise -> do
               let cloc = orSLoc (slocIdent c) loc
@@ -531,32 +687,42 @@ callClo loc h vs =
               mt <- mtyOf cloc (TCon (ciType ci) ts)
               case mt of
                 MUnit -> return (FAtom AUnit)
-                _     -> return (FCon mt (ciTag ci) atoms)
-    HGlobal _ _ -> callInst h vs
-    HLam _ _ _ _ -> callInst h vs
+                MData _ -> return (FCon mt (ciTag ci) atoms)
+                MBox _ ->
+                  if null atoms
+                  then return (FConstCell mt (ciTag ci))
+                  else if not inReg
+                       then mhsErrorLoc cloc "allocation outside of any region (wrap the computation in withRegion)"
+                       else return (FAlloc mt (ciTag ci) atoms)
+                _ -> mhsErrorLoc cloc ("internal error: unexpected MTy for constructor: " ++ showMTy mt)
+
+    HGlobal _ _  -> callInst inReg h vs
+    HLam _ _ _ _ -> callInst inReg h vs
 
 expectAtom :: SLoc -> String -> Val -> SpecM Atom
 expectAtom _   _   (VAtom a) = return a
 expectAtom loc msg (VClo _)  = mhsErrorLoc loc msg
 
 -- Function specialization and memoization
-callInst :: Head -> [Val] -> SpecM FExp
-callInst h vs = do
-  let key = keyHead h ++ "|" ++ concatMap shapeVal vs
+callInst :: Bool -> Head -> [Val] -> SpecM FExp
+callInst inReg h vs = do
+  let regPfx = if inReg then "R1|" else "R0|"
+      key    = regPfx ++ keyHead h ++ "|" ++ concatMap shapeVal vs
+      keyId  = mkIdent key
   st <- get
-  case lookup key (spMemo st) of
+  case M.lookup keyId (spMemo st) of
     Just fnName ->
       return (FCall fnName (leavesHead h ++ concatMap leavesVal vs))
     Nothing -> do
       checkLimits h vs
       let n = spNextFun st
           fnName = "fh" ++ show n ++ "_" ++ headShortName h
-          hid = headIdentityKey h
-          oldCnt = fromMaybe 0 (lookup hid (spHeadCounts st))
+          hid = mkIdent (headIdentityKey h)
+          oldCnt = fromMaybe 0 (M.lookup hid (spHeadCounts st))
       put st {
         spNextFun    = n + 1,
-        spMemo       = (key, fnName) : spMemo st,
-        spHeadCounts = (hid, oldCnt + 1) : filter ((/= hid) . fst) (spHeadCounts st)
+        spMemo       = M.insert keyId fnName (spMemo st),
+        spHeadCounts = M.insert hid (oldCnt + 1) (spHeadCounts st)
         }
       (h', ps1) <- freshenHead h
       freshened <- mapM freshenVal vs
@@ -565,16 +731,16 @@ callInst h vs = do
       ht <- headType h'
       let (_, retTy) = tyArrows ht
       retMTy <- mtyOf (headLoc h) retTy
-      body <- instBody h' vs'
+      body <- instBody inReg h' vs'
       stEnd <- get
-      put stEnd { spFuns = FFun fnName params retMTy body : spFuns stEnd }
+      put stEnd { spFuns = FFun fnName params retMTy inReg body : spFuns stEnd }
       return (FCall fnName (leavesHead h ++ concatMap leavesVal vs))
 
 checkLimits :: Head -> [Val] -> SpecM ()
 checkLimits h vs = do
   st <- get
-  let hid = headIdentityKey h
-      cnt = fromMaybe 0 (lookup hid (spHeadCounts st))
+  let hid = mkIdent (headIdentityKey h)
+      cnt = fromMaybe 0 (M.lookup hid (spHeadCounts st))
       depth = max (headDepth h) (maximum (0 : map valDepth vs))
       tdepth = headTyDepth h
       total = spNextFun st
@@ -584,17 +750,17 @@ checkLimits h vs = do
             ++ "': function arguments or types grow on recursive calls")
     else return ()
 
-instBody :: Head -> [Val] -> SpecM FExp
-instBody (HGlobal g ts) vs = do
+instBody :: Bool -> Head -> [Val] -> SpecM FExp
+instBody inReg (HGlobal g ts) vs = do
   ((tvs, _), body0) <- getCore g
   let body = substTysExp (zip tvs ts) body0
-  transApp (Env [] ts) body vs
-instBody (HLam lg j outerTys envFresh) vs = do
+  transApp (Env [] ts inReg) body vs
+instBody inReg (HLam lg j outerTys envFresh) vs = do
   let selfBinds = [ (nm, VClo (Clo (HLam lg k outerTys envFresh) []))
                   | (k, nm) <- zip [0..] (lgNames lg) ]
-      env = Env (selfBinds ++ envFresh) outerTys
+      env = Env (selfBinds ++ envFresh) outerTys inReg
   transApp env (lgLams lg !! j) vs
-instBody h _ =
+instBody _ h _ =
   mhsErrorLoc (headLoc h) ("internal error: instBody on non-function head: " ++ headDisplayName h)
 
 -- Shape keys, depths, freshening, and leaf extraction (strictly matching order!)
@@ -625,10 +791,10 @@ tyDepth (TFun a b)  = 1 + max (tyDepth a) (tyDepth b)
 tyDepth _           = 1
 
 headTyDepth :: Head -> Int
-headTyDepth (HGlobal _ ts) = maximum (0 : map tyDepth ts)
-headTyDepth (HCon _ ts)    = maximum (0 : map tyDepth ts)
+headTyDepth (HGlobal _ ts)  = maximum (0 : map tyDepth ts)
+headTyDepth (HCon _ ts)     = maximum (0 : map tyDepth ts)
 headTyDepth (HLam _ _ ts _) = maximum (0 : map tyDepth ts)
-headTyDepth _              = 0
+headTyDepth _               = 0
 
 freshenVal :: Val -> SpecM (Val, [FVar])
 freshenVal (VAtom a) = do
@@ -659,11 +825,11 @@ nubIdents :: [Ident] -> [Ident]
 nubIdents [] = []
 nubIdents (x:xs) = x : nubIdents (filter (/= x) xs)
 
--- Pretty-printer for --dump-first
 showFProg :: FProg -> String
 showFProg prog =
   "=== Layouts ===\n"
-  ++ concat [ "L" ++ show i ++ " (" ++ lyName ly ++ ") = "
+  ++ concat [ "L" ++ show i ++ (if lyBoxed ly then " [boxed] " else " [val] ")
+              ++ "(" ++ lyName ly ++ ") = "
               ++ intercalate " | " [ c ++ "(" ++ intercalate ", " (map showMTy fs) ++ ")" | (c, fs) <- lyCons ly ]
               ++ "\n"
             | (i, ly) <- zip [0 :: Int ..] (fpLayouts prog) ]
@@ -672,7 +838,8 @@ showFProg prog =
 
 showFFun :: FFun -> String
 showFFun fn =
-  "fun " ++ ffName fn ++ "(" ++ intercalate ", " [ n ++ ":" ++ showMTy t | (n, t) <- ffParams fn ]
+  "fun " ++ ffName fn ++ (if ffInRegion fn then " [region]" else "")
+  ++ "(" ++ intercalate ", " [ n ++ ":" ++ showMTy t | (n, t) <- ffParams fn ]
   ++ ") -> " ++ showMTy (ffRet fn) ++ " =\n  "
   ++ showFExp 2 (ffBody fn) ++ "\n\n"
 
@@ -681,6 +848,7 @@ showAtom (AVar (n, _)) = n
 showAtom (AInt k)      = show k
 showAtom (ABool b)     = if b then "true" else "false"
 showAtom AUnit         = "()"
+showAtom (AStr s)      = show s
 
 showFExp :: Int -> FExp -> String
 showFExp ind e =
@@ -689,7 +857,10 @@ showFExp ind e =
        FAtom a -> showAtom a
        FCall f as -> f ++ "(" ++ intercalate ", " (map showAtom as) ++ ")"
        FPrim p as -> "prim[" ++ p ++ "](" ++ intercalate ", " (map showAtom as) ++ ")"
-       FCon t tag as -> showMTy t ++ "#tag" ++ show tag ++ "(" ++ intercalate ", " (map showAtom as) ++ ")"
+       FCon t tag as -> "con " ++ showMTy t ++ "#" ++ show tag ++ "(" ++ intercalate ", " (map showAtom as) ++ ")"
+       FAlloc t tag as -> "alloc " ++ showMTy t ++ "#" ++ show tag ++ "(" ++ intercalate ", " (map showAtom as) ++ ")"
+       FConstCell t tag -> "const_cell " ++ showMTy t ++ "#" ++ show tag
+       FRegion cap b -> "withRegion(" ++ showAtom cap ++ ") {\n" ++ replicate (ind + 2) ' ' ++ showFExp (ind + 2) b ++ "\n" ++ pad ++ "}"
        FLet (n, t) rhs b ->
          "let " ++ n ++ ":" ++ showMTy t ++ " = " ++ showFExp (ind + 2) rhs
          ++ "\n" ++ pad ++ "in " ++ showFExp ind b
@@ -706,4 +877,6 @@ showFExp ind e =
          ++ case md of
               Nothing -> ""
               Just d  -> replicate (ind + 2) ' ' ++ "_ -> " ++ showFExp (ind + 4) d
-       FTrap m -> "trap(" ++ show m ++ ")"
+       FTrap m  -> "trap(" ++ show m ++ ")"
+       FPanic a -> "panic(" ++ showAtom a ++ ")"
+       FExit a  -> "exit(" ++ showAtom a ++ ")"

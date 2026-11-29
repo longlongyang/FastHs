@@ -4,7 +4,7 @@ module FastHs.Load(
   getFastHsDir,
   ) where
 import Control.Exception(evaluate)
-import Data.Char(isUpper, isAlphaNum)
+import Data.Char(isUpper, isAlphaNum, ord)
 import Data.List(isSuffixOf, partition)
 import Data.Maybe(fromMaybe)
 import System.Directory(doesFileExist)
@@ -16,6 +16,9 @@ import MicroHs.Flags(defaultFlags)
 import MicroHs.Ident
 import MicroHs.Parse(parseDie, pTop)
 import MicroHs.TypeCheck(TModule(..), GlobTables, emptyGlobTables, typeCheck)
+
+data ModOrigin = OrgUser | OrgFastLib | OrgMhsLib
+  deriving (Eq, Show)
 
 data LoadedModule = LoadedModule {
   lmName   :: IdentModule,
@@ -42,14 +45,13 @@ loadProgram incDirs target = do
         then (True, let d = takeDirectory target in if null d then "." else d)
         else (False, ".")
       userDirs = incDirs ++ [mainDir]
-      sysDirs  = [fastLibDir, mhsLibDir]
       st0 = LoadState [] [] emptyGlobTables
   (mainName, st1) <-
     if isFile
-    then loadFromFile userDirs sysDirs target True st0
+    then loadFromFile userDirs fastLibDir mhsLibDir target OrgUser st0
     else do
       let mn = mkIdentSLoc (SLoc "command-line" 0 0) target
-      st' <- loadModule userDirs sysDirs mn st0
+      st' <- loadModule userDirs fastLibDir mhsLibDir mn st0
       return (mn, st')
   return (reverse (lsDone st1), mainName)
 
@@ -63,17 +65,21 @@ validModName _ = False
 modToRelPath :: IdentModule -> FilePath
 modToRelPath mn = map (\c -> if c == '.' then '/' else c) (unIdent mn) ++ ".hs"
 
-findModuleFile :: [FilePath] -> [FilePath] -> IdentModule -> IO (FilePath, Bool)
-findModuleFile userDirs sysDirs mn = do
+findModuleFile :: [FilePath] -> FilePath -> FilePath -> IdentModule -> IO (FilePath, ModOrigin)
+findModuleFile userDirs fastLibDir mhsLibDir mn = do
   let rel = modToRelPath mn
   mu <- findInDirs userDirs rel
   case mu of
-    Just p -> return (p, True)
+    Just p -> return (p, OrgUser)
     Nothing -> do
-      ms <- findInDirs sysDirs rel
-      case ms of
-        Just p -> return (p, False)
-        Nothing -> mhsErrorLoc (getSLoc mn) $ "module not found: " ++ showIdent mn
+      mf <- findInDirs [fastLibDir] rel
+      case mf of
+        Just p -> return (p, OrgFastLib)
+        Nothing -> do
+          mm <- findInDirs [mhsLibDir] rel
+          case mm of
+            Just p -> return (p, OrgMhsLib)
+            Nothing -> mhsErrorLoc (getSLoc mn) $ "module not found: " ++ showIdent mn
 
 findInDirs :: [FilePath] -> FilePath -> IO (Maybe FilePath)
 findInDirs [] _ = return Nothing
@@ -82,19 +88,19 @@ findInDirs (d:ds) rel = do
   ex <- doesFileExist p
   if ex then return (Just p) else findInDirs ds rel
 
-loadModule :: [FilePath] -> [FilePath] -> IdentModule -> LoadState -> IO LoadState
-loadModule userDirs sysDirs mn st
+loadModule :: [FilePath] -> FilePath -> FilePath -> IdentModule -> LoadState -> IO LoadState
+loadModule userDirs fastLibDir mhsLibDir mn st
   | any (\m -> lmName m == mn) (lsDone st) = return st
   | mn `elem` lsWorking st = mhsErrorLoc (getSLoc mn) $ "cyclic module import: " ++ showIdent mn
   | otherwise = do
-      (path, isUser) <- findModuleFile userDirs sysDirs mn
-      (mnn, st') <- loadFromFile userDirs sysDirs path isUser st
+      (path, org) <- findModuleFile userDirs fastLibDir mhsLibDir mn
+      (mnn, st') <- loadFromFile userDirs fastLibDir mhsLibDir path org st
       if mnn /= mn
         then mhsErrorLoc (getSLoc mnn) $ "module name does not match file: expected " ++ showIdent mn ++ ", got " ++ showIdent mnn
         else return st'
 
-loadFromFile :: [FilePath] -> [FilePath] -> FilePath -> Bool -> LoadState -> IO (IdentModule, LoadState)
-loadFromFile userDirs sysDirs path isUser st = do
+loadFromFile :: [FilePath] -> FilePath -> FilePath -> FilePath -> ModOrigin -> LoadState -> IO (IdentModule, LoadState)
+loadFromFile userDirs fastLibDir mhsLibDir path org st = do
   ex <- doesFileExist path
   if not ex
     then mhsError $ "file not found: " ++ path
@@ -107,15 +113,18 @@ loadFromFile userDirs sysDirs path isUser st = do
           then mhsErrorLoc (getSLoc mnn) $ "cyclic module import: " ++ showIdent mnn
           else do
             let ds1 = rewritePrelude ds0
-                ds2 = if isUser then checkAndPrepareUserDefs ds1 else ds1
+                ds2 = case org of
+                        OrgUser    -> checkAndPrepareUserDefs ds1
+                        OrgFastLib -> rewriteFastLibDefs ds1
+                        OrgMhsLib  -> ds1
                 specs = [ s | Import s <- ds2 ]
             mapM_ checkImportSpec specs
             let stWork = st { lsWorking = mnn : lsWorking st }
-            stDeps <- foldlM (\s (ImportSpec _ _ m _ _) -> loadModule userDirs sysDirs m s) stWork specs
+            stDeps <- foldlM (\s (ImportSpec _ _ m _ _) -> loadModule userDirs fastLibDir mhsLibDir m s) stWork specs
             let imps = [ (s, lookupMod m (lsDone stDeps)) | s@(ImportSpec _ _ m _ _) <- specs ]
                 (tm, glob', _, _) = typeCheck defaultFlags (lsGlob stDeps) ImpNormal imps (EModule mnn es ds2)
             _ <- evaluate (length (show (tBindingsOf tm)))
-            let lm = LoadedModule mnn tm isUser
+            let lm = LoadedModule mnn tm (org == OrgUser)
                 stDone = stDeps {
                   lsDone    = lm : lsDone stDeps,
                   lsWorking = filter (/= mnn) (lsWorking stDeps),
@@ -148,6 +157,15 @@ rewritePrelude ds = ps' ++ nps
           mhsErrorLoc (getSLoc i) "FastHs has no standard Prelude; use FastPrelude"
         _ -> []
 
+-- Rewrite char literals to integer literals in fastlib modules (Char = Int)
+rewriteFastLibDefs :: [EDef] -> [EDef]
+rewriteFastLibDefs = map rwDef
+  where
+    rwDef (Fcn f eqns)  = Fcn f (map rwEqn eqns)
+    rwDef (PatBind p e) = PatBind (rwExpr False p) (rwExpr False e)
+    rwDef d             = d
+    rwEqn (Eqn ps alts) = Eqn (map (rwExpr False) ps) (rwAlts False alts)
+
 checkAndPrepareUserDefs :: [EDef] -> [EDef]
 checkAndPrepareUserDefs = map checkDef
   where
@@ -179,50 +197,63 @@ checkAndPrepareUserDefs = map checkDef
       mhsErrorLoc (getSLoc e) "foreign declarations are not supported"
     checkDef (Pattern lhs _ _) =
       mhsErrorLoc (getSLoc lhs) "pattern synonyms are not supported"
-    checkDef d@(Fcn _ eqns) =
-      checkEqns eqns `seq` d
-    checkDef d@(PatBind p e) =
-      checkExpr p `seq` checkExpr e `seq` d
+    checkDef (Fcn f eqns) =
+      Fcn f (map (\ (Eqn ps alts) -> Eqn (map (rwExpr True) ps) (rwAlts True alts)) eqns)
+    checkDef (PatBind p e) =
+      PatBind (rwExpr True p) (rwExpr True e)
     checkDef d = d
 
-    checkEqns = foldr (\e r -> checkEqn e `seq` r) ()
-    checkEqn (Eqn ps alts) =
-      foldr (\p r -> checkExpr p `seq` r) (checkAlts alts) ps
-    checkAlts (EAlts as bs) =
-      foldr (\(ss, e) r -> foldr (\s r' -> checkStmt s `seq` r') (checkExpr e `seq` r) ss)
-            (foldr (\b r -> checkDef b `seq` r) () bs)
-            as
-    checkStmt (SBind p e) = checkExpr p `seq` checkExpr e
-    checkStmt (SThen e)   = checkExpr e
-    checkStmt (SLet bs)   = foldr (\b r -> checkDef b `seq` r) () bs
-    checkStmt (SRec ss)   = foldr (\s r -> checkStmt s `seq` r) () ss
+rwAlts :: Bool -> EAlts -> EAlts
+rwAlts strict (EAlts as bs) =
+  EAlts [ (map (rwStmt strict) ss, rwExpr strict e) | (ss, e) <- as ]
+        (map (rwLocalDef strict) bs)
 
-    checkExpr (ELit loc (LStr _))    = mhsErrorLoc loc "string literals are not supported (they need heap-allocated lists)"
-    checkExpr (ELit loc (LChar _))   = mhsErrorLoc loc "char literals are not supported"
-    checkExpr (ELit loc (LDouble _)) = mhsErrorLoc loc "floating-point literals are not supported"
-    checkExpr (ELit loc (LFloat _))  = mhsErrorLoc loc "floating-point literals are not supported"
-    checkExpr (ELit loc (LRat _))    = mhsErrorLoc loc "floating-point literals are not supported"
-    checkExpr (ELit loc (LBStr _))   = mhsErrorLoc loc "bytestring literals are not supported"
-    checkExpr e@(EListish _)         = mhsErrorLoc (getSLoc e) "lists are not supported (recursive data needs region allocation)"
-    checkExpr (EApp a b)             = checkExpr a `seq` checkExpr b
-    checkExpr (EOper a ops)          = checkExpr a `seq` foldr (\(_, b) r -> checkExpr b `seq` r) () ops
-    checkExpr (ELam _ eqns)          = checkEqns eqns
-    checkExpr (ECase e arms)         = checkExpr e `seq` foldr (\(p, a) r -> checkExpr p `seq` checkAlts a `seq` r) () arms
-    checkExpr (ELet bs e)            = foldr (\b r -> checkDef b `seq` r) (checkExpr e) bs
-    checkExpr (ETuple es)            = foldr (\e r -> checkExpr e `seq` r) () es
-    checkExpr (EParen e)             = checkExpr e
-    checkExpr (EDo _ ss)             = foldr (\s r -> checkStmt s `seq` r) () ss
-    checkExpr (ESectL e _)           = checkExpr e
-    checkExpr (ESectR _ e)           = checkExpr e
-    checkExpr (EIf c t e)            = checkExpr c `seq` checkExpr t `seq` checkExpr e
-    checkExpr (EMultiIf alts)        = checkAlts alts
-    checkExpr (ESign e _)            = checkExpr e
-    checkExpr (ENegApp e)            = checkExpr e
-    checkExpr (EAt _ p)              = checkExpr p
-    checkExpr (EViewPat e p)         = checkExpr e `seq` checkExpr p
-    checkExpr (ELazy _ p)            = checkExpr p
-    checkExpr (EOr ps)               = foldr (\p r -> checkExpr p `seq` r) () ps
-    checkExpr _                      = ()
+rwLocalDef :: Bool -> EDef -> EDef
+rwLocalDef strict (Fcn f eqns)  = Fcn f [ Eqn (map (rwExpr strict) ps) (rwAlts strict alts) | Eqn ps alts <- eqns ]
+rwLocalDef strict (PatBind p e) = PatBind (rwExpr strict p) (rwExpr strict e)
+rwLocalDef _      d             = d
+
+rwStmt :: Bool -> EStmt -> EStmt
+rwStmt strict (SBind p e) = SBind (rwExpr strict p) (rwExpr strict e)
+rwStmt strict (SThen e)   = SThen (rwExpr strict e)
+rwStmt strict (SLet bs)   = SLet (map (rwLocalDef strict) bs)
+rwStmt strict (SRec ss)   = SRec (map (rwStmt strict) ss)
+
+rwExpr :: Bool -> Expr -> Expr
+rwExpr strict expr =
+  case expr of
+    ELit loc (LChar c)   -> ELit loc (LInteger (toInteger (ord c)))
+    ELit loc (LDouble _) | strict -> mhsErrorLoc loc "floating-point literals are not supported"
+    ELit loc (LFloat _)  | strict -> mhsErrorLoc loc "floating-point literals are not supported"
+    ELit loc (LRat _)    | strict -> mhsErrorLoc loc "floating-point literals are not supported"
+    ELit loc (LBStr _)   | strict -> mhsErrorLoc loc "bytestring literals are not supported"
+    EListish lish ->
+      case lish of
+        LCompr _ _        -> mhsErrorLoc (getSLoc expr) "list comprehensions are not supported"
+        LFrom _           -> mhsErrorLoc (getSLoc expr) "infinite list enumerations are not supported"
+        LFromThen _ _     -> mhsErrorLoc (getSLoc expr) "infinite list enumerations are not supported"
+        LList es          -> EListish (LList (map (rwExpr strict) es))
+        LFromTo a b       -> EListish (LFromTo (rwExpr strict a) (rwExpr strict b))
+        LFromThenTo a b c -> EListish (LFromThenTo (rwExpr strict a) (rwExpr strict b) (rwExpr strict c))
+    EApp a b       -> EApp (rwExpr strict a) (rwExpr strict b)
+    EOper a ops    -> EOper (rwExpr strict a) [ (op, rwExpr strict b) | (op, b) <- ops ]
+    ELam l eqns    -> ELam l [ Eqn (map (rwExpr strict) ps) (rwAlts strict alts) | Eqn ps alts <- eqns ]
+    ECase e arms   -> ECase (rwExpr strict e) [ (rwExpr strict p, rwAlts strict alts) | (p, alts) <- arms ]
+    ELet bs e      -> ELet (map (rwLocalDef strict) bs) (rwExpr strict e)
+    ETuple es      -> ETuple (map (rwExpr strict) es)
+    EParen e       -> EParen (rwExpr strict e)
+    EDo m ss       -> EDo m (map (rwStmt strict) ss)
+    ESectL e op    -> ESectL (rwExpr strict e) op
+    ESectR op e    -> ESectR op (rwExpr strict e)
+    EIf c t e      -> EIf (rwExpr strict c) (rwExpr strict t) (rwExpr strict e)
+    EMultiIf alts  -> EMultiIf (rwAlts strict alts)
+    ESign e t      -> ESign (rwExpr strict e) t
+    ENegApp e      -> ENegApp (rwExpr strict e)
+    EAt v p        -> EAt v (rwExpr strict p)
+    EViewPat e p   -> EViewPat (rwExpr strict e) (rwExpr strict p)
+    ELazy b p      -> ELazy b (rwExpr strict p)
+    EOr ps         -> EOr (map (rwExpr strict) ps)
+    other          -> other
 
 foldlM :: Monad m => (b -> a -> m b) -> b -> [a] -> m b
 foldlM _ z [] = return z

@@ -25,6 +25,7 @@ data Opts = Opts {
   optLevel    :: Int,
   optOnlyLL   :: Bool,
   optMaxFrame :: Int,
+  optPoolSize :: Maybe Integer,
   optDumpTC   :: Bool,
   optDumpCore :: Bool,
   optDumpFirst:: Bool,
@@ -40,6 +41,7 @@ defaultOpts = Opts {
   optLevel    = 2,
   optOnlyLL   = False,
   optMaxFrame = 65536,
+  optPoolSize = Nothing,
   optDumpTC   = False,
   optDumpCore = False,
   optDumpFirst= False,
@@ -69,6 +71,8 @@ parseArgs (a:rest) o
       parseArgs rest o { optOut = Just (drop 2 a) }
   | "--max-frame=" `isPrefixOf` a =
       parseArgs rest o { optMaxFrame = read (drop 12 a) }
+  | "--pool=" `isPrefixOf` a =
+      parseArgs rest o { optPoolSize = Just (read (drop 7 a)) }
   | "-" `isPrefixOf` a =
       mhsError $ "unknown option: " ++ a
   | otherwise =
@@ -77,7 +81,7 @@ parseArgs (a:rest) o
         Just _  -> mhsError $ "multiple input files: " ++ a
 
 usage :: String
-usage = "usage: fhs [-iDIR]... [-o OUT] [-O0|-O1|-O2] [-S] [--max-frame=N] [--dump-tc|--dump-core|--dump-first|--dump-mir] [--selftest-mircheck] FILE.hs|Module"
+usage = "usage: fhs [-iDIR]... [-o OUT] [-O0|-O1|-O2] [-S] [--max-frame=N] [--pool=BYTES] [--dump-tc|--dump-core|--dump-first|--dump-mir] [--selftest-mircheck] FILE.hs|Module"
 
 shellQuote :: String -> String
 shellQuote s = "'" ++ concatMap (\c -> if c == '\'' then "'\\''" else [c]) s ++ "'"
@@ -122,8 +126,12 @@ compilePipeline opts target = do
   when (not (optOnlyLL opts)) $ do
     fastDir <- getFastHsDir
     let rtPath = fastDir </> "fastrt" </> "fastrt.c"
+        poolFlag = case optPoolSize opts of
+                     Nothing -> ""
+                     Just sz -> " -DFAST_POOL_SIZE=" ++ show sz ++ "ULL"
         cmd = "clang -O" ++ show (optLevel opts)
-              ++ " -Wno-override-module -fno-stack-protector -fno-builtin "
+              ++ " -Wno-override-module -fno-stack-protector -fno-builtin"
+              ++ poolFlag ++ " "
               ++ shellQuote llPath ++ " " ++ shellQuote rtPath
               ++ " -o " ++ shellQuote binPath
     rc <- system cmd

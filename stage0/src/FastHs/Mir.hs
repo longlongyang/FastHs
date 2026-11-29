@@ -37,6 +37,7 @@ data Operand
   | OInt Integer
   | OBool Bool
   | OUnit
+  | OStr String
   deriving (Eq, Show)
 
 data Rhs
@@ -44,6 +45,8 @@ data Rhs
   | RPrim String [Operand]
   | RCall String [Operand]
   | RCon Int Int [Operand]
+  | RAlloc Int Int [Operand]
+  | RConstCell Int Int
   | RField Operand Int Int
   | RTag Operand
   deriving (Eq, Show)
@@ -54,15 +57,19 @@ data Stmt
   | SSwitch Operand [(Int, [Stmt])] [Stmt]
   | SLoop [Stmt]
   | SContinue
+  | SRegion Operand MVar [Stmt]
   | SReturn Operand
   | STrap String
+  | SPanic Operand
+  | SExit Operand
   deriving (Eq, Show)
 
 data MFun = MFun {
-  mfName   :: String,
-  mfParams :: [MVar],
-  mfRet    :: MTy,
-  mfBody   :: [Stmt]
+  mfName     :: String,
+  mfParams   :: [MVar],
+  mfRet      :: MTy,
+  mfInRegion :: Bool,
+  mfBody     :: [Stmt]
   } deriving (Eq, Show)
 
 data MProg = MProg {
@@ -76,26 +83,32 @@ operandMTy (OVar v)  = mvTy v
 operandMTy (OInt _)  = MInt
 operandMTy (OBool _) = MBool
 operandMTy OUnit     = MUnit
+operandMTy (OStr _)  = MStr
 
 rhsOperands :: Rhs -> [Operand]
-rhsOperands (RAtom op)       = [op]
-rhsOperands (RPrim _ ops)    = ops
-rhsOperands (RCall _ ops)    = ops
-rhsOperands (RCon _ _ ops)   = ops
-rhsOperands (RField op _ _)  = [op]
-rhsOperands (RTag op)        = [op]
+rhsOperands (RAtom op)        = [op]
+rhsOperands (RPrim _ ops)     = ops
+rhsOperands (RCall _ ops)     = ops
+rhsOperands (RCon _ _ ops)    = ops
+rhsOperands (RAlloc _ _ ops)  = ops
+rhsOperands (RConstCell _ _)  = []
+rhsOperands (RField op _ _)   = [op]
+rhsOperands (RTag op)         = [op]
 
 collectLocals :: [Stmt] -> [MVar]
 collectLocals = dedup . goStmts
   where
     goStmts = concatMap go
-    go (SSet v _)        = [v | mvSt v == SReg || mvSt v == SSlot]
-    go (SIf _ t e)       = goStmts t ++ goStmts e
-    go (SSwitch _ as d)  = concatMap (goStmts . snd) as ++ goStmts d
-    go (SLoop ss)        = goStmts ss
-    go SContinue         = []
-    go (SReturn _)       = []
-    go (STrap _)         = []
+    go (SSet v _)          = [v | mvSt v == SReg || mvSt v == SSlot]
+    go (SIf _ t e)         = goStmts t ++ goStmts e
+    go (SSwitch _ as d)    = concatMap (goStmts . snd) as ++ goStmts d
+    go (SLoop ss)          = goStmts ss
+    go SContinue           = []
+    go (SRegion _ dst ss)  = [dst | mvSt dst == SReg || mvSt dst == SSlot] ++ goStmts ss
+    go (SReturn _)         = []
+    go (STrap _)           = []
+    go (SPanic _)          = []
+    go (SExit _)           = []
     dedup [] = []
     dedup (v:vs) = v : dedup (filter (\u -> mvName u /= mvName v) vs)
 
@@ -107,6 +120,7 @@ funFrameBytes layouts fn =
 type LowerM a = State Int a
 
 data Dest = DVar MVar | DRet
+type LoopInfo = Maybe (String, [MVar])
 
 lowerProgram :: FProg -> MProg
 lowerProgram prog =
@@ -141,10 +155,11 @@ lowerFun fn =
           let vmap0 = [ (mvName p, p) | p <- params ]
           in evalState (lowerExp Nothing (ffRet fn) vmap0 DRet (ffBody fn)) 0
   in MFun {
-       mfName   = ffName fn,
-       mfParams = params,
-       mfRet    = ffRet fn,
-       mfBody   = body
+       mfName     = ffName fn,
+       mfParams   = params,
+       mfRet      = ffRet fn,
+       mfInRegion = ffInRegion fn,
+       mfBody     = body
        }
 
 freshMVar :: String -> MTy -> Storage -> LowerM MVar
@@ -167,6 +182,7 @@ lowerAtom vmap (AVar (n, _)) = OVar (lookupMVar vmap n)
 lowerAtom _    (AInt k)      = OInt k
 lowerAtom _    (ABool b)     = OBool b
 lowerAtom _    AUnit         = OUnit
+lowerAtom _    (AStr s)      = OStr s
 
 stmtsTerminate :: [Stmt] -> Bool
 stmtsTerminate [] = False
@@ -175,8 +191,11 @@ stmtsTerminate ss = stmtTerminates (last ss)
 stmtTerminates :: Stmt -> Bool
 stmtTerminates (SReturn _)       = True
 stmtTerminates (STrap _)         = True
+stmtTerminates (SPanic _)        = True
+stmtTerminates (SExit _)         = True
 stmtTerminates SContinue         = True
 stmtTerminates (SLoop _)         = True
+stmtTerminates (SRegion _ _ ss)  = stmtsTerminate ss
 stmtTerminates (SIf _ t e)       = stmtsTerminate t && stmtsTerminate e
 stmtTerminates (SSwitch _ as d)  = all (stmtsTerminate . snd) as && stmtsTerminate d
 stmtTerminates (SSet _ _)        = False
@@ -186,8 +205,6 @@ emitRhs _     (DVar v) rhs = return [SSet v rhs]
 emitRhs retTy DRet     rhs = do
   tmp <- freshMVar "ret" retTy (localStorage retTy)
   return [SSet tmp rhs, SReturn (OVar tmp)]
-
-type LoopInfo = Maybe (String, [MVar])
 
 lowerExp :: LoopInfo -> MTy -> [(String, MVar)] -> Dest -> FExp -> LowerM [Stmt]
 lowerExp loopInfo retTy vmap dest fexp =
@@ -213,6 +230,26 @@ lowerExp loopInfo retTy vmap dest fexp =
       emitRhs retTy dest (RCon layIdx tag (map (lowerAtom vmap) args))
     FCon t _ _ ->
       mhsError ("internal error: FCon with non-data type " ++ showMTy t)
+    FAlloc (MBox layIdx) tag args ->
+      emitRhs retTy dest (RAlloc layIdx tag (map (lowerAtom vmap) args))
+    FAlloc t _ _ ->
+      mhsError ("internal error: FAlloc with non-boxed type " ++ showMTy t)
+    FConstCell (MBox layIdx) tag ->
+      emitRhs retTy dest (RConstCell layIdx tag)
+    FConstCell t _ ->
+      mhsError ("internal error: FConstCell with non-boxed type " ++ showMTy t)
+    FRegion cap body ->
+      let opCap = lowerAtom vmap cap
+      in case dest of
+           DVar v -> do
+             bs <- lowerExp Nothing retTy vmap (DVar v) body
+             return [SRegion opCap v bs]
+           DRet -> do
+             tmp <- freshMVar "reg_ret" retTy (localStorage retTy)
+             bs  <- lowerExp Nothing retTy vmap (DVar tmp) body
+             if stmtsTerminate bs
+               then return [SRegion opCap tmp bs]
+               else return [SRegion opCap tmp bs, SReturn (OVar tmp)]
     FLet (vn, vt) rhs body -> do
       let mv = MVar vn vt (localStorage vt)
       s1 <- lowerExp loopInfo retTy vmap (DVar mv) rhs
@@ -235,6 +272,10 @@ lowerExp loopInfo retTy vmap dest fexp =
       return [SSet tagVar (RTag opA), SSwitch (OVar tagVar) alts' defStmts]
     FTrap msg ->
       return [STrap msg]
+    FPanic a ->
+      return [SPanic (lowerAtom vmap a)]
+    FExit a ->
+      return [SExit (lowerAtom vmap a)]
 
 lowerAlt :: LoopInfo -> MTy -> [(String, MVar)] -> Dest -> Operand -> (Int, [FVar], FExp) -> LowerM (Int, [Stmt])
 lowerAlt loopInfo retTy vmap dest opA (tag, fvars, body) = do
@@ -259,12 +300,15 @@ showOperand (OVar v)  = mvName v
 showOperand (OInt k)  = show k
 showOperand (OBool b) = if b then "true" else "false"
 showOperand OUnit     = "()"
+showOperand (OStr s)  = show s
 
 showRhs :: Rhs -> String
 showRhs (RAtom op)        = showOperand op
 showRhs (RPrim p ops)     = "prim[" ++ p ++ "](" ++ intercalate ", " (map showOperand ops) ++ ")"
 showRhs (RCall f ops)     = "call " ++ f ++ "(" ++ intercalate ", " (map showOperand ops) ++ ")"
 showRhs (RCon l tag ops)  = "con L" ++ show l ++ "#" ++ show tag ++ "(" ++ intercalate ", " (map showOperand ops) ++ ")"
+showRhs (RAlloc l tag ops)= "alloc L" ++ show l ++ "#" ++ show tag ++ "(" ++ intercalate ", " (map showOperand ops) ++ ")"
+showRhs (RConstCell l t)  = "const_cell L" ++ show l ++ "#" ++ show t
 showRhs (RField op t idx) = "field(" ++ showOperand op ++ ", tag=" ++ show t ++ ", idx=" ++ show idx ++ ")"
 showRhs (RTag op)         = "tag(" ++ showOperand op ++ ")"
 
@@ -292,14 +336,21 @@ showStmt ind stmt =
          pad ++ "loop {\n"
          ++ showStmts (ind + 2) ss
          ++ pad ++ "}\n"
-       SContinue  -> pad ++ "continue\n"
+       SContinue -> pad ++ "continue\n"
+       SRegion cap dst ss ->
+         pad ++ showMVar dst ++ " = region(" ++ showOperand cap ++ ") {\n"
+         ++ showStmts (ind + 2) ss
+         ++ pad ++ "}\n"
        SReturn op -> pad ++ "return " ++ showOperand op ++ "\n"
        STrap msg  -> pad ++ "trap " ++ show msg ++ "\n"
+       SPanic op  -> pad ++ "panic " ++ showOperand op ++ "\n"
+       SExit op   -> pad ++ "exit " ++ showOperand op ++ "\n"
 
 showMProg :: MProg -> String
 showMProg prog =
   "=== MIR Layouts ===\n"
-  ++ concat [ "L" ++ show i ++ " (" ++ lyName ly ++ ", " ++ show (layoutSize (mpLayouts prog) i) ++ " bytes) = "
+  ++ concat [ "L" ++ show i ++ (if lyBoxed ly then " [boxed] " else " [val] ")
+              ++ "(" ++ lyName ly ++ ", " ++ show (layoutSize (mpLayouts prog) i) ++ " bytes) = "
               ++ intercalate " | " [ c ++ "(" ++ intercalate ", " (map showMTy fs) ++ ")" | (c, fs) <- lyCons ly ]
               ++ "\n"
             | (i, ly) <- zip [0 :: Int ..] (mpLayouts prog) ]
@@ -308,7 +359,8 @@ showMProg prog =
 
 showMFun :: [Layout] -> MFun -> String
 showMFun layouts fn =
-  "fn " ++ mfName fn ++ "(" ++ intercalate ", " (map showMVar (mfParams fn))
+  "fn " ++ mfName fn ++ (if mfInRegion fn then " [region]" else "")
+  ++ "(" ++ intercalate ", " (map showMVar (mfParams fn))
   ++ ") -> " ++ showMTy (mfRet fn)
   ++ "  [frame=" ++ show (funFrameBytes layouts fn) ++ " bytes] {\n"
   ++ showStmts 2 (mfBody fn)

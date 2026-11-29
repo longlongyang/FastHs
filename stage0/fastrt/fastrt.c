@@ -1,47 +1,230 @@
+#include <errno.h>
+#include <fcntl.h>
 #include <stdint.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
-#define OUT_BUF_SIZE 8192
-#define IN_BUF_SIZE  4096
+extern char **environ;
 
-static char out_buf[OUT_BUF_SIZE];
-static size_t out_pos = 0;
+#ifndef FAST_POOL_SIZE
+#define FAST_POOL_SIZE (1024ULL * 1024ULL * 1024ULL)
+#endif
+
+#define MAX_REGION_DEPTH 256
+#define MAX_FD_SLOTS     16
+#define FD_BUF_SIZE      8192
+#define IN_BUF_SIZE      4096
+#define PATH_BUF_SIZE    4096
+#define PROC_MAX_ARGS    256
+#define PROC_BUF_SIZE    65536
+
+typedef struct {
+    const char *ptr;
+    int64_t len;
+} FastStr;
+
+typedef struct {
+    size_t start;
+    size_t pos;
+    size_t limit;
+} FastRegion;
+
+typedef struct {
+    int used;
+    int fd;
+    size_t pos;
+    char buf[FD_BUF_SIZE];
+} FdSlot;
+
+static unsigned char fast_pool[FAST_POOL_SIZE];
+static FastRegion reg_stack[MAX_REGION_DEPTH];
+static int reg_depth = 0;
+
+static FdSlot fd_slots[MAX_FD_SLOTS];
 
 static char in_buf[IN_BUF_SIZE];
 static size_t in_pos = 0;
 static size_t in_len = 0;
 
+static char path_buf[PATH_BUF_SIZE];
+static char exec_path_buf[PATH_BUF_SIZE];
+
+static int32_t g_argc = 0;
+static char **g_argv = 0;
+
+static char proc_buf[PROC_BUF_SIZE];
+static size_t proc_buf_pos = 0;
+static char *proc_argv[PROC_MAX_ARGS + 1];
+static int proc_argc = 0;
+
 static void write_all(int fd, const char *p, size_t n) {
     size_t off = 0;
     while (off < n) {
         ssize_t r = write(fd, p + off, n - off);
-        if (r <= 0) {
+        if (r < 0) {
+            if (errno == EINTR) continue;
             break;
         }
+        if (r == 0) break;
         off += (size_t)r;
     }
 }
 
+static size_t cstr_len(const char *s) {
+    size_t n = 0;
+    while (s[n] != '\0') n++;
+    return n;
+}
+
+static void copy_bytes(char *dst, const char *src, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = src[i];
+    }
+}
+
+static FdSlot *find_or_alloc_slot(int fd) {
+    int free_idx = -1;
+    for (int i = 0; i < MAX_FD_SLOTS; i++) {
+        if (fd_slots[i].used && fd_slots[i].fd == fd) {
+            return &fd_slots[i];
+        }
+        if (!fd_slots[i].used && free_idx < 0) {
+            free_idx = i;
+        }
+    }
+    if (free_idx >= 0) {
+        fd_slots[free_idx].used = 1;
+        fd_slots[free_idx].fd = fd;
+        fd_slots[free_idx].pos = 0;
+        return &fd_slots[free_idx];
+    }
+    return 0;
+}
+
+static void flush_slot(FdSlot *s) {
+    if (s && s->used && s->pos > 0) {
+        write_all(s->fd, s->buf, s->pos);
+        s->pos = 0;
+    }
+}
+
 void fast_rt_flush(void) {
-    if (out_pos > 0) {
-        write_all(1, out_buf, out_pos);
-        out_pos = 0;
+    for (int i = 0; i < MAX_FD_SLOTS; i++) {
+        if (fd_slots[i].used && fd_slots[i].pos > 0) {
+            flush_slot(&fd_slots[i]);
+        }
     }
 }
 
 __attribute__((noreturn))
 void fast_rt_panic(const char *msg) {
     fast_rt_flush();
-    size_t len = 0;
-    while (msg[len] != '\0') {
-        len++;
-    }
-    write_all(2, msg, len);
+    write_all(2, msg, cstr_len(msg));
     write_all(2, "\n", 1);
     _exit(1);
 }
 
-void fast_rt_print_int(int64_t x) {
+__attribute__((noreturn))
+void fast_rt_panic_str(const char *p, int64_t len) {
+    fast_rt_flush();
+    if (len > 0) {
+        write_all(2, p, (size_t)len);
+    }
+    write_all(2, "\n", 1);
+    _exit(1);
+}
+
+__attribute__((noreturn))
+void fast_rt_exit(int64_t code) {
+    fast_rt_flush();
+    _exit((int)code);
+}
+
+void fast_rt_init(int32_t argc, char **argv) {
+    g_argc = argc;
+    g_argv = argv;
+    reg_depth = 0;
+    for (int i = 0; i < MAX_FD_SLOTS; i++) {
+        fd_slots[i].used = 0;
+        fd_slots[i].fd = -1;
+        fd_slots[i].pos = 0;
+    }
+    fd_slots[0].used = 1;
+    fd_slots[0].fd = 1;
+    fd_slots[1].used = 1;
+    fd_slots[1].fd = 2;
+}
+
+/* Regions and bump allocator */
+void fast_rt_region_enter(int64_t cap) {
+    if (cap < 0) {
+        fast_rt_panic("region capacity must be non-negative");
+    }
+    if (reg_depth >= MAX_REGION_DEPTH) {
+        fast_rt_panic("region nesting depth exceeded");
+    }
+    size_t parent_pos = (reg_depth == 0) ? 0 : reg_stack[reg_depth - 1].pos;
+    size_t parent_lim = (reg_depth == 0) ? (size_t)FAST_POOL_SIZE : reg_stack[reg_depth - 1].limit;
+    size_t start = (parent_pos + 7u) & ~(size_t)7u;
+    if (start > parent_lim || (uint64_t)cap > (uint64_t)(parent_lim - start)) {
+        fast_rt_panic("region capacity exceeded");
+    }
+    reg_stack[reg_depth].start = start;
+    reg_stack[reg_depth].pos = start;
+    reg_stack[reg_depth].limit = start + (size_t)cap;
+    reg_depth++;
+}
+
+void fast_rt_region_exit(void) {
+    if (reg_depth <= 0) {
+        fast_rt_panic("region stack underflow");
+    }
+    reg_depth--;
+}
+
+void *fast_rt_alloc(int64_t size) {
+    if (reg_depth <= 0) {
+        fast_rt_panic("allocation outside of any region");
+    }
+    if (size < 0) {
+        fast_rt_panic("negative allocation size");
+    }
+    FastRegion *r = &reg_stack[reg_depth - 1];
+    size_t aligned = (r->pos + 7u) & ~(size_t)7u;
+    size_t req = (size == 0) ? 8u : (size_t)size;
+    if (aligned > r->limit || req > r->limit - aligned) {
+        fast_rt_panic("region capacity exceeded");
+    }
+    void *ptr = (void *)(fast_pool + aligned);
+    r->pos = aligned + req;
+    return ptr;
+}
+
+/* Buffered output */
+static void fd_write_buf(int fd, const char *p, size_t n) {
+    if (n == 0) return;
+    FdSlot *s = find_or_alloc_slot(fd);
+    if (!s) {
+        write_all(fd, p, n);
+        return;
+    }
+    if (n >= FD_BUF_SIZE) {
+        flush_slot(s);
+        write_all(fd, p, n);
+        return;
+    }
+    if (s->pos + n > FD_BUF_SIZE) {
+        flush_slot(s);
+    }
+    copy_bytes(s->buf + s->pos, p, n);
+    s->pos += n;
+    if (fd == 2) {
+        flush_slot(s);
+    }
+}
+
+static size_t format_int(int64_t x, char *out) {
     char tmp[32];
     size_t len = 0;
     int neg = 0;
@@ -63,18 +246,43 @@ void fast_rt_print_int(int64_t x) {
     if (neg) {
         tmp[len++] = '-';
     }
-    if (out_pos + len + 1 > OUT_BUF_SIZE) {
-        fast_rt_flush();
-    }
     for (size_t i = 0; i < len; i++) {
-        out_buf[out_pos++] = tmp[len - 1 - i];
+        out[i] = tmp[len - 1 - i];
     }
-    out_buf[out_pos++] = '\n';
+    return len;
 }
 
+void fast_rt_put_str(int64_t fd, const char *p, int64_t len) {
+    if (len > 0) {
+        fd_write_buf((int)fd, p, (size_t)len);
+    }
+}
+
+void fast_rt_put_char(int64_t fd, int64_t c) {
+    char ch = (char)(c & 0xFF);
+    fd_write_buf((int)fd, &ch, 1);
+}
+
+void fast_rt_put_int(int64_t fd, int64_t x) {
+    char buf[32];
+    size_t len = format_int(x, buf);
+    fd_write_buf((int)fd, buf, len);
+}
+
+void fast_rt_print_int(int64_t x) {
+    char buf[33];
+    size_t len = format_int(x, buf);
+    buf[len++] = '\n';
+    fd_write_buf(1, buf, len);
+}
+
+/* Stdin integer reader */
 static int next_char(void) {
     if (in_pos >= in_len) {
-        ssize_t r = read(0, in_buf, IN_BUF_SIZE);
+        ssize_t r;
+        do {
+            r = read(0, in_buf, IN_BUF_SIZE);
+        } while (r < 0 && errno == EINTR);
         if (r <= 0) {
             return -1;
         }
@@ -84,13 +292,13 @@ static int next_char(void) {
     return (unsigned char)in_buf[in_pos++];
 }
 
-static int is_space(int c) {
+static int is_space_ch(int c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
 }
 
 int64_t fast_rt_read_int(void) {
     int c = next_char();
-    while (c != -1 && is_space(c)) {
+    while (c != -1 && is_space_ch(c)) {
         c = next_char();
     }
     int neg = 0;
@@ -117,4 +325,295 @@ int64_t fast_rt_read_int(void) {
         return (int64_t)(0ULL - acc);
     }
     return (int64_t)acc;
+}
+
+/* File I/O */
+static const char *copy_path(const char *p, int64_t len) {
+    if (len < 0 || (size_t)len >= PATH_BUF_SIZE) {
+        fast_rt_panic("path too long");
+    }
+    copy_bytes(path_buf, p, (size_t)len);
+    path_buf[len] = '\0';
+    return path_buf;
+}
+
+int64_t fast_rt_open_out(const char *p, int64_t len) {
+    const char *path = copy_path(p, len);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        fast_rt_panic("openOut: cannot open file for writing");
+    }
+    find_or_alloc_slot(fd);
+    return (int64_t)fd;
+}
+
+void fast_rt_close(int64_t fd64) {
+    int fd = (int)fd64;
+    for (int i = 0; i < MAX_FD_SLOTS; i++) {
+        if (fd_slots[i].used && fd_slots[i].fd == fd) {
+            flush_slot(&fd_slots[i]);
+            if (fd != 1 && fd != 2) {
+                fd_slots[i].used = 0;
+                fd_slots[i].fd = -1;
+            }
+            break;
+        }
+    }
+    if (fd != 1 && fd != 2) {
+        close(fd);
+    }
+}
+
+int8_t fast_rt_file_exists(const char *p, int64_t len) {
+    const char *path = copy_path(p, len);
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        close(fd);
+        return 1;
+    }
+    return 0;
+}
+
+void fast_rt_read_file(FastStr *out, const char *p, int64_t len) {
+    const char *path = copy_path(p, len);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        fast_rt_panic("readFile: cannot open file");
+    }
+    off_t sz = lseek(fd, 0, SEEK_END);
+    if (sz < 0) {
+        close(fd);
+        fast_rt_panic("readFile: lseek failed");
+    }
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        fast_rt_panic("readFile: lseek rewind failed");
+    }
+    char *buf = (char *)fast_rt_alloc((int64_t)sz);
+    size_t got = 0;
+    while (got < (size_t)sz) {
+        ssize_t r = read(fd, buf + got, (size_t)sz - got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            fast_rt_panic("readFile: read failed");
+        }
+        if (r == 0) break;
+        got += (size_t)r;
+    }
+    close(fd);
+    out->ptr = buf;
+    out->len = (int64_t)got;
+}
+
+/* Strings */
+int64_t fast_rt_str_at(const char *p, int64_t len, int64_t idx) {
+    if (idx < 0 || idx >= len) {
+        fast_rt_panic("strAt: index out of bounds");
+    }
+    return (int64_t)(unsigned char)p[idx];
+}
+
+void fast_rt_str_slice(FastStr *out, const char *p, int64_t len, int64_t off, int64_t slen) {
+    if (off < 0 || slen < 0 || off > len || slen > len - off) {
+        fast_rt_panic("strSlice: bounds out of range");
+    }
+    out->ptr = p + off;
+    out->len = slen;
+}
+
+int8_t fast_rt_str_eq(const char *p1, int64_t l1, const char *p2, int64_t l2) {
+    if (l1 != l2) return 0;
+    for (int64_t i = 0; i < l1; i++) {
+        if (p1[i] != p2[i]) return 0;
+    }
+    return 1;
+}
+
+int64_t fast_rt_str_cmp(const char *p1, int64_t l1, const char *p2, int64_t l2) {
+    int64_t n = (l1 < l2) ? l1 : l2;
+    for (int64_t i = 0; i < n; i++) {
+        unsigned char a = (unsigned char)p1[i];
+        unsigned char b = (unsigned char)p2[i];
+        if (a != b) return (a < b) ? -1 : 1;
+    }
+    if (l1 < l2) return -1;
+    if (l1 > l2) return 1;
+    return 0;
+}
+
+void fast_rt_str_append(FastStr *out, const char *p1, int64_t l1, const char *p2, int64_t l2) {
+    if (l1 < 0 || l2 < 0) fast_rt_panic("strAppend: invalid length");
+    int64_t tot = l1 + l2;
+    char *buf = (char *)fast_rt_alloc(tot);
+    if (l1 > 0) copy_bytes(buf, p1, (size_t)l1);
+    if (l2 > 0) copy_bytes(buf + l1, p2, (size_t)l2);
+    out->ptr = buf;
+    out->len = tot;
+}
+
+void fast_rt_show_int(FastStr *out, int64_t x) {
+    char tmp[32];
+    size_t len = format_int(x, tmp);
+    char *buf = (char *)fast_rt_alloc((int64_t)len);
+    copy_bytes(buf, tmp, len);
+    out->ptr = buf;
+    out->len = (int64_t)len;
+}
+
+void fast_rt_str_alloc(FastStr *out, int64_t len) {
+    if (len < 0) fast_rt_panic("strAlloc: negative length");
+    char *buf = (char *)fast_rt_alloc(len);
+    out->ptr = buf;
+    out->len = len;
+}
+
+void fast_rt_str_poke(const char *p, int64_t len, int64_t idx, int64_t ch) {
+    if (idx < 0 || idx >= len) {
+        fast_rt_panic("strPoke: index out of bounds");
+    }
+    ((char *)p)[idx] = (char)(ch & 0xFF);
+}
+
+void fast_rt_str_copy(const char *dp, int64_t dlen, int64_t off, const char *sp, int64_t slen) {
+    if (off < 0 || slen < 0 || off > dlen || slen > dlen - off) {
+        fast_rt_panic("strCopy: bounds out of range");
+    }
+    if (slen > 0) {
+        copy_bytes((char *)dp + off, sp, (size_t)slen);
+    }
+}
+
+/* Args and environment */
+int64_t fast_rt_arg_count(void) {
+    return (int64_t)g_argc;
+}
+
+void fast_rt_arg_at(FastStr *out, int64_t idx) {
+    if (idx < 0 || idx >= (int64_t)g_argc) {
+        fast_rt_panic("argAt: index out of bounds");
+    }
+    const char *s = g_argv[idx];
+    out->ptr = s;
+    out->len = (int64_t)cstr_len(s);
+}
+
+static const char *lookup_env(const char *name, int64_t len) {
+    if (!environ || len < 0) return 0;
+    for (char **e = environ; *e; e++) {
+        const char *entry = *e;
+        int64_t i = 0;
+        while (i < len && entry[i] != '\0' && entry[i] == name[i]) {
+            i++;
+        }
+        if (i == len && entry[len] == '=') {
+            return entry + len + 1;
+        }
+    }
+    return 0;
+}
+
+int8_t fast_rt_env_has(const char *p, int64_t len) {
+    return lookup_env(p, len) ? 1 : 0;
+}
+
+void fast_rt_env_get(FastStr *out, const char *p, int64_t len) {
+    const char *v = lookup_env(p, len);
+    if (!v) {
+        out->ptr = "";
+        out->len = 0;
+        return;
+    }
+    out->ptr = v;
+    out->len = (int64_t)cstr_len(v);
+}
+
+/* Subprocess execution via fork + execve + waitpid (zero malloc) */
+void fast_rt_proc_reset(void) {
+    proc_buf_pos = 0;
+    proc_argc = 0;
+    proc_argv[0] = 0;
+}
+
+void fast_rt_proc_arg(const char *p, int64_t len) {
+    if (len < 0) fast_rt_panic("procArg: negative length");
+    if (proc_argc >= PROC_MAX_ARGS) {
+        fast_rt_panic("procArg: too many arguments");
+    }
+    if ((size_t)len + 1u > PROC_BUF_SIZE - proc_buf_pos) {
+        fast_rt_panic("procArg: argument buffer overflow");
+    }
+    char *dst = proc_buf + proc_buf_pos;
+    if (len > 0) copy_bytes(dst, p, (size_t)len);
+    dst[len] = '\0';
+    proc_buf_pos += (size_t)len + 1u;
+    proc_argv[proc_argc++] = dst;
+    proc_argv[proc_argc] = 0;
+}
+
+static int has_slash(const char *s) {
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if (s[i] == '/') return 1;
+    }
+    return 0;
+}
+
+int64_t fast_rt_proc_run(void) {
+    if (proc_argc <= 0) {
+        fast_rt_panic("system: empty command");
+    }
+    fast_rt_flush();
+    pid_t pid = fork();
+    if (pid < 0) {
+        fast_rt_panic("system: fork failed");
+    }
+    if (pid == 0) {
+        const char *prog = proc_argv[0];
+        if (has_slash(prog)) {
+            execve(prog, proc_argv, environ);
+            _exit(127);
+        }
+        const char *path_env = lookup_env("PATH", 4);
+        if (!path_env) path_env = "/usr/bin:/bin";
+        size_t prog_len = cstr_len(prog);
+        size_t i = 0;
+        while (1) {
+            size_t start = i;
+            while (path_env[i] != '\0' && path_env[i] != ':') i++;
+            size_t dir_len = i - start;
+            if (dir_len == 0) {
+                if (prog_len + 2u < PATH_BUF_SIZE) {
+                    exec_path_buf[0] = '.';
+                    exec_path_buf[1] = '/';
+                    copy_bytes(exec_path_buf + 2, prog, prog_len);
+                    exec_path_buf[2 + prog_len] = '\0';
+                    execve(exec_path_buf, proc_argv, environ);
+                }
+            } else if (dir_len + 1u + prog_len + 1u < PATH_BUF_SIZE) {
+                copy_bytes(exec_path_buf, path_env + start, dir_len);
+                exec_path_buf[dir_len] = '/';
+                copy_bytes(exec_path_buf + dir_len + 1, prog, prog_len);
+                exec_path_buf[dir_len + 1 + prog_len] = '\0';
+                execve(exec_path_buf, proc_argv, environ);
+            }
+            if (path_env[i] == '\0') break;
+            i++;
+        }
+        _exit(127);
+    }
+    int status = 0;
+    pid_t w;
+    do {
+        w = waitpid(pid, &status, 0);
+    } while (w < 0 && errno == EINTR);
+    if (w < 0) {
+        fast_rt_panic("system: waitpid failed");
+    }
+    if (WIFEXITED(status)) {
+        return (int64_t)WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return (int64_t)(128 + WTERMSIG(status));
+    }
+    return 1;
 }

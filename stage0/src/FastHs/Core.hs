@@ -37,7 +37,8 @@ data ConInfo = ConInfo {
 data DataInfo = DataInfo {
   diTyVars :: [Ident],
   diCons   :: [Ident],
-  diLoc    :: SLoc
+  diLoc    :: SLoc,
+  diBoxed  :: Bool
   } deriving (Show)
 
 data Tables = Tables {
@@ -60,6 +61,7 @@ data Node
   | CGlobal Ident [Ty]
   | CCon Ident [Ty]
   | CLit Integer
+  | CStr String
   | CApp Exp [Exp]
   | CLam SLoc Int [(Ident, Ty)] Exp
   | CLet Ident Exp Exp
@@ -69,12 +71,27 @@ data Node
   | CTrap String
   deriving (Show)
 
--- Build global tables from all loaded modules
+-- Build global tables from all loaded modules and mark recursive-SCC data types as boxed
 buildTables :: [LoadedModule] -> Tables
 buildTables mods =
   let tenv = foldl addTypeEnv emptyTypeEnv mods
       tbl0 = Tables tenv M.empty M.empty M.empty M.empty M.empty
-  in foldl addModTables tbl0 mods
+      tbl1 = foldl addModTables tbl0 mods
+  in markBoxedData tbl1
+
+markBoxedData :: Tables -> Tables
+markBoxedData tbl =
+  let dataList = M.toList (tblData tbl)
+      edges = [ (d, d, depsOf di) | (d, di) <- dataList ]
+      depsOf di = nub (concatMap conDeps (diCons di))
+      conDeps c =
+        case M.lookup c (tblCons tbl) of
+          Nothing -> []
+          Just ci -> concatMap collectTConIdents (ciFields ci)
+      sccs = stronglyConnComp edges
+      boxedIds = [ d | CyclicSCC ds <- sccs, d <- ds ]
+      upd (d, di) = (d, di { diBoxed = d `elem` boxedIds })
+  in tbl { tblData = M.fromList (map upd dataList) }
 
 addTypeEnv :: TypeEnv -> LoadedModule -> TypeEnv
 addTypeEnv env lm = foldl (addDefTypeEnv (lmName lm) (lmIsUser lm)) env (tBindingsOf (lmModule lm))
@@ -122,7 +139,7 @@ addDefTable mn isUser tbl def =
       let qd = qualIdent mn name
           tvs = map idKindIdent idks
           allCs = [ qualIdent mn c | Constr _ _ c _ _ <- cs ]
-          di = DataInfo tvs allCs (getSLoc name)
+          di = DataInfo tvs allCs (getSLoc name) False
           mkCon tag (Constr exts ctx c _ fields) =
             if isUser && (not (null exts) || not (null ctx))
             then mhsErrorLoc (getSLoc c) "existential and constrained constructors are not supported"
@@ -181,11 +198,11 @@ lookupDataInfo tbl i =
       case getTupleConstr i of
         Just 0 ->
           let u = mkIdent "()"
-          in Just (DataInfo [] [u] (getSLoc i))
+          in Just (DataInfo [] [u] (getSLoc i) False)
         Just n ->
           let tc = tupleConstr noSLoc n
               tvs = [ mkIdent ("$t" ++ show k) | k <- [1..n] ]
-          in Just (DataInfo tvs [tc] (getSLoc i))
+          in Just (DataInfo tvs [tc] (getSLoc i) False)
         Nothing -> Nothing
 
 -- Global Core cache
@@ -203,7 +220,7 @@ getGlobalCore tbl g = do
   case M.lookup g (csGlobals st) of
     Just res -> return res
     Nothing -> do
-      let sig@(tvs, sigTy) =
+      let sig@(_, sigTy) =
             case lookupSig tbl g of
               Just s  -> s
               Nothing -> mhsErrorLoc (getSLoc g) ("missing type signature for global: " ++ showIdent g)
@@ -292,6 +309,10 @@ convEqns tbl env loc eqns@(Eqn ps0 _ : _)
       body <- matchRows tbl env loc (map fst params) [ (ps, alts) | Eqn ps alts <- eqns ] (mkPatternFail loc)
       mkExp loc (CLam loc uid params body)
 
+identListNil, identListCons :: Ident
+identListNil  = mkIdent "Data.List_Type.[]"
+identListCons = mkIdent "Data.List_Type.:"
+
 convExpr :: Tables -> LocalEnv -> Expr -> ConvM Exp
 convExpr tbl env expr =
   case expr of
@@ -355,10 +376,40 @@ convExpr tbl env expr =
       convBinds tbl env binds (\env' -> convExpr tbl env' body)
     EMultiIf alts ->
       convAlts tbl env (getSLoc expr) alts (mkPatternFail (getSLoc expr))
-    EListish _ ->
-      mhsErrorLoc (getSLoc expr) "lists are not supported (recursive data needs region allocation)"
+    EListish lish ->
+      let loc = getSLoc expr
+      in case lish of
+           LList es -> convListExpr tbl env loc es
+           LFromTo a b -> do
+             fn <- convGlobal tbl loc (mkIdentSLoc loc "FastPrelude.enumFromTo")
+             ca <- convExpr tbl env a
+             cb <- convExpr tbl env b
+             mkExp loc (CApp fn [ca, cb])
+           LFromThenTo a b c -> do
+             fn <- convGlobal tbl loc (mkIdentSLoc loc "FastPrelude.enumFromThenTo")
+             ca <- convExpr tbl env a
+             cb <- convExpr tbl env b
+             cc <- convExpr tbl env c
+             mkExp loc (CApp fn [ca, cb, cc])
+           LCompr _ _ ->
+             mhsErrorLoc loc "list comprehensions are not supported"
+           _ ->
+             mhsErrorLoc loc "infinite list enumerations are not supported"
     _ ->
       mhsErrorLoc (getSLoc expr) ("unsupported expression: " ++ show expr)
+
+convListExpr :: Tables -> LocalEnv -> SLoc -> [Expr] -> ConvM Exp
+convListExpr tbl _ loc [] =
+  case lookupConInfo tbl identListNil of
+    Just ci -> convConInfo loc ci
+    Nothing -> mhsErrorLoc loc "internal error: list [] constructor missing"
+convListExpr tbl env loc (e:es) = do
+  consExp <- case lookupConInfo tbl identListCons of
+               Just ci -> convConInfo loc ci
+               Nothing -> mhsErrorLoc loc "internal error: list (:) constructor missing"
+  ce   <- convExpr tbl env e
+  rest <- convListExpr tbl env loc es
+  mkExp loc (CApp consExp [ce, rest])
 
 peelEApp :: Expr -> [Expr] -> (Expr, [Expr])
 peelEApp (EApp f a) acc = peelEApp f (a : acc)
@@ -390,8 +441,8 @@ convLit loc lit =
     LInt n     -> mkLit loc (toInteger n)
     LInt64 n   -> mkLit loc (toInteger n)
     LInteger n -> mkLit loc n
-    LStr _     -> mhsErrorLoc loc "string literals are not supported (they need heap-allocated lists)"
-    LChar _    -> mhsErrorLoc loc "char literals are not supported"
+    LStr s     -> mkExp loc (CStr s)
+    LChar c    -> mkLit loc (toInteger (fromEnum c))
     LDouble _  -> mhsErrorLoc loc "floating-point literals are not supported"
     LFloat _   -> mhsErrorLoc loc "floating-point literals are not supported"
     LRat _     -> mhsErrorLoc loc "floating-point literals are not supported"
@@ -412,11 +463,9 @@ convBinds tbl env binds mkInner = do
   if null valBinds
     then mkInner env
     else do
-      -- Allocate renamed locals for all bound vars in this block
       let origNames = nub (concatMap bindOrigNames valBinds)
       bindMap <- mapM (\v -> do { v' <- freshLocal v; return (v, v') }) origNames
       let env' = bindMap ++ env
-      -- Convert every binding
       convItems <- mapM (convOneBind tbl env' bindMap) valBinds
       let indexed = zip [0 :: Int ..] convItems
           defOwner = [ (d, idx) | (idx, (defs, _, _)) <- indexed, d <- defs ]
@@ -453,13 +502,14 @@ convOneBind tbl env' bindMap (PatBind p rhs) = do
 convOneBind _ _ _ b = mhsErrorLoc (getSLoc b) ("unsupported local binding: " ++ show b)
 
 freeVarsEPat :: LocalEnv -> EPat -> [Ident]
-freeVarsEPat env (EViewPat e p) = freeVarsRawExpr env e ++ freeVarsEPat env p
-freeVarsEPat env (EApp f a)     = freeVarsEPat env f ++ freeVarsEPat env a
-freeVarsEPat env (ETuple ps)    = concatMap (freeVarsEPat env) ps
-freeVarsEPat env (EAt _ p)      = freeVarsEPat env p
-freeVarsEPat env (ELazy _ p)    = freeVarsEPat env p
-freeVarsEPat env (EParen p)     = freeVarsEPat env p
-freeVarsEPat _   _              = []
+freeVarsEPat env (EViewPat e p)      = freeVarsRawExpr env e ++ freeVarsEPat env p
+freeVarsEPat env (EApp f a)          = freeVarsEPat env f ++ freeVarsEPat env a
+freeVarsEPat env (ETuple ps)         = concatMap (freeVarsEPat env) ps
+freeVarsEPat env (EListish (LList ps)) = concatMap (freeVarsEPat env) ps
+freeVarsEPat env (EAt _ p)           = freeVarsEPat env p
+freeVarsEPat env (ELazy _ p)         = freeVarsEPat env p
+freeVarsEPat env (EParen p)          = freeVarsEPat env p
+freeVarsEPat _   _                   = []
 
 freeVarsRawExpr :: LocalEnv -> Expr -> [Ident]
 freeVarsRawExpr env (EVar i)     = maybe [] (:[]) (lookup i env)
@@ -511,6 +561,10 @@ matchRows tbl env loc xs ((ps, alts) : rows) mkFail =
   let nextFail = matchRows tbl env loc xs rows mkFail
   in matchPats tbl env (zip xs ps) (\env' -> convAlts tbl env' loc alts nextFail) nextFail
 
+desugarListPat :: SLoc -> [EPat] -> EPat
+desugarListPat loc []     = EVar (mkIdentSLoc loc "Data.List_Type.[]")
+desugarListPat loc (p:ps) = EApp (EApp (EVar (mkIdentSLoc loc "Data.List_Type.:")) p) (desugarListPat loc ps)
+
 matchPats :: Tables -> LocalEnv -> [(Ident, EPat)] -> (LocalEnv -> ConvM Exp) -> ConvM Exp -> ConvM Exp
 matchPats _ env [] mkBody _ = mkBody env
 matchPats tbl env ((x, pat) : rest) mkBody mkFail =
@@ -543,6 +597,8 @@ matchPats tbl env ((x, pat) : rest) mkBody mkFail =
       matchCon tbl env (getSLoc pat) x (mkIdent "()") [] rest mkBody mkFail
     ETuple ps ->
       matchCon tbl env (getSLoc pat) x (tupleConstr (getSLoc pat) (length ps)) ps rest mkBody mkFail
+    EListish (LList ps) ->
+      matchPats tbl env ((x, desugarListPat (getSLoc pat) ps) : rest) mkBody mkFail
     ECon c ->
       let ciId = conFromECon c
       in matchCon tbl env (getSLoc ciId) x ciId [] rest mkBody mkFail
@@ -566,9 +622,8 @@ matchPats tbl env ((x, pat) : rest) mkBody mkFail =
     ELit loc lit -> matchLitPat tbl env loc x lit rest mkBody mkFail
     ENegApp (ELit loc (LInt n))     -> matchLitPat tbl env loc x (LInteger (-(toInteger n))) rest mkBody mkFail
     ENegApp (ELit loc (LInteger n)) -> matchLitPat tbl env loc x (LInteger (-n)) rest mkBody mkFail
-    EListish _ -> mhsErrorLoc (getSLoc pat) "lists are not supported (recursive data needs region allocation)"
-    EOr _      -> mhsErrorLoc (getSLoc pat) "or-patterns are not supported"
-    _          -> mhsErrorLoc (getSLoc pat) ("unsupported pattern: " ++ show pat)
+    EOr _ -> mhsErrorLoc (getSLoc pat) "or-patterns are not supported"
+    _     -> mhsErrorLoc (getSLoc pat) ("unsupported pattern: " ++ show pat)
 
 stripParen :: EPat -> EPat
 stripParen (EParen p) = stripParen p
@@ -705,6 +760,8 @@ inferExp tbl env (Exp ty loc node) =
         Nothing -> mhsErrorLoc loc ("internal error: unknown constructor: " ++ showIdent c)
     CLit _ ->
       unifyAt loc ty tyInt
+    CStr _ ->
+      unifyAt loc ty tyStr
     CApp f args -> do
       inferExp tbl env f
       mapM_ (inferExp tbl env) args
@@ -764,6 +821,7 @@ zonkNode sub node =
     CGlobal g ts  -> CGlobal g (map (zonkTy sub) ts)
     CCon c ts     -> CCon c (map (zonkTy sub) ts)
     CLit n        -> CLit n
+    CStr s        -> CStr s
     CApp f as     -> CApp (zonkExp sub f) (map (zonkExp sub) as)
     CLam l u ps b -> CLam l u [ (p, zonkTy sub t) | (p, t) <- ps ] (zonkExp sub b)
     CLet x e b    -> CLet x (zonkExp sub e) (zonkExp sub b)
@@ -775,7 +833,6 @@ zonkNode sub node =
         (fmap (zonkExp sub) md)
     CTrap m       -> CTrap m
 
--- Utilities used by Spec
 freeVarsExp :: Exp -> [Ident]
 freeVarsExp = nub . go
   where
@@ -785,6 +842,7 @@ freeVarsExp = nub . go
         CGlobal _ _     -> []
         CCon _ _        -> []
         CLit _          -> []
+        CStr _          -> []
         CApp f as       -> go f ++ concatMap go as
         CLam _ _ ps b   -> filter (`notElem` map fst ps) (go b)
         CLet x e b      -> go e ++ filter (/= x) (go b)
@@ -809,6 +867,7 @@ substTysExp s  e = go e
         CGlobal g ts   -> CGlobal g (map (substTy s) ts)
         CCon c ts      -> CCon c (map (substTy s) ts)
         CLit n         -> CLit n
+        CStr str       -> CStr str
         CApp f as      -> CApp (go f) (map go as)
         CLam l u ps b  -> CLam l u [ (p, substTy s t) | (p, t) <- ps ] (go b)
         CLet x a b     -> CLet x (go a) (go b)
@@ -820,7 +879,6 @@ substTysExp s  e = go e
             (fmap go md)
         CTrap m        -> CTrap m
 
--- Pretty-printer for --dump-core
 showCoreExp :: Int -> Exp -> String
 showCoreExp ind (Exp ty _ node) =
   let pad = replicate ind ' '
@@ -831,6 +889,7 @@ showCoreExp ind (Exp ty _ node) =
        CCon c [] -> unIdent c
        CCon c ts -> unIdent c ++ "@[" ++ intercalate ", " (map showTy ts) ++ "]"
        CLit n -> show n
+       CStr s -> show s
        CApp f as -> "(" ++ showCoreExp ind f ++ concatMap (\a -> " " ++ showCoreExp ind a) as ++ ")"
        CLam _ u ps b ->
          "(\\@" ++ show u ++ " " ++ unwords [ "(" ++ unIdent p ++ ":" ++ showTy t ++ ")" | (p, t) <- ps ]
