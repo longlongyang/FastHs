@@ -16,8 +16,8 @@ main = withRegion (1024 * 1024) $ do
       s3 = strAppend s1 s2
   putStrLn s3
   printInt (strLen s3)
-  printInt (strAt s3 0)
-  printInt (strAt s3 6)
+  printInt (ord (strAt s3 0))
+  printInt (ord (strAt s3 6))
   putStrLn (strSlice s3 6 5)
   printInt (b2i (strEq s1 "hello"))
   printInt (b2i (strEq s1 "world"))

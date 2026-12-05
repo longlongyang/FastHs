@@ -2,13 +2,14 @@ module Fhs.LLVM where
 import Fhs.Util
 import Fhs.StrMap
 import Fhs.Types
+import Fhs.Spec (FExport(..))
 import Fhs.Mir
 
 -- =========================================================================
 -- Streaming LLVM IR Emitter (writes directly to fd, function by function)
 -- =========================================================================
 
--- EmitState layouts curRet nextTmp nextLbl msgMap msgList strMap strList cellMap cellList terminated loopHead
+-- EmitState layouts curRet nextTmp nextLbl msgMap msgList strMap strList strListMap strListDefs cellMap cellList terminated loopHead
 data EmitState = EmitState
   [Layout]
   MTy
@@ -18,72 +19,85 @@ data EmitState = EmitState
   [(Str, Str)]
   (StrMap (Str, Int))
   [(Str, (Str, Int))]
+  (StrMap (Str, Int))
+  [(Str, (Str, Int))]
   (StrMap Str)
   [(Int, Int, Str)]
   Bool
   (Maybe Str)
 
 esLayouts :: EmitState -> [Layout]
-esLayouts (EmitState ls _ _ _ _ _ _ _ _ _ _ _) = ls
+esLayouts (EmitState ls _ _ _ _ _ _ _ _ _ _ _ _ _) = ls
 
 esCurRet :: EmitState -> MTy
-esCurRet (EmitState _ r _ _ _ _ _ _ _ _ _ _) = r
+esCurRet (EmitState _ r _ _ _ _ _ _ _ _ _ _ _ _) = r
 
 esTerminated :: EmitState -> Bool
-esTerminated (EmitState _ _ _ _ _ _ _ _ _ _ t _) = t
+esTerminated (EmitState _ _ _ _ _ _ _ _ _ _ _ _ t _) = t
 
 esLoopHead :: EmitState -> Maybe Str
-esLoopHead (EmitState _ _ _ _ _ _ _ _ _ _ _ lh) = lh
+esLoopHead (EmitState _ _ _ _ _ _ _ _ _ _ _ _ _ lh) = lh
 
 setCurFun :: MTy -> EmitState -> EmitState
-setCurFun ret (EmitState ls _ _ nl mm ml sm sl cm cl _ _) =
-  EmitState ls ret 0 nl mm ml sm sl cm cl False Nothing
+setCurFun ret (EmitState ls _ _ nl mm ml sm sl slm sld cm cl _ _) =
+  EmitState ls ret 0 nl mm ml sm sl slm sld cm cl False Nothing
 
 setTerminated :: Bool -> EmitState -> EmitState
-setTerminated t (EmitState ls r nt nl mm ml sm sl cm cl _ lh) =
-  EmitState ls r nt nl mm ml sm sl cm cl t lh
+setTerminated t (EmitState ls r nt nl mm ml sm sl slm sld cm cl _ lh) =
+  EmitState ls r nt nl mm ml sm sl slm sld cm cl t lh
 
 setLoopHead :: Maybe Str -> Bool -> EmitState -> EmitState
-setLoopHead lh t (EmitState ls r nt nl mm ml sm sl cm cl _ _) =
-  EmitState ls r nt nl mm ml sm sl cm cl t lh
+setLoopHead lh t (EmitState ls r nt nl mm ml sm sl slm sld cm cl _ _) =
+  EmitState ls r nt nl mm ml sm sl slm sld cm cl t lh
 
 freshTmp :: EmitState -> (Str, EmitState)
-freshTmp (EmitState ls r nt nl mm ml sm sl cm cl t lh) =
-  (strAppend "%t" (showInt nt), EmitState ls r (nt + 1) nl mm ml sm sl cm cl t lh)
+freshTmp (EmitState ls r nt nl mm ml sm sl slm sld cm cl t lh) =
+  (strAppend "%t" (showInt nt), EmitState ls r (nt + 1) nl mm ml sm sl slm sld cm cl t lh)
 
 freshLabel :: Str -> EmitState -> (Str, EmitState)
-freshLabel pfx (EmitState ls r nt nl mm ml sm sl cm cl t lh) =
-  (strConcat [pfx, "_", showInt nl], EmitState ls r nt (nl + 1) mm ml sm sl cm cl t lh)
+freshLabel pfx (EmitState ls r nt nl mm ml sm sl slm sld cm cl t lh) =
+  (strConcat [pfx, "_", showInt nl], EmitState ls r nt (nl + 1) mm ml sm sl slm sld cm cl t lh)
 
 internMsg :: Str -> EmitState -> (Str, EmitState)
-internMsg msg st@(EmitState ls r nt nl mm ml sm sl cm cl t lh) =
+internMsg msg st@(EmitState ls r nt nl mm ml sm sl slm sld cm cl t lh) =
   case smLookup msg mm of
     Just sym -> (sym, st)
     Nothing ->
-      let idx = smSize mm
+      let idx = length ml
           sym = strAppend "@.msg" (showInt idx)
-      in (sym, EmitState ls r nt nl (smInsert msg sym mm) ((msg, sym) : ml) sm sl cm cl t lh)
+      in (sym, EmitState ls r nt nl (smInsert msg sym mm) (snoc ml (msg, sym)) sm sl slm sld cm cl t lh)
 
 internStrLit :: Str -> EmitState -> ((Str, Int), EmitState)
-internStrLit s st@(EmitState ls r nt nl mm ml sm sl cm cl t lh) =
+internStrLit s st@(EmitState ls r nt nl mm ml sm sl slm sld cm cl t lh) =
   if strNull s then (("@.empty_str", 0), st)
   else case smLookup s sm of
          Just res -> (res, st)
          Nothing ->
-           let idx = smSize sm
+           let idx = length sl
                sym = strAppend "@.str" (showInt idx)
                len = strLen s
                val = (sym, len)
-           in (val, EmitState ls r nt nl mm ml (smInsert s val sm) ((s, val) : sl) cm cl t lh)
+           in (val, EmitState ls r nt nl mm ml (smInsert s val sm) (snoc sl (s, val)) slm sld cm cl t lh)
+
+internStrList :: Str -> EmitState -> ((Str, Int), EmitState)
+internStrList s st@(EmitState ls r nt nl mm ml sm sl slm sld cm cl t lh) =
+  case smLookup s slm of
+    Just res -> (res, st)
+    Nothing ->
+      let idx = length sld
+          sym = strAppend "@.strlist" (showInt idx)
+          len = length (utf8CodePoints s)
+          val = (sym, len)
+      in (val, EmitState ls r nt nl mm ml sm sl (smInsert s val slm) (snoc sld (s, val)) cm cl t lh)
 
 internConstCell :: Int -> Int -> EmitState -> (Str, EmitState)
-internConstCell layIdx tag st@(EmitState ls r nt nl mm ml sm sl cm cl t lh) =
+internConstCell layIdx tag st@(EmitState ls r nt nl mm ml sm sl slm sld cm cl t lh) =
   let key = strConcat [showInt layIdx, "#", showInt tag]
   in case smLookup key cm of
        Just sym -> (sym, st)
        Nothing ->
          let sym = strConcat ["@.cell_L", showInt layIdx, "_", showInt tag]
-         in (sym, EmitState ls r nt nl mm ml sm sl (smInsert key sym cm) ((layIdx, tag, sym) : cl) t lh)
+         in (sym, EmitState ls r nt nl mm ml sm sl slm sld (smInsert key sym cm) (snoc cl (layIdx, tag, sym)) t lh)
 
 -- =========================================================================
 -- Type & Escaping Helpers
@@ -114,7 +128,7 @@ llZeroVal (MRef _)  = "ptr null"
 
 hexDigitChar :: Int -> Char
 hexDigitChar d =
-  if d < 10 then '0' + d else 'A' + (d - 10)
+  if d < 10 then chr (ord '0' + d) else chr (ord 'A' + (d - 10))
 
 llEscape :: Str -> (Int, Str)
 llEscape s =
@@ -123,36 +137,48 @@ llEscape s =
         if i >= n
         then (n + 1, strFromChars (reverse ('0' : '0' : '\\' : acc)))
         else
-          let b = strAt s i
+          let ch = strAt s i
+              b  = ord ch
           in if b >= 32 && b <= 126 && b /= 34 && b /= 92
-             then go (i + 1) (b : acc)
+             then go (i + 1) (ch : acc)
              else
                let hi = hexDigitChar ((b `quot` 16) `rem` 16)
                    lo = hexDigitChar (b `rem` 16)
                in go (i + 1) (lo : hi : '\\' : acc)
   in go 0 []
 
-varPtr :: MVar -> Str
-varPtr v =
-  case mvSt v of
-    SParamRef -> strAppend "%p_" (sanitizeId (mvName v))
-    _         -> strAppend "%slot_" (sanitizeId (mvName v))
+passByVal :: [Layout] -> MTy -> Bool
+passByVal ls ty = isScalarMTy ty || mtySize ls ty <= 128
 
-paramArg :: MVar -> Str
-paramArg p =
+varPtr :: MVar -> Str
+varPtr v = strAppend "%slot_" (sanitizeId (mvName v))
+
+varPtrRef :: [Layout] -> MVar -> Str
+varPtrRef ls v =
+  case mvSt v of
+    SParamRef ->
+      if passByVal ls (mvTy v) then strAppend "%slot_" (sanitizeId (mvName v))
+      else strAppend "%p_" (sanitizeId (mvName v))
+    _ -> strAppend "%slot_" (sanitizeId (mvName v))
+
+paramArg :: [Layout] -> MVar -> Str
+paramArg ls p =
   case mvSt p of
-    SParamRef -> strAppend "ptr %p_" (sanitizeId (mvName p))
+    SParamRef ->
+      if passByVal ls (mvTy p) then strConcat [llTy (mvTy p), " %p_", sanitizeId (mvName p)]
+      else strAppend "ptr %p_" (sanitizeId (mvName p))
     SParamVal -> strConcat [llTy (mvTy p), " %p_", sanitizeId (mvName p)]
     _         -> die (strAppend "internal error: non-param in mfParams: " (mvName p))
 
+conStructTy :: [Layout] -> Int -> Int -> Str
+conStructTy layouts layIdx tag =
+  let ly = nth layouts layIdx
+  in if layoutIsUnion ly then strConcat ["%L", showInt layIdx, ".c", showInt tag]
+     else strAppend "%L" (showInt layIdx)
+
 fieldGepIdx :: [Layout] -> Int -> Int -> Int -> Int
-fieldGepIdx layouts layIdx tag fIdx =
-  let Layout _ cons _ = nth layouts layIdx
-      go k acc =
-        if k >= tag then acc
-        else let (_, fs) = nth cons k
-             in go (k + 1) (acc + length fs)
-  in 1 + go 0 0 + fIdx
+fieldGepIdx layouts layIdx _ fIdx =
+  if layoutHasTag (nth layouts layIdx) then 1 + fIdx else fIdx
 
 emitLn :: Int -> Str -> IO ()
 emitLn fd s = hPutStrLn fd (strAppend "  " s)
@@ -164,6 +190,102 @@ emitLbl fd lbl = hPutStrLn fd (strAppend lbl ":")
 -- Top-Level Module Emission
 -- =========================================================================
 
+ffiLlTy :: Str -> Str
+ffiLlTy d =
+  if strEq d "i8s" || strEq d "i8u" || strEq d "bool" then "i8"
+  else if strEq d "i16s" || strEq d "i16u" then "i16"
+  else if strEq d "i32s" || strEq d "i32u" then "i32"
+  else if strEq d "f32" then "float"
+  else if strEq d "f64" then "double"
+  else if strEq d "ptr" then "ptr"
+  else if strEq d "void" then "void"
+  else "i64"
+
+splitFfiSep :: Char -> Str -> [Str]
+splitFfiSep sep s =
+  let n = strLen s
+      go i start acc =
+        if i >= n then reverse (strSlice s start (n - start) : acc)
+        else if strAt s i == sep then go (i + 1) (i + 1) (strSlice s start (i - start) : acc)
+        else go (i + 1) start acc
+  in if n == 0 then [] else go 0 0 []
+
+collectFfiDecls :: [MFun] -> [FExport] -> ([Str], [Str])
+collectFfiDecls funs exports =
+  let expSet = foldl (\m (FExport cname _ _ _ _) -> smInsert cname () m) smEmpty exports
+      addStmts (fSeen, fAcc, gSeen, gAcc) [] = (fSeen, fAcc, gSeen, gAcc)
+      addStmts st (s:ss) = addStmts (addStmt st s) ss
+      addStmt st@(fSeen, fAcc, gSeen, gAcc) s =
+        case s of
+          SSet _ (RPrim p _) ->
+            if strStartsWith "ffi.call:" p then
+              case splitFfiSep ':' (strDrop 9 p) of
+                [cname, retD, argsD] ->
+                  if smMember cname fSeen || smMember cname expSet then st
+                  else
+                    let argDs = if strNull argsD then [] else splitFfiSep ',' argsD
+                        decl = strConcat ["declare ", ffiLlTy retD, " @", cname, "(", strJoin ", " (map ffiLlTy argDs), ")"]
+                    in (smInsert cname () fSeen, decl : fAcc, gSeen, gAcc)
+                _ -> st
+            else if strStartsWith "ffi.addr:" p then
+              let sym = strDrop 9 p
+              in if smMember sym gSeen then st
+                 else (fSeen, fAcc, smInsert sym () gSeen, sym : gAcc)
+            else st
+          SIf _ t e       -> addStmts (addStmts st t) e
+          SSwitch _ as d  -> addStmts (foldl (\acc (_, bs) -> addStmts acc bs) st as) d
+          SLoop bs        -> addStmts st bs
+          SRegion _ _ bs  -> addStmts st bs
+          _               -> st
+      (fSeenAll, fRev, _, gSymsRev) = foldl (\st fn -> addStmts st (mfBody fn)) (smEmpty, [], smEmpty, []) funs
+      gDecls = map (\sym -> strConcat ["@", sym, " = external global i8"])
+                   (filter (\sym -> not (smMember sym fSeenAll) && not (smMember sym expSet)) (reverse gSymsRev))
+  in (reverse fRev, gDecls)
+
+emitForeignExport :: Int -> FExport -> IO ()
+emitForeignExport fd (FExport cname hsFn retD argDs isIO) = do
+  let cParams = map (\(i, d) -> strConcat [ffiLlTy d, " %ca", showInt i]) (zipIdx argDs)
+      llRet = ffiLlTy retD
+  hPutStrLn fd ""
+  hPutStrLn fd (strConcat ["define ", llRet, " @", cname, "(", strJoin ", " cParams, ") {"])
+  hPutStrLn fd "entry:"
+  let convArg (i, d) =
+        let ca = strAppend "%ca" (showInt i)
+            ha = strAppend "%ha" (showInt i)
+        in if strEq d "i8s" || strEq d "i16s" || strEq d "i32s" then
+             (Just (strConcat [ha, " = sext ", ffiLlTy d, " ", ca, " to i64"]), strAppend "i64 " ha)
+           else if strEq d "i8u" || strEq d "i16u" || strEq d "i32u" then
+             (Just (strConcat [ha, " = zext ", ffiLlTy d, " ", ca, " to i64"]), strAppend "i64 " ha)
+           else if strEq d "bool" then
+             (Just (strConcat [ha, " = icmp ne i8 ", ca, ", 0"]), strAppend "i1 " ha)
+           else if strEq d "ptr" then
+             (Just (strConcat [ha, " = ptrtoint ptr ", ca, " to i64"]), strAppend "i64 " ha)
+           else if strEq d "f32" then (Nothing, strAppend "float " ca)
+           else if strEq d "f64" then (Nothing, strAppend "double " ca)
+           else (Nothing, strAppend "i64 " ca)
+      convPairs = map convArg (zipIdx argDs)
+  mapM_ (\(mi, _) -> case mi of { Just ins -> emitLn fd ins; Nothing -> return () }) convPairs
+  let hsArgs = map snd convPairs ++ (if isIO then ["i8 0"] else [])
+      hsRetLl =
+        if strEq retD "f32" then "float"
+        else if strEq retD "f64" then "double"
+        else if strEq retD "bool" then "i1"
+        else if strEq retD "void" then "i8"
+        else "i64"
+  emitLn fd (strConcat ["%hr = call ", hsRetLl, " @", hsFn, "(", strJoin ", " hsArgs, ")"])
+  if strEq retD "void" then emitLn fd "ret void"
+  else if strEq retD "i8s" || strEq retD "i8u" || strEq retD "i16s" || strEq retD "i16u" || strEq retD "i32s" || strEq retD "i32u" then do
+    emitLn fd (strConcat ["%cr = trunc i64 %hr to ", llRet])
+    emitLn fd (strConcat ["ret ", llRet, " %cr"])
+  else if strEq retD "bool" then do
+    emitLn fd "%cr = zext i1 %hr to i8"
+    emitLn fd "ret i8 %cr"
+  else if strEq retD "ptr" then do
+    emitLn fd "%cr = inttoptr i64 %hr to ptr"
+    emitLn fd "ret ptr %cr"
+  else emitLn fd (strConcat ["ret ", llRet, " %hr"])
+  hPutStrLn fd "}"
+
 emitLLVMToFile :: Str -> Str -> MProg -> IO ()
 emitLLVMToFile rtDir path prog = do
   fd <- openOut path
@@ -171,18 +293,24 @@ emitLLVMToFile rtDir path prog = do
   hClose fd
 
 emitLLVMToFd :: Str -> Int -> MProg -> IO ()
-emitLLVMToFd rtDir fd (MProg layouts funs mainFn) = do
+emitLLVMToFd rtDir fd (MProg layouts funs mainFn exports) = do
   emitHeader fd
-  when (any (\ly -> case listElement ly of { Just _ -> True; Nothing -> False }) layouts) $
-    readFile (pathJoin rtDir "list.ll") >>= hPutStr fd
-  mapM_ (\(i, ly) -> hPutStrLn fd (emitLayoutDef i ly)) (zipIdx layouts)
+  let (ffiFunDecls, ffiGlobDecls) = collectFfiDecls funs exports
+  mapM_ (hPutStrLn fd) ffiFunDecls
+  mapM_ (hPutStrLn fd) ffiGlobDecls
+  if any (\ly -> case listElement ly of { Just _ -> True; Nothing -> False }) layouts
+    then readFile (pathJoin rtDir "list.ll") >>= hPutStr fd
+    else return ()
+  mapM_ (\(i, ly) -> hPutStrLn fd (emitLayoutDef layouts i ly)) (zipIdx layouts)
   hPutStrLn fd ""
-  let st0 = EmitState layouts MUnit 0 0 smEmpty [] smEmpty [] smEmpty [] False Nothing
+  let st0 = EmitState layouts MUnit 0 0 smEmpty [] smEmpty [] smEmpty [] smEmpty [] False Nothing
   st1 <- emitAllFuns fd funs st0
-  let EmitState _ _ _ _ _ msgList _ strList _ cellList _ _ = st1
-  mapM_ (\(msg, sym) -> hPutStrLn fd (emitBytesDef sym msg)) (reverse msgList)
-  mapM_ (\(s, (sym, _)) -> when (not (strEq sym "@.empty_str")) $ hPutStrLn fd (emitBytesDef sym s)) (reverse strList)
-  mapM_ (\(layIdx, tag, sym) -> hPutStrLn fd (emitConstCellDef layouts layIdx tag sym)) (reverse cellList)
+  let EmitState _ _ _ _ _ msgList _ strList _ strListDefs _ cellList _ _ = st1
+  mapM_ (\(msg, sym) -> hPutStrLn fd (emitBytesDef sym msg)) msgList
+  mapM_ (\(s, (sym, _)) -> if not (strEq sym "@.empty_str") then hPutStrLn fd (emitBytesDef sym s) else return ()) strList
+  mapM_ (\(s, (sym, _)) -> hPutStrLn fd (emitStrListDef sym s)) strListDefs
+  mapM_ (\(_, tag, sym) -> hPutStrLn fd (emitConstCellDef tag sym)) cellList
+  mapM_ (emitForeignExport fd) exports
   hPutStrLn fd ""
   hPutStrLn fd "define i32 @fast_main(i32 %argc, ptr %argv) {"
   hPutStrLn fd "entry:"
@@ -200,6 +328,31 @@ emitHeader fd =
     , "declare void @fast_rt_region_enter(i64)"
     , "declare void @fast_rt_region_exit()"
     , "declare ptr @fast_rt_alloc(i64)"
+    , "@fast_rt_cur_ptr = external global ptr"
+    , "@fast_rt_cur_end = external global ptr"
+    , "define internal ptr @fh_alloc(i64 %size) alwaysinline {"
+    , "  %p = load ptr, ptr @fast_rt_cur_ptr"
+    , "  %end = load ptr, ptr @fast_rt_cur_end"
+    , "  %neg = icmp slt i64 %size, 0"
+    , "  %zero = icmp eq i64 %size, 0"
+    , "  %sz0 = select i1 %zero, i64 8, i64 %size"
+    , "  %sz1 = add i64 %sz0, 7"
+    , "  %req = and i64 %sz1, -8"
+    , "  %pi = ptrtoint ptr %p to i64"
+    , "  %ei = ptrtoint ptr %end to i64"
+    , "  %rem = sub i64 %ei, %pi"
+    , "  %fit = icmp uge i64 %rem, %req"
+    , "  %nonneg = xor i1 %neg, true"
+    , "  %ok = and i1 %nonneg, %fit"
+    , "  br i1 %ok, label %fast, label %slow"
+    , "fast:"
+    , "  %next = getelementptr inbounds i8, ptr %p, i64 %req"
+    , "  store ptr %next, ptr @fast_rt_cur_ptr"
+    , "  ret ptr %p"
+    , "slow:"
+    , "  %r = call ptr @fast_rt_alloc(i64 %size)"
+    , "  ret ptr %r"
+    , "}"
     , "declare void @fast_rt_print_int(i64)"
     , "declare i64 @fast_rt_read_int()"
     , "declare i64 @fast_rt_decimal_bits(i64, ptr, i64)"
@@ -215,12 +368,46 @@ emitHeader fd =
     , "declare i64 @fast_rt_f64_truncate(double)"
     , "declare float @llvm.fabs.f32(float)"
     , "declare double @llvm.fabs.f64(double)"
+    , "declare float @llvm.sqrt.f32(float)"
+    , "declare double @llvm.sqrt.f64(double)"
     , "declare void @fast_rt_put_str(i64, ptr, i64)"
     , "declare void @fast_rt_put_int(i64, i64)"
     , "declare void @fast_rt_put_char(i64, i64)"
     , "declare void @fast_rt_flush()"
     , "declare i64 @fast_rt_open_out(ptr, i64)"
+    , "declare i64 @fast_rt_open_mode(ptr, i64, i64)"
     , "declare void @fast_rt_close(i64)"
+    , "declare void @fast_rt_h_flush(i64)"
+    , "declare i64 @fast_rt_h_get_char(i64)"
+    , "declare i64 @fast_rt_h_lookahead(i64)"
+    , "declare void @fast_rt_h_get_line(ptr, i64)"
+    , "declare void @fast_rt_h_get_contents(ptr, i64)"
+    , "declare i8 @fast_rt_h_is_eof(i64)"
+    , "declare i64 @fast_rt_h_seek(i64, i64, i64)"
+    , "declare i64 @fast_rt_h_tell(i64)"
+    , "declare i64 @fast_rt_h_file_size(i64)"
+    , "declare i8 @fast_rt_h_is_seekable(i64)"
+    , "declare i8 @fast_rt_h_is_open(i64)"
+    , "declare i8 @fast_rt_h_is_readable(i64)"
+    , "declare i8 @fast_rt_h_is_writable(i64)"
+    , "declare void @fast_rt_h_set_buf(i64, i64, i64)"
+    , "declare i64 @fast_rt_h_get_buf(i64)"
+    , "declare i64 @fast_rt_get_errno()"
+    , "declare void @fast_rt_set_errno(i64)"
+    , "declare void @fast_rt_io_try_enter()"
+    , "declare void @fast_rt_io_try_exit()"
+    , "declare i8 @fast_rt_io_has_err()"
+    , "declare void @fast_rt_io_clear_err()"
+    , "declare void @fast_rt_io_raise(i64, i64, ptr, i64, ptr, i64, ptr, i64)"
+    , "declare i64 @fast_rt_io_err_kind()"
+    , "declare i64 @fast_rt_io_err_handle()"
+    , "declare void @fast_rt_io_err_loc(ptr)"
+    , "declare void @fast_rt_io_err_msg(ptr)"
+    , "declare void @fast_rt_io_err_file(ptr)"
+    , "declare void @fast_rt_copy_mem(i64, i64, i64)"
+    , "declare void @fast_rt_move_mem(i64, i64, i64)"
+    , "declare void @fast_rt_fill_mem(i64, i64, i64)"
+    , "declare i64 @fast_rt_cstr_len(i64)"
     , "declare i8 @fast_rt_file_exists(ptr, i64)"
     , "declare void @fast_rt_read_file(ptr, ptr, i64)"
     , "declare i64 @fast_rt_str_at(ptr, i64, i64)"
@@ -248,18 +435,40 @@ emitHeader fd =
     , ""
     ]
 
-emitLayoutDef :: Int -> Layout -> Str
-emitLayoutDef idx ly@(Layout nm cons _) =
-  let allFields = concatMap snd cons
-      elems = case listElement ly of { Just et -> [llTy et, "%fast.list"]; Nothing -> "i64" : map llTy allFields }
-  in strConcat ["%L", showInt idx, " = type { ", strJoin ", " elems, " } ; ", nm]
+emitLayoutDef :: [Layout] -> Int -> Layout -> Str
+emitLayoutDef layouts idx ly@(Layout nm cons _) =
+  case listElement ly of
+    Just et ->
+      strConcat ["%L", showInt idx, " = type { ", llTy et, ", %fast.list } ; ", nm]
+    Nothing ->
+      if not (layoutHasTag ly) then
+        let fs = case cons of { [(_, f)] -> f; _ -> [] }
+            elems = if null fs then ["i8"] else map llTy fs
+        in strConcat ["%L", showInt idx, " = type { ", strJoin ", " elems, " } ; ", nm]
+      else if not (layoutIsUnion ly) then
+        let fs = concatMap snd cons
+            elems = "i64" : map llTy fs
+        in strConcat ["%L", showInt idx, " = type { ", strJoin ", " elems, " } ; ", nm]
+      else
+        let pbytes = layoutSize layouts idx - 8
+            words  = quot (pbytes + 7) 8
+            unionDef = strConcat ["%L", showInt idx, " = type { i64, [", showInt words, " x i64] } ; ", nm]
+            conDefs = map (\(tag, fs) ->
+                            strConcat ["%L", showInt idx, ".c", showInt tag, " = type { ",
+                                       strJoin ", " ("i64" : map llTy fs), " }"])
+                          (layoutPayloadCons ly)
+        in strJoin "\n" (unionDef : conDefs)
 
-emitConstCellDef :: [Layout] -> Int -> Int -> Str -> Str
-emitConstCellDef layouts layIdx tag sym =
-  let Layout _ cons _ = nth layouts layIdx
-      allFields = concatMap snd cons
-      elems = strAppend "i64 " (showInt tag) : map llZeroVal allFields
-  in strConcat [sym, " = private constant %L", showInt layIdx, " { ", strJoin ", " elems, " }"]
+emitConstCellDef :: Int -> Str -> Str
+emitConstCellDef tag sym =
+  strConcat [sym, " = private constant { i64 } { i64 ", showInt tag, " }"]
+
+emitStrListDef :: Str -> Str -> Str
+emitStrListDef sym s =
+  let cps = utf8CodePoints s
+      n = length cps
+  in strConcat [sym, " = private unnamed_addr constant [", showInt n, " x i64] [",
+                strJoin ", " (map (\cp -> strAppend "i64 " (showInt cp)) cps), "]"]
 
 emitBytesDef :: Str -> Str -> Str
 emitBytesDef sym s =
@@ -272,25 +481,40 @@ emitAllFuns fd (f:fs) st = do
   st1 <- emitFun fd f st
   emitAllFuns fd fs st1
 
+maxConcatArity :: [MStmt] -> Int
+maxConcatArity ss0 =
+  let goStmts m []     = m
+      goStmts m (s:ss) = goStmts (go m s) ss
+      go m (SSet _ (RPrim p ops)) | strEq p "fast.listConcatN" = max m (length ops)
+      go m (SIf _ t e)        = goStmts (goStmts m t) e
+      go m (SSwitch _ as d)   = goStmts (foldl (\acc (_, bs) -> goStmts acc bs) m as) d
+      go m (SLoop ss)         = goStmts m ss
+      go m (SRegion _ _ ss)   = goStmts m ss
+      go m _                  = m
+  in goStmts 0 ss0
+
 emitFun :: Int -> MFun -> EmitState -> IO EmitState
 emitFun fd (MFun name params ret _ body) st0 = do
   let st1 = setCurFun ret st0
+      ls  = esLayouts st1
       isScalarRet = isScalarMTy ret
       retStr = if isScalarRet then llTy ret else "void"
-      pStrs  = (if isScalarRet then [] else ["ptr %out"]) ++ map paramArg params
+      pStrs  = (if isScalarRet then [] else ["ptr noalias %out"]) ++ map (paramArg ls) params
+      maxCat = maxConcatArity body
   hPutStrLn fd (strConcat ["define internal ", retStr, " @", name, "(", strJoin ", " pStrs, ") {"])
   emitLbl fd "entry"
-  mapM_ (\p -> case mvSt p of
-                 SParamVal -> emitLn fd (strConcat ["%slot_", sanitizeId (mvName p), " = alloca ", llTy (mvTy p)])
-                 _         -> return ()) params
+  mapM_ (\p -> if passByVal ls (mvTy p) then
+                 emitLn fd (strConcat ["%slot_", sanitizeId (mvName p), " = alloca ", llTy (mvTy p)])
+               else return ()) params
   let locals = collectLocals body
   mapM_ (\v -> emitLn fd (strConcat ["%slot_", sanitizeId (mvName v), " = alloca ", llTy (mvTy v)])) locals
-  mapM_ (\p -> case mvSt p of
-                 SParamVal -> emitLn fd (strConcat ["store ", llTy (mvTy p), " %p_", sanitizeId (mvName p),
-                                                    ", ptr %slot_", sanitizeId (mvName p)])
-                 _         -> return ()) params
+  if maxCat > 0 then emitLn fd (strConcat ["%concat_buf = alloca [", showInt maxCat, " x %fast.list]"]) else return ()
+  mapM_ (\p -> if passByVal ls (mvTy p) then
+                 emitLn fd (strConcat ["store ", llTy (mvTy p), " %p_", sanitizeId (mvName p),
+                                       ", ptr %slot_", sanitizeId (mvName p)])
+               else return ()) params
   st2 <- emitStmts fd body st1
-  when (not (esTerminated st2)) $ emitLn fd "unreachable"
+  if not (esTerminated st2) then emitLn fd "unreachable" else return ()
   hPutStrLn fd "}"
   hPutStrLn fd ""
   return st2
@@ -299,8 +523,35 @@ emitFun fd (MFun name params ret _ body) st0 = do
 -- Statement & Operand Emission
 -- =========================================================================
 
+argUsesLocalSlot :: [Layout] -> Operand -> Bool
+argUsesLocalSlot ls (OVar (MVar _ ty stg)) = not (passByVal ls ty) && isLocalStorage stg
+argUsesLocalSlot _  _ = False
+
+emitTailCall :: Int -> Str -> [Operand] -> EmitState -> IO EmitState
+emitTailCall fd callee ops st = do
+  (argStrs, st1) <- emitCallArgs fd ops st
+  let retTy = esCurRet st1
+      callPfx = if any (argUsesLocalSlot (esLayouts st1)) ops then "call " else "tail call "
+  if isScalarMTy retTy then do
+    let (t, st2) = freshTmp st1
+    emitLn fd (strConcat [t, " = ", callPfx, llTy retTy, " @", callee, "(", strJoin ", " argStrs, ")"])
+    emitLn fd (strConcat ["ret ", llTy retTy, " ", t])
+    return (setTerminated True st2)
+  else do
+    emitLn fd (strConcat [callPfx, "void @", callee, "(", strJoin ", " ("ptr %out" : argStrs), ")"])
+    emitLn fd "ret void"
+    return (setTerminated True st1)
+
 emitStmts :: Int -> [MStmt] -> EmitState -> IO EmitState
 emitStmts _  []     st = return st
+emitStmts fd (SSet dst (RCall callee ops) : SReturn (OVar rv) : _) st
+  | not (esTerminated st) && strEq (mvName dst) (mvName rv) =
+      emitTailCall fd callee ops st
+emitStmts fd (SSet dst (RCon layIdx tag ops) : SReturn (OVar rv) : _) st
+  | not (esTerminated st) && strEq (mvName dst) (mvName rv) && not (isScalarMTy (esCurRet st)) = do
+      st1 <- emitStoreFields fd "%out" layIdx tag ops st
+      emitLn fd "ret void"
+      return (setTerminated True st1)
 emitStmts fd (s:ss) st =
   if esTerminated st then return st
   else do
@@ -316,9 +567,13 @@ loadScalar _  OUnit     st = return ("0", st)
 loadScalar _  (OStr s)  st =
   let ((sym, len), st1) = internStrLit s st
   in return (strConcat ["{ ptr ", sym, ", i64 ", showInt len, " }"], st1)
+loadScalar _  (OStrList _ s) st =
+  if strNull s then return ("zeroinitializer", st)
+  else let ((sym, len), st1) = internStrList s st
+       in return (strConcat ["{ ptr ", sym, ", i64 ", showInt (len * 2), " }"], st1)
 loadScalar fd (OVar v)  st = do
   let (t, st1) = freshTmp st
-  emitLn fd (strConcat [t, " = load ", llTy (mvTy v), ", ptr ", varPtr v])
+  emitLn fd (strConcat [t, " = load ", llTy (mvTy v), ", ptr ", varPtrRef (esLayouts st1) v])
   return (t, st1)
 
 loadStrParts :: Int -> Operand -> EmitState -> IO (Str, Str, EmitState)
@@ -414,7 +669,7 @@ emitStmt fd stmt st =
       else case op of
              OVar v -> do
                let (val, st1) = freshTmp st
-               emitLn fd (strConcat [val, " = load ", llTy retTy, ", ptr ", varPtr v])
+               emitLn fd (strConcat [val, " = load ", llTy retTy, ", ptr ", varPtrRef (esLayouts st1) v])
                emitLn fd (strConcat ["store ", llTy retTy, " ", val, ", ptr %out"])
                emitLn fd "ret void"
                return (setTerminated True st1)
@@ -453,12 +708,11 @@ emitSwitchAlts fd lJoin ((_, l, ss):rs)  allT st = do
 
 emitStoreFields :: Int -> Str -> Int -> Int -> [Operand] -> EmitState -> IO EmitState
 emitStoreFields fd basePtr layIdx tag ops st0 = do
-  let sty = strAppend "%L" (showInt layIdx)
-      (tp, st1) = freshTmp st0
-  emitLn fd (strConcat ["store ", sty, " zeroinitializer, ptr ", basePtr])
-  emitLn fd (strConcat [tp, " = getelementptr inbounds ", sty, ", ptr ", basePtr, ", i32 0, i32 0"])
-  emitLn fd (strConcat ["store i64 ", showInt tag, ", ptr ", tp])
-  emitStoreFieldList fd basePtr layIdx tag sty (zipIdx ops) st1
+  let ls  = esLayouts st0
+      ly  = nth ls layIdx
+      sty = conStructTy ls layIdx tag
+  if layoutHasTag ly then emitLn fd (strConcat ["store i64 ", showInt tag, ", ptr ", basePtr]) else return ()
+  emitStoreFieldList fd basePtr layIdx tag sty (zipIdx ops) st0
 
 emitStoreFieldList :: Int -> Str -> Int -> Int -> Str -> [(Int, Operand)] -> EmitState -> IO EmitState
 emitStoreFieldList _  _       _      _   _   []              st = return st
@@ -479,7 +733,7 @@ emitStoreAnyOp fd ty op targetPtr st =
   else case op of
          OVar v -> do
            let (val, st1) = freshTmp st
-           emitLn fd (strConcat [val, " = load ", llTy ty, ", ptr ", varPtr v])
+           emitLn fd (strConcat [val, " = load ", llTy ty, ", ptr ", varPtrRef (esLayouts st1) v])
            emitLn fd (strConcat ["store ", llTy ty, " ", val, ", ptr ", targetPtr])
            return st1
          _ -> die "internal error: aggregate operand must be variable"
@@ -487,23 +741,30 @@ emitStoreAnyOp fd ty op targetPtr st =
 loadAdtPtr :: Int -> MVar -> EmitState -> IO (Int, Str, EmitState)
 loadAdtPtr fd v st =
   case mvTy v of
-    MData layIdx -> return (layIdx, varPtr v, st)
+    MData layIdx -> return (layIdx, varPtrRef (esLayouts st) v, st)
     MBox  layIdx -> do
       let (p, st1) = freshTmp st
-      emitLn fd (strConcat [p, " = load ptr, ptr ", varPtr v])
+      emitLn fd (strConcat [p, " = load ptr, ptr ", varPtrRef (esLayouts st1) v])
       return (layIdx, p, st1)
     _ -> die "internal error: loadAdtPtr on non-ADT"
 
 emitCallArgs :: Int -> [Operand] -> EmitState -> IO ([Str], EmitState)
 emitCallArgs fd ops0 st0 =
-  let go []       st acc = return (reverse acc, st)
+  let ls = esLayouts st0
+      go []       st acc = return (reverse acc, st)
       go (op:ops) st acc =
-        if isScalarMTy (operandMTy op) then do
-          (val, st1) <- loadScalar fd op st
-          go ops st1 (strConcat [llTy (operandMTy op), " ", val] : acc)
-        else case op of
-               OVar v -> go ops st (strAppend "ptr " (varPtr v) : acc)
-               _      -> die "internal error: non-variable aggregate call argument"
+        let ty = operandMTy op
+        in if isScalarMTy ty then do
+             (val, st1) <- loadScalar fd op st
+             go ops st1 (strConcat [llTy ty, " ", val] : acc)
+           else case op of
+                  OVar v ->
+                    if passByVal ls ty then do
+                      let (val, st1) = freshTmp st
+                      emitLn fd (strConcat [val, " = load ", llTy ty, ", ptr ", varPtrRef ls v])
+                      go ops st1 (strConcat [llTy ty, " ", val] : acc)
+                    else go ops st (strAppend "ptr " (varPtrRef ls v) : acc)
+                  _ -> die "internal error: non-variable aggregate call argument"
   in go ops0 st0 []
 
 -- Let LLVM compute the actual ABI stride, including padding in aggregate elements.
@@ -524,29 +785,31 @@ emitSet fd dst@(MVar _ (MList i) _) (RAlloc _ _ [x, xs]) st = do
   let ty = strAppend "%L" (showInt i)
       (cell, st1) = freshTmp st
       (tailPtr, st2) = freshTmp st1
-  emitLn fd (strConcat [cell, " = call ptr @fast_rt_alloc(i64 ", llvmStride ty, ")"])
+  emitLn fd (strConcat [cell, " = call ptr @fh_alloc(i64 ", llvmStride ty, ")"])
   st3 <- emitStoreAnyOp fd (operandMTy x) x cell st2
   emitLn fd (strConcat [tailPtr, " = getelementptr inbounds ", ty, ", ptr ", cell, ", i32 0, i32 1"])
   st4 <- emitStoreAnyOp fd (operandMTy xs) xs tailPtr st3
   storeInstr fd dst (strConcat ["insertvalue %fast.list zeroinitializer, ptr ", cell, ", 0"]) st4
-emitSet fd dst (RTag op@(OVar (MVar _ (MList _) _))) st = do
+emitSet fd dst (RTag op) st | (case operandMTy op of { MList _ -> True; _ -> False }) = do
   (xs, st1) <- loadScalar fd op st
   let (base, st2) = freshTmp st1
       (nonempty, st3) = freshTmp st2
   emitLn fd (strConcat [base, " = extractvalue %fast.list ", xs, ", 0"])
   emitLn fd (strConcat [nonempty, " = icmp ne ptr ", base, ", null"])
   storeInstr fd dst (strConcat ["zext i1 ", nonempty, " to i64"]) st3
-emitSet fd dst (RField op@(OVar (MVar _ (MList i) _)) _ field) st = do
-  (xs, st1) <- loadScalar fd op st
-  if field == 0 then do
-    let et = llTy (mvTy dst)
-        (slot, st2) = freshTmp st1
-    emitLn fd (strConcat [slot, " = extractvalue %fast.list ", xs, ", 0"])
-    storeInstr fd dst (strConcat ["load ", et, ", ptr ", slot]) st2
-  else
-    let offset = strConcat ["ptrtoint (ptr getelementptr (%L", showInt i, ", ptr null, i32 0, i32 1) to i64)"]
-        stride = llvmStride (llTy (listElemTy st i))
-    in storeInstr fd dst (strConcat ["call %fast.list @fh_list_tail(%fast.list ", xs, ", i64 ", stride, ", i64 ", offset, ")"]) st1
+emitSet fd dst (RField op _ field) st | (case operandMTy op of { MList _ -> True; _ -> False }) =
+  let i = case operandMTy op of { MList k -> k; _ -> 0 }
+  in do
+    (xs, st1) <- loadScalar fd op st
+    if field == 0 then do
+      let et = llTy (mvTy dst)
+          (slot, st2) = freshTmp st1
+      emitLn fd (strConcat [slot, " = extractvalue %fast.list ", xs, ", 0"])
+      storeInstr fd dst (strConcat ["load ", et, ", ptr ", slot]) st2
+    else
+      let offset = strConcat ["ptrtoint (ptr getelementptr (%L", showInt i, ", ptr null, i32 0, i32 1) to i64)"]
+          stride = llvmStride (llTy (listElemTy st i))
+      in storeInstr fd dst (strConcat ["call %fast.list @fh_list_tail(%fast.list ", xs, ", i64 ", stride, ", i64 ", offset, ")"]) st1
 emitSet fd dst rhs st =
   case rhs of
     RAtom op -> emitStoreAnyOp fd (mvTy dst) op (varPtr dst) st
@@ -568,16 +831,13 @@ emitSet fd dst rhs st =
       emitStoreFields fd (varPtr dst) layIdx tag ops st
 
     RAlloc layIdx tag ops -> do
-      let sty = strAppend "%L" (showInt layIdx)
-          (szp,  st1) = freshTmp st
-          (sz,   st2) = freshTmp st1
-          (cell, st3) = freshTmp st2
-      emitLn fd (strConcat [szp, " = getelementptr ", sty, ", ptr null, i32 1"])
-      emitLn fd (strConcat [sz, " = ptrtoint ptr ", szp, " to i64"])
-      emitLn fd (strConcat [cell, " = call ptr @fast_rt_alloc(i64 ", sz, ")"])
-      st4 <- emitStoreFields fd cell layIdx tag ops st3
+      let ls = esLayouts st
+          allocTy = if null ops then "i64" else conStructTy ls layIdx tag
+          (cell, st1) = freshTmp st
+      emitLn fd (strConcat [cell, " = call ptr @fh_alloc(i64 ", llvmStride allocTy, ")"])
+      st2 <- emitStoreFields fd cell layIdx tag ops st1
       emitLn fd (strConcat ["store ptr ", cell, ", ptr ", varPtr dst])
-      return st4
+      return st2
 
     RConstCell layIdx tag -> do
       let (sym, st1) = internConstCell layIdx tag st
@@ -588,21 +848,24 @@ emitSet fd dst rhs st =
       case op of
         OVar v -> do
           (layIdx, basePtr, st1) <- loadAdtPtr fd v st
-          let sty = strAppend "%L" (showInt layIdx)
-              (tp, st2) = freshTmp st1
-              (tv, st3) = freshTmp st2
-          emitLn fd (strConcat [tp, " = getelementptr inbounds ", sty, ", ptr ", basePtr, ", i32 0, i32 0"])
-          emitLn fd (strConcat [tv, " = load i64, ptr ", tp])
-          emitLn fd (strConcat ["store i64 ", tv, ", ptr ", varPtr dst])
-          return st3
+          let ly = nth (esLayouts st1) layIdx
+          if not (layoutHasTag ly) then do
+            emitLn fd (strAppend "store i64 0, ptr " (varPtr dst))
+            return st1
+          else do
+            let (tv, st2) = freshTmp st1
+            emitLn fd (strConcat [tv, " = load i64, ptr ", basePtr])
+            emitLn fd (strConcat ["store i64 ", tv, ", ptr ", varPtr dst])
+            return st2
         _ -> die "internal error: RTag on non-variable"
 
     RField op tag fIdx ->
       case op of
         OVar v -> do
           (layIdx, basePtr, st1) <- loadAdtPtr fd v st
-          let sty  = strAppend "%L" (showInt layIdx)
-              gIdx = fieldGepIdx (esLayouts st1) layIdx tag fIdx
+          let ls   = esLayouts st1
+              sty  = conStructTy ls layIdx tag
+              gIdx = fieldGepIdx ls layIdx tag fIdx
               (fp, st2) = freshTmp st1
               (fv, st3) = freshTmp st2
           emitLn fd (strConcat [fp, " = getelementptr inbounds ", sty, ", ptr ", basePtr, ", i32 0, i32 ", showInt gIdx])
@@ -611,9 +874,78 @@ emitSet fd dst rhs st =
           return st3
         _ -> die "internal error: RField on non-variable"
 
+emitFfiCall :: Int -> MVar -> Str -> Bool -> Str -> [Str] -> [Operand] -> EmitState -> IO EmitState
+emitFfiCall fd dst callee isDyn retD argDs ops st0 = do
+  (fpVal, realOps, stA) <-
+    if isDyn then
+      case ops of
+        (fpOp : rs) -> do
+          (vfp, s1) <- loadScalar fd fpOp st0
+          let (p, s2) = freshTmp s1
+          emitLn fd (strConcat [p, " = inttoptr i64 ", vfp, " to ptr"])
+          return (p, rs, s2)
+        [] -> die "internal error: ffi.dyn missing FunPtr"
+    else return (strAppend "@" callee, ops, st0)
+  let marshalArg (d, op) s = do
+        (v, s1) <- loadScalar fd op s
+        if strEq d "i8s" || strEq d "i8u" || strEq d "i16s" || strEq d "i16u" || strEq d "i32s" || strEq d "i32u" then do
+          let lt = ffiLlTy d
+              (tv, s2) = freshTmp s1
+          emitLn fd (strConcat [tv, " = trunc i64 ", v, " to ", lt])
+          return (strConcat [lt, " ", tv], s2)
+        else if strEq d "bool" then do
+          let (tv, s2) = freshTmp s1
+          emitLn fd (strConcat [tv, " = zext i1 ", v, " to i8"])
+          return (strAppend "i8 " tv, s2)
+        else if strEq d "ptr" then do
+          let (tv, s2) = freshTmp s1
+          emitLn fd (strConcat [tv, " = inttoptr i64 ", v, " to ptr"])
+          return (strAppend "ptr " tv, s2)
+        else if strEq d "f32" then return (strAppend "float " v, s1)
+        else if strEq d "f64" then return (strAppend "double " v, s1)
+        else return (strAppend "i64 " v, s1)
+      marshalAll [] s acc = return (reverse acc, s)
+      marshalAll (x:xs) s acc = do
+        (a, s1) <- marshalArg x s
+        marshalAll xs s1 (a : acc)
+  (cArgs, stB) <- marshalAll (zip argDs realOps) stA []
+  let llRet = ffiLlTy retD
+      callTail = strConcat [fpVal, "(", strJoin ", " cArgs, ")"]
+  if strEq retD "void" then do
+    emitLn fd (strAppend "call void " callTail)
+    emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
+    return stB
+  else do
+    let (rv, stC) = freshTmp stB
+    emitLn fd (strConcat [rv, " = call ", llRet, " ", callTail])
+    if strEq retD "i8s" || strEq retD "i16s" || strEq retD "i32s" then
+      storeInstr fd dst (strConcat ["sext ", llRet, " ", rv, " to i64"]) stC
+    else if strEq retD "i8u" || strEq retD "i16u" || strEq retD "i32u" then
+      storeInstr fd dst (strConcat ["zext ", llRet, " ", rv, " to i64"]) stC
+    else if strEq retD "bool" then
+      storeInstr fd dst (strConcat ["icmp ne i8 ", rv, ", 0"]) stC
+    else if strEq retD "ptr" then
+      storeInstr fd dst (strConcat ["ptrtoint ptr ", rv, " to i64"]) stC
+    else do
+      emitLn fd (strConcat ["store ", llRet, " ", rv, ", ptr ", varPtr dst])
+      return stC
+
 emitPrim :: Int -> MVar -> Str -> [Operand] -> EmitState -> IO EmitState
 emitPrim fd dst p ops st =
-  if strEq p "+" then case ops of { [a, b] -> emitBinArith fd dst "add" a b st; _ -> badPrim p }
+  if strStartsWith "ffi.addr:" p then do
+    let sym = strDrop 9 p
+    storeInstr fd dst (strConcat ["ptrtoint ptr @", sym, " to i64"]) st
+  else if strStartsWith "ffi.call:" p then
+    case splitFfiSep ':' (strDrop 9 p) of
+      [cname, retD, argsD] ->
+        emitFfiCall fd dst cname False retD (if strNull argsD then [] else splitFfiSep ',' argsD) ops st
+      _ -> badPrim p
+  else if strStartsWith "ffi.dyn:" p then
+    case splitFfiSep ':' (strDrop 8 p) of
+      [retD, argsD] ->
+        emitFfiCall fd dst "" True retD (if strNull argsD then [] else splitFfiSep ',' argsD) ops st
+      _ -> badPrim p
+  else if strEq p "+" then case ops of { [a, b] -> emitBinArith fd dst "add" a b st; _ -> badPrim p }
   else if strEq p "-" then case ops of { [a, b] -> emitBinArith fd dst "sub" a b st; _ -> badPrim p }
   else if strEq p "*" then case ops of { [a, b] -> emitBinArith fd dst "mul" a b st; _ -> badPrim p }
   else if strEq p "neg" then
@@ -638,6 +970,48 @@ emitPrim fd dst p ops st =
   else if strEq p "fast.xorI" then case ops of { [a, b] -> emitBinArith fd dst "xor" a b st; _ -> badPrim p }
   else if strEq p "fast.shlI" then case ops of { [a, b] -> emitShift fd dst "shl" a b st; _ -> badPrim p }
   else if strEq p "fast.shrI" then case ops of { [a, b] -> emitShift fd dst "lshr" a b st; _ -> badPrim p }
+  else if strEq p "fast.ashrI" then case ops of { [a, b] -> emitShift fd dst "ashr" a b st; _ -> badPrim p }
+  else if strEq p "fast.uquot" then case ops of { [a, b] -> emitUnsignedDivRem fd dst "udiv" a b st; _ -> badPrim p }
+  else if strEq p "fast.urem"  then case ops of { [a, b] -> emitUnsignedDivRem fd dst "urem" a b st; _ -> badPrim p }
+  else if strEq p "fast.ult"   then case ops of { [a, b] -> emitCmp fd dst "ult" a b st; _ -> badPrim p }
+  else if strEq p "fast.ule"   then case ops of { [a, b] -> emitCmp fd dst "ule" a b st; _ -> badPrim p }
+  else if strEq p "fast.ugt"   then case ops of { [a, b] -> emitCmp fd dst "ugt" a b st; _ -> badPrim p }
+  else if strEq p "fast.uge"   then case ops of { [a, b] -> emitCmp fd dst "uge" a b st; _ -> badPrim p }
+  else if strEq p "fast.intIdentity" then
+    case ops of
+      [a] -> do
+        (va, st1) <- loadScalar fd a st
+        emitLn fd (strConcat ["store i64 ", va, ", ptr ", varPtr dst])
+        return st1
+      _ -> badPrim p
+  else if strEq p "fast.f64.toBits" then
+    case ops of
+      [a] -> do
+        (va, st1) <- loadScalar fd a st
+        storeInstr fd dst (strConcat ["bitcast double ", va, " to i64"]) st1
+      _ -> badPrim p
+  else if strEq p "fast.f64.fromBits" then
+    case ops of
+      [a] -> do
+        (va, st1) <- loadScalar fd a st
+        storeInstr fd dst (strConcat ["bitcast i64 ", va, " to double"]) st1
+      _ -> badPrim p
+  else if strEq p "fast.f32.toBits" then
+    case ops of
+      [a] -> do
+        (va, st1) <- loadScalar fd a st
+        let (b32, st2) = freshTmp st1
+        emitLn fd (strConcat [b32, " = bitcast float ", va, " to i32"])
+        storeInstr fd dst (strConcat ["zext i32 ", b32, " to i64"]) st2
+      _ -> badPrim p
+  else if strEq p "fast.f32.fromBits" then
+    case ops of
+      [a] -> do
+        (va, st1) <- loadScalar fd a st
+        let (b32, st2) = freshTmp st1
+        emitLn fd (strConcat [b32, " = trunc i64 ", va, " to i32"])
+        storeInstr fd dst (strConcat ["bitcast i32 ", b32, " to float"]) st2
+      _ -> badPrim p
   else if strEq p "fast.decimalBits" then
     case ops of
       [width, s] -> do
@@ -672,6 +1046,7 @@ emitFloatPrim fd dst w op ops st =
        (FPCompare predName, [a, b]) -> binary (strAppend "fcmp " predName) a b
        (FPNeg, [a]) -> unary (strConcat ["fneg ", ty, " "]) "" a
        (FPAbs, [a]) -> unary (strConcat ["call ", ty, " @llvm.fabs.", showMTy (MFloat w), "(", ty, " "]) ")" a
+       (FPSqrt, [a]) -> unary (strConcat ["call ", ty, " @llvm.sqrt.", showMTy (MFloat w), "(", ty, " "]) ")" a
        (FPFromInt, [a]) -> unary "sitofp i64 " (strAppend " to " ty) a
        (FPConvert, [a]) ->
          let cast = case w of { F32 -> "fptrunc double "; F64 -> "fpext float " }
@@ -696,16 +1071,92 @@ badPrim :: Str -> a
 badPrim p = die (strAppend "internal error: unsupported primitive in LLVM backend: " p)
 
 emitRtPrim :: Int -> MVar -> Str -> [Operand] -> EmitState -> IO EmitState
-emitRtPrim fd dst p [hint, OVar xs, x] st | strEq p "fast.listSnoc" = do
+emitRtPrim fd dst p [hint, xsOp, x] st | strEq p "fast.listSnoc" = do
   (cap, st1) <- loadScalar fd hint st
-  let (slot, st2) = freshTmp st1
-      stride = llvmStride (llTy (operandMTy x))
-  emitLn fd (strConcat [slot, " = call ptr @fh_list_snoc(ptr ", varPtr dst, ", ptr ", varPtr xs, ", i64 ", stride, ", i64 ", cap, ")"])
-  emitStoreAnyOp fd (operandMTy x) x slot st2
-emitRtPrim fd dst p [OVar xs@(MVar _ (MList i) _)] st | strEq p "fast.listReverse" = do
-  let stride = llvmStride (llTy (listElemTy st i))
-  emitLn fd (strConcat ["call void @fast_rt_list_reverse(ptr ", varPtr dst, ", ptr ", varPtr xs, ", i64 ", stride, ")"])
-  return st
+  let stride = llvmStride (llTy (operandMTy x))
+  case xsOp of
+    OVar xs -> do
+      let (slot, st2) = freshTmp st1
+      emitLn fd (strConcat [slot, " = call ptr @fh_list_snoc(ptr ", varPtr dst, ", ptr ", varPtr xs, ", i64 ", stride, ", i64 ", cap, ")"])
+      emitStoreAnyOp fd (operandMTy x) x slot st2
+    _ -> do
+      (vxs, st2) <- loadScalar fd xsOp st1
+      let (tmp, st3) = freshTmp st2
+          (slot, st4) = freshTmp st3
+      emitLn fd (strConcat [tmp, " = alloca %fast.list"])
+      emitLn fd (strConcat ["store %fast.list ", vxs, ", ptr ", tmp])
+      emitLn fd (strConcat [slot, " = call ptr @fh_list_snoc(ptr ", varPtr dst, ", ptr ", tmp, ", i64 ", stride, ", i64 ", cap, ")"])
+      emitStoreAnyOp fd (operandMTy x) x slot st4
+emitRtPrim fd dst p [xs] st | strEq p "fast.listReverse" =
+  let i = case operandMTy xs of { MList k -> k; _ -> 0 }
+      stride = llvmStride (llTy (listElemTy st i))
+  in do
+    (view, st1) <- loadScalar fd xs st
+    storeInstr fd dst (strConcat ["call %fast.list @fh_list_reverse(%fast.list ", view, ", i64 ", stride, ")"]) st1
+emitRtPrim fd dst p [a, b] st | strEq p "fast.listAppend" =
+  let i = case operandMTy a of { MList k -> k; _ -> 0 }
+      stride = llvmStride (llTy (listElemTy st i))
+  in do
+    (va, st1) <- loadScalar fd a st
+    (vb, st2) <- loadScalar fd b st1
+    storeInstr fd dst (strConcat ["call %fast.list @fh_list_append(%fast.list ", va, ", %fast.list ", vb, ", i64 ", stride, ")"]) st2
+emitRtPrim fd dst p [xss] st | strEq p "fast.listConcat" =
+  let i = case mvTy dst of { MList k -> k; _ -> 0 }
+      stride = llvmStride (llTy (listElemTy st i))
+  in case xss of
+       OVar v -> do
+         emitLn fd (strConcat ["call void @fast_rt_list_concat(ptr ", varPtr dst, ", ptr ", varPtr v, ", i64 ", stride, ")"])
+         return st
+       _ -> badPrim p
+emitRtPrim fd dst p ops st | strEq p "fast.listConcatN" =
+  let i = case mvTy dst of { MList k -> k; _ -> 0 }
+      stride = llvmStride (llTy (listElemTy st i))
+      k = length ops
+      storeParts [] stP = return stP
+      storeParts ((idx, op):rs) stP = do
+        (v, stP1) <- loadScalar fd op stP
+        let (ep, stP2) = freshTmp stP1
+        emitLn fd (strConcat [ep, " = getelementptr inbounds %fast.list, ptr %concat_buf, i64 ", showInt idx])
+        emitLn fd (strConcat ["store %fast.list ", v, ", ptr ", ep])
+        storeParts rs stP2
+  in do
+    st1 <- storeParts (zipIdx ops) st
+    emitLn fd (strConcat ["call void @fast_rt_list_concat_n(ptr ", varPtr dst, ", ptr %concat_buf, i64 ", showInt k, ", i64 ", stride, ")"])
+    return st1
+emitRtPrim fd dst p [xs, off, len] st | strEq p "fast.listSlice" =
+  let i = case operandMTy xs of { MList k -> k; _ -> 0 }
+      stride = llvmStride (llTy (listElemTy st i))
+  in do
+    (vxs, st1) <- loadScalar fd xs st
+    (vo, st2)  <- loadScalar fd off st1
+    (vl, st3)  <- loadScalar fd len st2
+    storeInstr fd dst (strConcat ["call %fast.list @fh_list_slice(%fast.list ", vxs, ", i64 ", vo, ", i64 ", vl, ", i64 ", stride, ")"]) st3
+emitRtPrim fd dst p [n] st | strEq p "fast.listAlloc" =
+  let i = case mvTy dst of { MList k -> k; _ -> 0 }
+      stride = llvmStride (llTy (listElemTy st i))
+  in do
+    (vn, st1) <- loadScalar fd n st
+    storeInstr fd dst (strConcat ["call %fast.list @fh_list_alloc(i64 ", vn, ", i64 ", stride, ")"]) st1
+emitRtPrim fd dst p [xs, idx, x] st | strEq p "fast.listPoke" = do
+  (view, st1) <- loadScalar fd xs st
+  (vi, st2)   <- loadScalar fd idx st1
+  let et = llTy (operandMTy x)
+      (slot, st3) = freshTmp st2
+  emitLn fd (strConcat [slot, " = call ptr @fh_packed_at(%fast.list ", view, ", i64 ", vi, ", i64 ", llvmStride et, ")"])
+  st4 <- emitStoreAnyOp fd (operandMTy x) x slot st3
+  emitLn fd (strConcat ["store %fast.list ", view, ", ptr ", varPtr dst])
+  return st4
+emitRtPrim fd dst p [s] st | strEq p "fast.strToChars" = do
+  (sp, sl, st1) <- loadStrParts fd s st
+  emitLn fd (strConcat ["call void @fast_rt_str_to_chars(ptr ", varPtr dst, ", ptr ", sp, ", i64 ", sl, ")"])
+  return st1
+emitRtPrim fd dst p [xs] st | strEq p "fast.strFromChars" =
+  case xs of
+    OStrList _ s -> emitStoreAnyOp fd MStr (OStr s) (varPtr dst) st
+    OVar v -> do
+      emitLn fd (strConcat ["call void @fast_rt_str_from_chars(ptr ", varPtr dst, ", ptr ", varPtr v, ")"])
+      return st
+    _ -> badPrim p
 emitRtPrim fd dst p [xs, i] st | strEq p "fast.packedAt" = do
   (view, st1) <- loadScalar fd xs st
   (index, st2) <- loadScalar fd i st1
@@ -731,10 +1182,24 @@ emitRtPrim fd dst p ops st =
       [s, idx] -> do
         (sp, sl, st1) <- loadStrParts fd s st
         (vi, st2)     <- loadScalar fd idx st1
-        let (t, st3) = freshTmp st2
-        emitLn fd (strConcat [t, " = call i64 @fast_rt_str_at(ptr ", sp, ", i64 ", sl, ", i64 ", vi, ")"])
-        emitLn fd (strConcat ["store i64 ", t, ", ptr ", varPtr dst])
-        return st3
+        let (oob, st3) = freshTmp st2
+            (lBad, st4) = freshLabel "strat_oob" st3
+            (lOk,  st5) = freshLabel "strat_ok" st4
+            (sym,  st6) = internMsg "strAt: index out of bounds" st5
+            (bp,   st7) = freshTmp st6
+            (bv,   st8) = freshTmp st7
+            (zv,   st9) = freshTmp st8
+        emitLn fd (strConcat [oob, " = icmp uge i64 ", vi, ", ", sl])
+        emitLn fd (strConcat ["br i1 ", oob, ", label %", lBad, ", label %", lOk])
+        emitLbl fd lBad
+        emitLn fd (strConcat ["call void @fast_rt_panic(ptr ", sym, ")"])
+        emitLn fd "unreachable"
+        emitLbl fd lOk
+        emitLn fd (strConcat [bp, " = getelementptr inbounds i8, ptr ", sp, ", i64 ", vi])
+        emitLn fd (strConcat [bv, " = load i8, ptr ", bp])
+        emitLn fd (strConcat [zv, " = zext i8 ", bv, " to i64"])
+        emitLn fd (strConcat ["store i64 ", zv, ", ptr ", varPtr dst])
+        return st9
       _ -> badPrim p
   else if strEq p "fast.strSlice" then
     case ops of
@@ -742,51 +1207,49 @@ emitRtPrim fd dst p ops st =
         (sp, sl, st1) <- loadStrParts fd s st
         (vo, st2)     <- loadScalar fd off st1
         (vl, st3)     <- loadScalar fd len st2
-        emitLn fd (strConcat ["call void @fast_rt_str_slice(ptr ", varPtr dst, ", ptr ", sp, ", i64 ", sl, ", i64 ", vo, ", i64 ", vl, ")"])
-        return st3
+        let (ok1, st4)  = freshTmp st3
+            (rem1, st5) = freshTmp st4
+            (ok2, st6)  = freshTmp st5
+            (ok,  st7)  = freshTmp st6
+            (lBad, st8) = freshLabel "slice_oob" st7
+            (lOk,  st9) = freshLabel "slice_ok" st8
+            (sym, st10) = internMsg "strSlice: bounds out of range" st9
+            (np,  st11) = freshTmp st10
+            (v0,  st12) = freshTmp st11
+            (v1,  st13) = freshTmp st12
+        emitLn fd (strConcat [ok1, " = icmp ule i64 ", vo, ", ", sl])
+        emitLn fd (strConcat [rem1, " = sub i64 ", sl, ", ", vo])
+        emitLn fd (strConcat [ok2, " = icmp ule i64 ", vl, ", ", rem1])
+        emitLn fd (strConcat [ok, " = and i1 ", ok1, ", ", ok2])
+        emitLn fd (strConcat ["br i1 ", ok, ", label %", lOk, ", label %", lBad])
+        emitLbl fd lBad
+        emitLn fd (strConcat ["call void @fast_rt_panic(ptr ", sym, ")"])
+        emitLn fd "unreachable"
+        emitLbl fd lOk
+        emitLn fd (strConcat [np, " = getelementptr inbounds i8, ptr ", sp, ", i64 ", vo])
+        emitLn fd (strConcat [v0, " = insertvalue { ptr, i64 } poison, ptr ", np, ", 0"])
+        emitLn fd (strConcat [v1, " = insertvalue { ptr, i64 } ", v0, ", i64 ", vl, ", 1"])
+        emitLn fd (strConcat ["store { ptr, i64 } ", v1, ", ptr ", varPtr dst])
+        return st13
       _ -> badPrim p
-  else if strEq p "fast.strEq" then
+  else if strEq p "fast.strEq" || strEq p "fast.strCmp" || strEq p "fast.strAppend" then
     case ops of
       [a, b] -> do
         (ap, al, st1) <- loadStrParts fd a st
         (bp, bl, st2) <- loadStrParts fd b st1
-        let (r8, st3) = freshTmp st2
-            (r1, st4) = freshTmp st3
-        emitLn fd (strConcat [r8, " = call i8 @fast_rt_str_eq(ptr ", ap, ", i64 ", al, ", ptr ", bp, ", i64 ", bl, ")"])
-        emitLn fd (strConcat [r1, " = icmp ne i8 ", r8, ", 0"])
-        emitLn fd (strConcat ["store i1 ", r1, ", ptr ", varPtr dst])
-        return st4
+        let args = strConcat ["ptr ", ap, ", i64 ", al, ", ptr ", bp, ", i64 ", bl]
+        if strEq p "fast.strEq" then emitBool8Call fd dst "@fast_rt_str_eq" args st2
+        else if strEq p "fast.strCmp" then storeInstr fd dst (strConcat ["call i64 @fast_rt_str_cmp(", args, ")"]) st2
+        else do
+          emitLn fd (strConcat ["call void @fast_rt_str_append(ptr ", varPtr dst, ", ", args, ")"])
+          return st2
       _ -> badPrim p
-  else if strEq p "fast.strCmp" then
-    case ops of
-      [a, b] -> do
-        (ap, al, st1) <- loadStrParts fd a st
-        (bp, bl, st2) <- loadStrParts fd b st1
-        let (t, st3) = freshTmp st2
-        emitLn fd (strConcat [t, " = call i64 @fast_rt_str_cmp(ptr ", ap, ", i64 ", al, ", ptr ", bp, ", i64 ", bl, ")"])
-        emitLn fd (strConcat ["store i64 ", t, ", ptr ", varPtr dst])
-        return st3
-      _ -> badPrim p
-  else if strEq p "fast.strAppend" then
-    case ops of
-      [a, b] -> do
-        (ap, al, st1) <- loadStrParts fd a st
-        (bp, bl, st2) <- loadStrParts fd b st1
-        emitLn fd (strConcat ["call void @fast_rt_str_append(ptr ", varPtr dst, ", ptr ", ap, ", i64 ", al, ", ptr ", bp, ", i64 ", bl, ")"])
-        return st2
-      _ -> badPrim p
-  else if strEq p "fast.showInt" then
+  else if strEq p "fast.showInt" || strEq p "fast.strAlloc" then
     case ops of
       [n] -> do
         (vn, st1) <- loadScalar fd n st
-        emitLn fd (strConcat ["call void @fast_rt_show_int(ptr ", varPtr dst, ", i64 ", vn, ")"])
-        return st1
-      _ -> badPrim p
-  else if strEq p "fast.strAlloc" then
-    case ops of
-      [n] -> do
-        (vn, st1) <- loadScalar fd n st
-        emitLn fd (strConcat ["call void @fast_rt_str_alloc(ptr ", varPtr dst, ", i64 ", vn, ")"])
+        let fn = if strEq p "fast.showInt" then "@fast_rt_show_int" else "@fast_rt_str_alloc"
+        emitLn fd (strConcat ["call void ", fn, "(ptr ", varPtr dst, ", i64 ", vn, ")"])
         return st1
       _ -> badPrim p
   else if strEq p "fast.strPoke" then
@@ -799,9 +1262,23 @@ emitRtPrim fd dst p ops st =
         emitLn fd (strConcat [sl, " = extractvalue { ptr, i64 } ", sv, ", 1"])
         (vi, st4) <- loadScalar fd idx st3
         (vc, st5) <- loadScalar fd ch st4
-        emitLn fd (strConcat ["call void @fast_rt_str_poke(ptr ", sp, ", i64 ", sl, ", i64 ", vi, ", i64 ", vc, ")"])
+        let (oob, st6)  = freshTmp st5
+            (lBad, st7) = freshLabel "spoke_oob" st6
+            (lOk,  st8) = freshLabel "spoke_ok" st7
+            (sym,  st9) = internMsg "strPoke: index out of bounds" st8
+            (bp,  st10) = freshTmp st9
+            (b8,  st11) = freshTmp st10
+        emitLn fd (strConcat [oob, " = icmp uge i64 ", vi, ", ", sl])
+        emitLn fd (strConcat ["br i1 ", oob, ", label %", lBad, ", label %", lOk])
+        emitLbl fd lBad
+        emitLn fd (strConcat ["call void @fast_rt_panic(ptr ", sym, ")"])
+        emitLn fd "unreachable"
+        emitLbl fd lOk
+        emitLn fd (strConcat [bp, " = getelementptr inbounds i8, ptr ", sp, ", i64 ", vi])
+        emitLn fd (strConcat [b8, " = trunc i64 ", vc, " to i8"])
+        emitLn fd (strConcat ["store i8 ", b8, ", ptr ", bp])
         emitLn fd (strConcat ["store { ptr, i64 } ", sv, ", ptr ", varPtr dst])
-        return st5
+        return st11
       _ -> badPrim p
   else if strEq p "fast.strCopy" then
     case ops of
@@ -819,184 +1296,193 @@ emitRtPrim fd dst p ops st =
       _ -> badPrim p
   else emitIoAndRefPrim fd dst p ops st
 
+emitBool8Call :: Int -> MVar -> Str -> Str -> EmitState -> IO EmitState
+emitBool8Call fd dst fn args st = do
+  let (r8, st1) = freshTmp st
+  emitLn fd (strConcat [r8, " = call i8 ", fn, "(", args, ")"])
+  storeInstr fd dst (strConcat ["icmp ne i8 ", r8, ", 0"]) st1
+
+emitUnitCall :: Int -> MVar -> Str -> Str -> EmitState -> IO EmitState
+emitUnitCall fd dst fn args st = do
+  emitLn fd (strConcat ["call void ", fn, "(", args, ")"])
+  emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
+  return st
+
 emitIoAndRefPrim :: Int -> MVar -> Str -> [Operand] -> EmitState -> IO EmitState
 emitIoAndRefPrim fd dst p ops st =
-  if strEq p "fast.printInt" then
-    case ops of
-      [n, _] -> do
-        (vn, st1) <- loadScalar fd n st
-        emitLn fd (strConcat ["call void @fast_rt_print_int(i64 ", vn, ")"])
-        emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
+  case ops of
+    [_] | strEq p "fast.readInt"      -> storeInstr fd dst "call i64 @fast_rt_read_int()" st
+    [_] | strEq p "fast.argCount"     -> storeInstr fd dst "call i64 @fast_rt_arg_count()" st
+    [_] | strEq p "fast.hostPlatform" -> storeInstr fd dst "call i64 @fast_rt_host_platform()" st
+    [_] | strEq p "fast.procRun"      -> storeInstr fd dst "call i64 @fast_rt_proc_run()" st
+    [_] | strEq p "fast.getErrno"     -> storeInstr fd dst "call i64 @fast_rt_get_errno()" st
+    [_] | strEq p "fast.ioErrKind"    -> storeInstr fd dst "call i64 @fast_rt_io_err_kind()" st
+    [_] | strEq p "fast.ioErrHandle"  -> storeInstr fd dst "call i64 @fast_rt_io_err_handle()" st
+    [_] | strEq p "fast.ioHasErr"     -> emitBool8Call fd dst "@fast_rt_io_has_err" "" st
+    [_] | strEq p "fast.ioZero" || strEq p "fast.zeroVal" -> do
+      emitLn fd (strConcat ["store ", llZeroVal (mvTy dst), ", ptr ", varPtr dst])
+      return st
+    [refOp] | strEq p "fast.refToAddr" -> do
+      (rp, st1) <- loadScalar fd refOp st
+      storeInstr fd dst (strConcat ["ptrtoint ptr ", rp, " to i64"]) st1
+    [addrOp] | strEq p "fast.addrToRef" -> do
+      (va, st1) <- loadScalar fd addrOp st
+      storeInstr fd dst (strConcat ["inttoptr i64 ", va, " to ptr"]) st1
+    [_] | strEq p "fast.ioErrLoc" || strEq p "fast.ioErrMsg" || strEq p "fast.ioErrFile" -> do
+      let fn = if strEq p "fast.ioErrLoc" then "@fast_rt_io_err_loc"
+               else if strEq p "fast.ioErrMsg" then "@fast_rt_io_err_msg"
+               else "@fast_rt_io_err_file"
+      emitLn fd (strConcat ["call void ", fn, "(ptr ", varPtr dst, ")"])
+      return st
+    [_] | strEq p "fast.flush"        -> emitUnitCall fd dst "@fast_rt_flush" "" st
+    [_] | strEq p "fast.procReset"    -> emitUnitCall fd dst "@fast_rt_proc_reset" "" st
+    [_] | strEq p "fast.ioTryEnter"   -> emitUnitCall fd dst "@fast_rt_io_try_enter" "" st
+    [_] | strEq p "fast.ioTryExit"    -> emitUnitCall fd dst "@fast_rt_io_try_exit" "" st
+    [_] | strEq p "fast.ioClearErr"   -> emitUnitCall fd dst "@fast_rt_io_clear_err" "" st
+    [a, _] | strEq p "fast.printInt" || strEq p "fast.close" || strEq p "fast.hFlush" || strEq p "fast.setErrno" -> do
+      (va, st1) <- loadScalar fd a st
+      let fn = if strEq p "fast.printInt" then "@fast_rt_print_int"
+               else if strEq p "fast.close" then "@fast_rt_close"
+               else if strEq p "fast.hFlush" then "@fast_rt_h_flush"
+               else "@fast_rt_set_errno"
+      emitUnitCall fd dst fn (strAppend "i64 " va) st1
+    [a, _] | strEq p "fast.hGetChar" || strEq p "fast.hLookAhead" || strEq p "fast.hTell" ||
+             strEq p "fast.hFileSize" || strEq p "fast.hGetBuf" || strEq p "fast.cstrLen" -> do
+      (va, st1) <- loadScalar fd a st
+      let fn = if strEq p "fast.hGetChar" then "@fast_rt_h_get_char"
+               else if strEq p "fast.hLookAhead" then "@fast_rt_h_lookahead"
+               else if strEq p "fast.hTell" then "@fast_rt_h_tell"
+               else if strEq p "fast.hFileSize" then "@fast_rt_h_file_size"
+               else if strEq p "fast.hGetBuf" then "@fast_rt_h_get_buf"
+               else "@fast_rt_cstr_len"
+      storeInstr fd dst (strConcat ["call i64 ", fn, "(i64 ", va, ")"]) st1
+    [a, _] | strEq p "fast.allocaBytes" -> do
+      (va, st1) <- loadScalar fd a st
+      let (ptr, st2) = freshTmp st1
+      emitLn fd (strConcat [ptr, " = call ptr @fh_alloc(i64 ", va, ")"])
+      storeInstr fd dst (strConcat ["ptrtoint ptr ", ptr, " to i64"]) st2
+    [a, _] | strEq p "fast.hIsEOF" || strEq p "fast.hIsSeekable" || strEq p "fast.hIsOpen" ||
+             strEq p "fast.hIsReadable" || strEq p "fast.hIsWritable" -> do
+      (va, st1) <- loadScalar fd a st
+      let fn = if strEq p "fast.hIsEOF" then "@fast_rt_h_is_eof"
+               else if strEq p "fast.hIsSeekable" then "@fast_rt_h_is_seekable"
+               else if strEq p "fast.hIsOpen" then "@fast_rt_h_is_open"
+               else if strEq p "fast.hIsReadable" then "@fast_rt_h_is_readable"
+               else "@fast_rt_h_is_writable"
+      emitBool8Call fd dst fn (strAppend "i64 " va) st1
+    [a, _] | strEq p "fast.argAt" || strEq p "fast.hGetLine" || strEq p "fast.hGetContents" -> do
+      (va, st1) <- loadScalar fd a st
+      let fn = if strEq p "fast.argAt" then "@fast_rt_arg_at"
+               else if strEq p "fast.hGetLine" then "@fast_rt_h_get_line"
+               else "@fast_rt_h_get_contents"
+      emitLn fd (strConcat ["call void ", fn, "(ptr ", varPtr dst, ", i64 ", va, ")"])
+      return st1
+    [a, _] | strEq p "fast.peekI8" || strEq p "fast.peekI16" || strEq p "fast.peekI32" || strEq p "fast.peekI64" ||
+             strEq p "fast.peekU8" || strEq p "fast.peekU16" || strEq p "fast.peekU32" ||
+             strEq p "fast.peekF32" || strEq p "fast.peekF64" -> do
+      (va, st1) <- loadScalar fd a st
+      let (ptr, st2) = freshTmp st1
+      emitLn fd (strConcat [ptr, " = inttoptr i64 ", va, " to ptr"])
+      if strEq p "fast.peekI64" then storeInstr fd dst (strConcat ["load i64, ptr ", ptr]) st2
+      else if strEq p "fast.peekF32" then storeInstr fd dst (strConcat ["load float, ptr ", ptr]) st2
+      else if strEq p "fast.peekF64" then storeInstr fd dst (strConcat ["load double, ptr ", ptr]) st2
+      else do
+        let (lt, ext) =
+              if strEq p "fast.peekI8"  then ("i8",  "sext")
+              else if strEq p "fast.peekI16" then ("i16", "sext")
+              else if strEq p "fast.peekI32" then ("i32", "sext")
+              else if strEq p "fast.peekU8"  then ("i8",  "zext")
+              else if strEq p "fast.peekU16" then ("i16", "zext")
+              else ("i32", "zext")
+            (lv, st3) = freshTmp st2
+        emitLn fd (strConcat [lv, " = load ", lt, ", ptr ", ptr])
+        storeInstr fd dst (strConcat [ext, " ", lt, " ", lv, " to i64"]) st3
+    [a, v, _] | strEq p "fast.pokeI8" || strEq p "fast.pokeI16" || strEq p "fast.pokeI32" || strEq p "fast.pokeI64" ||
+                strEq p "fast.pokeF32" || strEq p "fast.pokeF64" -> do
+      (va, st1) <- loadScalar fd a st
+      (vv, st2) <- loadScalar fd v st1
+      let (ptr, st3) = freshTmp st2
+      emitLn fd (strConcat [ptr, " = inttoptr i64 ", va, " to ptr"])
+      st4 <-
+        if strEq p "fast.pokeI64" then do
+          emitLn fd (strConcat ["store i64 ", vv, ", ptr ", ptr])
+          return st3
+        else if strEq p "fast.pokeF32" then do
+          emitLn fd (strConcat ["store float ", vv, ", ptr ", ptr])
+          return st3
+        else if strEq p "fast.pokeF64" then do
+          emitLn fd (strConcat ["store double ", vv, ", ptr ", ptr])
+          return st3
+        else do
+          let lt = if strEq p "fast.pokeI8" then "i8" else if strEq p "fast.pokeI16" then "i16" else "i32"
+              (tv, stA) = freshTmp st3
+          emitLn fd (strConcat [tv, " = trunc i64 ", vv, " to ", lt])
+          emitLn fd (strConcat ["store ", lt, " ", tv, ", ptr ", ptr])
+          return stA
+      emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
+      return st4
+    [s, m, _] | strEq p "fast.openMode" -> do
+      (sp, sl, st1) <- loadStrParts fd s st
+      (vm, st2)     <- loadScalar fd m st1
+      storeInstr fd dst (strConcat ["call i64 @fast_rt_open_mode(ptr ", sp, ", i64 ", sl, ", i64 ", vm, ")"]) st2
+    [a, b, c, _] | strEq p "fast.hSeek" || strEq p "fast.hSetBuf" ||
+                   strEq p "fast.copyMem" || strEq p "fast.moveMem" || strEq p "fast.fillMem" -> do
+      (va, st1) <- loadScalar fd a st
+      (vb, st2) <- loadScalar fd b st1
+      (vc, st3) <- loadScalar fd c st2
+      let args = strConcat ["i64 ", va, ", i64 ", vb, ", i64 ", vc]
+      if strEq p "fast.hSeek" then storeInstr fd dst (strConcat ["call i64 @fast_rt_h_seek(", args, ")"]) st3
+      else
+        let fn = if strEq p "fast.hSetBuf" then "@fast_rt_h_set_buf"
+                 else if strEq p "fast.copyMem" then "@fast_rt_copy_mem"
+                 else if strEq p "fast.moveMem" then "@fast_rt_move_mem"
+                 else "@fast_rt_fill_mem"
+        in emitUnitCall fd dst fn args st3
+    [k, h, l, m, f, _] | strEq p "fast.ioRaise" -> do
+      (vk, st1)     <- loadScalar fd k st
+      (vh, st2)     <- loadScalar fd h st1
+      (lp, ll, st3) <- loadStrParts fd l st2
+      (mp, ml, st4) <- loadStrParts fd m st3
+      (fp, fl, st5) <- loadStrParts fd f st4
+      emitUnitCall fd dst "@fast_rt_io_raise"
+        (strConcat ["i64 ", vk, ", i64 ", vh, ", ptr ", lp, ", i64 ", ll, ", ptr ", mp, ", i64 ", ml, ", ptr ", fp, ", i64 ", fl]) st5
+    [s, _] | strEq p "fast.openOut" || strEq p "fast.fileExists" || strEq p "fast.readFile" ||
+             strEq p "fast.envHas" || strEq p "fast.envGet" || strEq p "fast.procArg" -> do
+      (sp, sl, st1) <- loadStrParts fd s st
+      let args = strConcat ["ptr ", sp, ", i64 ", sl]
+      if strEq p "fast.openOut" then storeInstr fd dst (strConcat ["call i64 @fast_rt_open_out(", args, ")"]) st1
+      else if strEq p "fast.fileExists" then emitBool8Call fd dst "@fast_rt_file_exists" args st1
+      else if strEq p "fast.envHas" then emitBool8Call fd dst "@fast_rt_env_has" args st1
+      else if strEq p "fast.procArg" then emitUnitCall fd dst "@fast_rt_proc_arg" args st1
+      else do
+        let fn = if strEq p "fast.readFile" then "@fast_rt_read_file" else "@fast_rt_env_get"
+        emitLn fd (strConcat ["call void ", fn, "(ptr ", varPtr dst, ", ", args, ")"])
         return st1
-      _ -> badPrim p
-  else if strEq p "fast.readInt" then
-    case ops of
-      [_] -> do
-        let (t, st1) = freshTmp st
-        emitLn fd (strAppend t " = call i64 @fast_rt_read_int()")
-        emitLn fd (strConcat ["store i64 ", t, ", ptr ", varPtr dst])
-        return st1
-      _ -> badPrim p
-  else if strEq p "fast.putStr" then
-    case ops of
-      [fh, s, _] -> do
-        (vfd, st1)    <- loadScalar fd fh st
-        (sp, sl, st2) <- loadStrParts fd s st1
-        emitLn fd (strConcat ["call void @fast_rt_put_str(i64 ", vfd, ", ptr ", sp, ", i64 ", sl, ")"])
-        emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
-        return st2
-      _ -> badPrim p
-  else if strEq p "fast.putInt" then
-    case ops of
-      [fh, n, _] -> do
-        (vfd, st1) <- loadScalar fd fh st
-        (vn,  st2) <- loadScalar fd n st1
-        emitLn fd (strConcat ["call void @fast_rt_put_int(i64 ", vfd, ", i64 ", vn, ")"])
-        emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
-        return st2
-      _ -> badPrim p
-  else if strEq p "fast.putChar" then
-    case ops of
-      [fh, c, _] -> do
-        (vfd, st1) <- loadScalar fd fh st
-        (vc,  st2) <- loadScalar fd c st1
-        emitLn fd (strConcat ["call void @fast_rt_put_char(i64 ", vfd, ", i64 ", vc, ")"])
-        emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
-        return st2
-      _ -> badPrim p
-  else if strEq p "fast.flush" then
-    case ops of
-      [_] -> do
-        emitLn fd "call void @fast_rt_flush()"
-        emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
-        return st
-      _ -> badPrim p
-  else if strEq p "fast.openOut" then
-    case ops of
-      [s, _] -> do
-        (sp, sl, st1) <- loadStrParts fd s st
-        let (t, st2) = freshTmp st1
-        emitLn fd (strConcat [t, " = call i64 @fast_rt_open_out(ptr ", sp, ", i64 ", sl, ")"])
-        emitLn fd (strConcat ["store i64 ", t, ", ptr ", varPtr dst])
-        return st2
-      _ -> badPrim p
-  else if strEq p "fast.close" then
-    case ops of
-      [fh, _] -> do
-        (vfd, st1) <- loadScalar fd fh st
-        emitLn fd (strConcat ["call void @fast_rt_close(i64 ", vfd, ")"])
-        emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
-        return st1
-      _ -> badPrim p
-  else if strEq p "fast.fileExists" then
-    case ops of
-      [s, _] -> do
-        (sp, sl, st1) <- loadStrParts fd s st
-        let (r8, st2) = freshTmp st1
-            (r1, st3) = freshTmp st2
-        emitLn fd (strConcat [r8, " = call i8 @fast_rt_file_exists(ptr ", sp, ", i64 ", sl, ")"])
-        emitLn fd (strConcat [r1, " = icmp ne i8 ", r8, ", 0"])
-        emitLn fd (strConcat ["store i1 ", r1, ", ptr ", varPtr dst])
-        return st3
-      _ -> badPrim p
-  else if strEq p "fast.readFile" then
-    case ops of
-      [s, _] -> do
-        (sp, sl, st1) <- loadStrParts fd s st
-        emitLn fd (strConcat ["call void @fast_rt_read_file(ptr ", varPtr dst, ", ptr ", sp, ", i64 ", sl, ")"])
-        return st1
-      _ -> badPrim p
-  else if strEq p "fast.argCount" || strEq p "fast.hostPlatform" then
-    case ops of
-      [_] -> do
-        let (t, st1) = freshTmp st
-        let fn = if strEq p "fast.argCount" then "@fast_rt_arg_count()" else "@fast_rt_host_platform()"
-        emitLn fd (strConcat [t, " = call i64 ", fn])
-        emitLn fd (strConcat ["store i64 ", t, ", ptr ", varPtr dst])
-        return st1
-      _ -> badPrim p
-  else if strEq p "fast.argAt" then
-    case ops of
-      [idx, _] -> do
-        (vi, st1) <- loadScalar fd idx st
-        emitLn fd (strConcat ["call void @fast_rt_arg_at(ptr ", varPtr dst, ", i64 ", vi, ")"])
-        return st1
-      _ -> badPrim p
-  else if strEq p "fast.envHas" then
-    case ops of
-      [s, _] -> do
-        (sp, sl, st1) <- loadStrParts fd s st
-        let (r8, st2) = freshTmp st1
-            (r1, st3) = freshTmp st2
-        emitLn fd (strConcat [r8, " = call i8 @fast_rt_env_has(ptr ", sp, ", i64 ", sl, ")"])
-        emitLn fd (strConcat [r1, " = icmp ne i8 ", r8, ", 0"])
-        emitLn fd (strConcat ["store i1 ", r1, ", ptr ", varPtr dst])
-        return st3
-      _ -> badPrim p
-  else if strEq p "fast.envGet" then
-    case ops of
-      [s, _] -> do
-        (sp, sl, st1) <- loadStrParts fd s st
-        emitLn fd (strConcat ["call void @fast_rt_env_get(ptr ", varPtr dst, ", ptr ", sp, ", i64 ", sl, ")"])
-        return st1
-      _ -> badPrim p
-  else if strEq p "fast.procReset" then
-    case ops of
-      [_] -> do
-        emitLn fd "call void @fast_rt_proc_reset()"
-        emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
-        return st
-      _ -> badPrim p
-  else if strEq p "fast.procArg" then
-    case ops of
-      [s, _] -> do
-        (sp, sl, st1) <- loadStrParts fd s st
-        emitLn fd (strConcat ["call void @fast_rt_proc_arg(ptr ", sp, ", i64 ", sl, ")"])
-        emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
-        return st1
-      _ -> badPrim p
-  else if strEq p "fast.procRun" then
-    case ops of
-      [_] -> do
-        let (t, st1) = freshTmp st
-        emitLn fd (strAppend t " = call i64 @fast_rt_proc_run()")
-        emitLn fd (strConcat ["store i64 ", t, ", ptr ", varPtr dst])
-        return st1
-      _ -> badPrim p
-  else if strEq p "fast.newRef" then
-    case ops of
-      [valOp, _] -> do
-        let elemTy = operandMTy valOp
-            etStr  = llTy elemTy
-            (szp, st1) = freshTmp st
-            (sz,  st2) = freshTmp st1
-            (ptr, st3) = freshTmp st2
-        emitLn fd (strConcat [szp, " = getelementptr ", etStr, ", ptr null, i32 1"])
-        emitLn fd (strConcat [sz, " = ptrtoint ptr ", szp, " to i64"])
-        emitLn fd (strConcat [ptr, " = call ptr @fast_rt_alloc(i64 ", sz, ")"])
-        st4 <- emitStoreAnyOp fd elemTy valOp ptr st3
-        emitLn fd (strConcat ["store ptr ", ptr, ", ptr ", varPtr dst])
-        return st4
-      _ -> badPrim p
-  else if strEq p "fast.readRef" then
-    case ops of
-      [refOp, _] -> do
-        (rp, st1) <- loadScalar fd refOp st
-        let elemTy = mvTy dst
-            (val, st2) = freshTmp st1
-        emitLn fd (strConcat [val, " = load ", llTy elemTy, ", ptr ", rp])
-        emitLn fd (strConcat ["store ", llTy elemTy, " ", val, ", ptr ", varPtr dst])
-        return st2
-      _ -> badPrim p
-  else if strEq p "fast.writeRef" then
-    case ops of
-      [refOp, valOp, _] -> do
-        (rp, st1) <- loadScalar fd refOp st
-        st2 <- emitStoreAnyOp fd (operandMTy valOp) valOp rp st1
-        emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
-        return st2
-      _ -> badPrim p
-  else badPrim p
+    [fh, s, _] | strEq p "fast.putStr" -> do
+      (vfd, st1)    <- loadScalar fd fh st
+      (sp, sl, st2) <- loadStrParts fd s st1
+      emitUnitCall fd dst "@fast_rt_put_str" (strConcat ["i64 ", vfd, ", ptr ", sp, ", i64 ", sl]) st2
+    [fh, v, _] | strEq p "fast.putInt" || strEq p "fast.putChar" -> do
+      (vfd, st1) <- loadScalar fd fh st
+      (vv,  st2) <- loadScalar fd v st1
+      let fn = if strEq p "fast.putInt" then "@fast_rt_put_int" else "@fast_rt_put_char"
+      emitUnitCall fd dst fn (strConcat ["i64 ", vfd, ", i64 ", vv]) st2
+    [valOp, _] | strEq p "fast.newRef" -> do
+      let elemTy = operandMTy valOp
+          (ptr, st1) = freshTmp st
+      emitLn fd (strConcat [ptr, " = call ptr @fh_alloc(i64 ", llvmStride (llTy elemTy), ")"])
+      st2 <- emitStoreAnyOp fd elemTy valOp ptr st1
+      emitLn fd (strConcat ["store ptr ", ptr, ", ptr ", varPtr dst])
+      return st2
+    [refOp, _] | strEq p "fast.readRef" -> do
+      (rp, st1) <- loadScalar fd refOp st
+      storeInstr fd dst (strConcat ["load ", llTy (mvTy dst), ", ptr ", rp]) st1
+    [refOp, valOp, _] | strEq p "fast.writeRef" -> do
+      (rp, st1) <- loadScalar fd refOp st
+      st2 <- emitStoreAnyOp fd (operandMTy valOp) valOp rp st1
+      emitLn fd (strAppend "store i8 0, ptr " (varPtr dst))
+      return st2
+    _ -> badPrim p
 
 emitBinArith :: Int -> MVar -> Str -> Operand -> Operand -> EmitState -> IO EmitState
 emitBinArith fd dst op a b st = do
@@ -1026,6 +1512,25 @@ emitCmp fd dst predName a b st = do
   emitLn fd (strConcat [t, " = icmp ", predName, " i64 ", va, ", ", vb])
   emitLn fd (strConcat ["store i1 ", t, ", ptr ", varPtr dst])
   return st3
+
+emitUnsignedDivRem :: Int -> MVar -> Str -> Operand -> Operand -> EmitState -> IO EmitState
+emitUnsignedDivRem fd dst op a b st = do
+  (va, st1) <- loadScalar fd a st
+  (vb, st2) <- loadScalar fd b st1
+  let (isZero, st3) = freshTmp st2
+      (lDz,    st4) = freshLabel "udiv_dz" st3
+      (lOk,    st5) = freshLabel "udiv_ok" st4
+      (msgDz,  st6) = internMsg "divide by zero" st5
+      (q,      st7) = freshTmp st6
+  emitLn fd (strConcat [isZero, " = icmp eq i64 ", vb, ", 0"])
+  emitLn fd (strConcat ["br i1 ", isZero, ", label %", lDz, ", label %", lOk])
+  emitLbl fd lDz
+  emitLn fd (strConcat ["call void @fast_rt_panic(ptr ", msgDz, ")"])
+  emitLn fd "unreachable"
+  emitLbl fd lOk
+  emitLn fd (strConcat [q, " = ", op, " i64 ", va, ", ", vb])
+  emitLn fd (strConcat ["store i64 ", q, ", ptr ", varPtr dst])
+  return st7
 
 emitQuot :: Int -> MVar -> Operand -> Operand -> EmitState -> IO EmitState
 emitQuot fd dst a b st = do

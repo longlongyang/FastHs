@@ -10,12 +10,12 @@ FastHs is a **strict (call-by-value), no-general-heap-allocation, no-tracing-GC*
 
 ### Primitive Types & Literals
 
-- `Int`: 64-bit signed two's-complement integer; decimal and `0x...` hex literals. `quot`/`rem` trap deterministically on division by zero or `INT64_MIN `quot` (-1)`.
-- `Float` and `Double` use IEEE 754 binary32 and binary64 respectively and accept decimal fractions and scientific notation.
+- `Int`: 64-bit signed two's-complement integer; decimal, `0b...` binary, `0o...` octal, and `0x...` hex literals (including arbitrary-precision integer literals for `Integer` and compile-time scalar folding for fixed-width/floating types), with optional `_` numeric underscores (`1_000_000`, `0b1010_0101`). `quot`/`rem` trap deterministically on division by zero or `INT64_MIN `quot` (-1)`. Fixed-width signed (`Int8`..`Int64`) and unsigned (`Word`, `Word8`..`Word64`) types live in `Data.Int` and `Data.Word`; region-allocated arbitrary-precision `Integer` and `Ratio`/`Rational` live in `FastPrelude`, `Data.Integer`, and `Data.Ratio`.
+- `Float` and `Double` use IEEE 754 binary32 and binary64 respectively and accept decimal fractions, underscores, and scientific notation.
 - `Bool`: `False`, `True`; `&&` and `||` short-circuit.
-- `Char`: type synonym `type Char = Int`; character literals (`'a'`, `'\n'`, `'\\'`, `'\x41'`, etc.) map directly to integer codes in the lexer.
-- `Str`: immutable bounds-checked byte slice `{ ptr, i64 }`; string literals live in read-only static storage.
-- Unit & tuples: `()` and arbitrary-arity tuples `(a, b, ...)` (unboxed stack/register value types).
+- `Char`: distinct built-in Unicode scalar character type (represented unboxed as a 64-bit scalar at runtime, with `Eq`, `Ord`, `Enum`, `Bounded`, `Show`, `Read`, `ord`, and `chr`); supports full UTF-8 source files, Unicode identifiers and operators (`α`, `⊕`), Literate Haskell `.lhs` files (both Bird-track `>` and LaTeX `\begin{code}`/`\end{code}` blocks), and full Haskell 2010 escapes (`'a'`, `'\n'`, `'\\'`, `'\x41'`, `'\o101'`, `'\^A'`, `'\NUL'`..`'\DEL'`, decimal escapes).
+- `Str`: immutable bounds-checked UTF-8 byte slice `{ ptr, i64 }`; string literals live in read-only static storage.
+- Unit & tuples: `()` and arbitrary-arity tuples `(a, b, ...)` (unboxed stack/register value types), with tuple sections `(1,)`, `(,2)`, `(1,,3)`.
 
 ### Floating point and numeric inference
 
@@ -29,19 +29,20 @@ main = do
   printFloat  ((16777216.0 + 1) - 16777216.0) -- 0.0
 ```
 
-- `Num` provides `+`, `-`, `*`, `negate`, `abs`, and `fromInteger`. `Fractional` provides `/` and `fromDecimal`. Top-level functions can retain numeric constraints. When a concrete type is needed, an unresolved fractional operation or fractional literal defaults to `Double`, and integer-only arithmetic defaults to `Int`. A type annotation or a call such as `printFloat` selects the precision.
-- Literals with a decimal point or exponent, such as `3.14`, `-0.0`, `1e5`, and `2.5E-3`, round directly to the target precision, with ties to even. Digits are required on both sides of a decimal point and after an exponent's optional sign. Integer literals use `fromInteger :: Int -> a`. For floating-point constants outside the signed 64-bit integer range, use a decimal point or exponent.
+- Complete Haskell 2010 numeric hierarchy: `Num` (`+`, `-`, `*`, `negate`, `abs`, `signum`, `fromInteger :: Integer -> a`), `Real` (`toRational`), `Integral` (`quot`, `rem`, `div`, `mod`, `quotRem`, `divMod`, `toInteger`, `toInt`, plus `fromIntegral`, `even`, `odd`, `gcd`, `lcm`, `^`, `^^`), `Fractional` (`/`, `recip`, `fromRational`, `fromDecimal`), `RealFrac` (`properFraction`, `truncate`, `floor`, `ceiling`, `round` with ties-to-even, `realToFrac`), `Floating` (`pi`, hardware `@llvm.sqrt`, plus pure IEEE-754 `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `**`, `logBase` with zero `libm` dependency), and `RealFloat` (`floatRadix`, `floatDigits`, `floatRange`, `decodeFloat`, `encodeFloat`, `exponent`, `significand`, `scaleFloat`, `isNaN`, `isInfinite`, `isDenormalized`, `isNegativeZero`, `isIEEE`, `atan2`).
+- Supports Haskell 2010 `default (T1, ...)` and `default ()` declarations per module (defaulting to `(Int, Double)` when omitted). Top-level functions can retain numeric constraints; scalar integer literals and `fromIntegral`/`realToFrac` on fixed-width/floating/C scalar types fold at compile time with zero allocation.
+- Literals with a decimal point or exponent, such as `3.14`, `-0.0`, `1e5`, and `2.5E-3`, round directly to the target precision, with ties to even. Digits are required on both sides of a decimal point and after an exponent's optional sign. Arbitrary-precision integer literals work directly for `Integer` and fold to wrapped/rounded constants for fixed-width and floating types.
 - Floating-point arithmetic preserves signed zero and supports subnormals, infinities, and NaN. With a NaN operand, `/=` is true and `==` and all four ordering comparisons are false. Numeric literal patterns match using `==`.
 - `floatToDouble` and `doubleToFloat` convert between precisions. `truncateFloat` and `truncateDouble` round toward zero to produce an `Int` and trap for non-finite or out-of-range values.
 - `readFloat` and `readDouble` read whitespace-delimited values from standard input. `printFloat` and `printDouble` write round-trippable decimal text followed by a newline. `showFloat` and `showDouble` return a `Str` and require an active region. [Complete example](../tests/ok/float.hs)
 
-### Algebraic Data Types & Recursive Boxing
+### Algebraic Data Types, Records & Recursive Boxing
 
-- Supports `data`, `newtype`, and `type` synonyms with parametric polymorphism.
+- Supports `data` (including empty data declarations `data Void`, empty `case x of {}`, and Haskell 2010 datatype contexts `data Eq a => EqBox a = EqBox a`), `newtype` (including datatype contexts), and `type` synonyms with parametric and higher-kinded polymorphism (`data Compose f g a = Compose (f (g a))`), **Haskell 2010 record syntax** (`data P = P { px, py :: Int }`, field selectors, construction, polymorphic/type-changing record updates, record patterns, `NamedFieldPuns`, `RecordWildCards` `..`, `newtype` records, and `deriving (Show, Read)` record formatting/parsing) and **infix data constructors** (`Expr :+: Expr`, ``a `Con` b``). Omitted fields in record construction are rejected at compile time (matching strict evaluation).
 - Boxedness is computed automatically via strongly connected components (SCCs) of `data` type dependencies:
   - **Non-recursive ADTs** (e.g., `Maybe a`, `Either a b`, `Ordering`, tuples): unboxed stack/register value types (`MData`), freely constructed and returned outside regions.
   - User-defined recursive ADTs such as `StrMap`, `IntMap` and syntax trees use `MBox`. Nullary constructors share static constant cells. Constructors with fields allocate in the current region.
-- Lists support `[]`, `(:)`, and `[e1, e2, ...]`. Finite ranges `[a..b]` and `[a,b..c]` use the element's `Enum` instance and work with integers and user-defined enumerations.
+- Lists support `[]`, `(:)`, `[e1, e2, ...]`, finite ranges `[a..b]` and `[a,b..c]` (using `Enum`), and **list comprehensions** `[e | p <- xs, let y = ..., cond]` (multi-generator, refutable pattern filtering, built into persistent region arrays via `foldl`/`snoc`).
 
 ### List storage and append
 
@@ -58,12 +59,12 @@ When a sequential append fills capacity, it allocates a block twice as large, co
 
 ### Functions, Higher-Order Functions & Closure Elimination
 
-- Top-level functions support multiple equations, guards (`| cond = rhs`), `where` clauses, fixity declarations (`infix`/`infixl`/`infixr`), and SCC-based Hindley-Milner top-level type inference (top-level signatures may be omitted and are automatically generalized).
+- Top-level declarations support multiple equations, **top-level pattern bindings** (`(a, b) = (1, 2)`), **pattern guards** (`| p <- e, let d, cond = rhs` in both equations and `case` alternatives), `where` clauses, top-level and local fixity declarations (`infix`/`infixl`/`infixr`), **polymorphic and constrained local `let`/`where` bindings** (both inferred with H2010 Monomorphism Restriction and explicitly signed with rigid type-variable checking), pattern variable linearity checking, and SCC-based Hindley-Milner top-level type inference (top-level signatures may be omitted and are automatically generalized).
 - Supports statically specialized higher-order functions, capturing local lambdas (`\x -> ...`), and local recursive functions (`let`/`where`).
 - All closures are eliminated at compile time by `Spec`: captured variables become ordinary parameters with zero heap closures. Ordinary calls and recursion are supported without forcing full inlining; self-tail-recursive functions with scalar parameters lower to MIR loops (`SLoop`/`SContinue`).
-- Supports expression/pattern type annotations `(e :: T)`, operator sections `(1 +)`, `(+ 1)`, `do` notation, `if/then/else`, `case ... of`, as-patterns `xs@(y:ys)`, and numeric literal patterns.
+- Supports expression/pattern type annotations `(e :: T)`, visible type applications (`read @Int`, `Left @_ @Int`), operator sections `(1 +)`, `(+ 1)`, tuple sections `(1,)`, `(,2)`, `LambdaCase` (`\case`), `MultiWayIf` (`if | ... -> ...`), generic `do` notation over any `Monad` (including refutable-pattern `fail`), `if/then/else`, `case ... of`, as-patterns `xs@(y:ys)`, and numeric, character, and string literal patterns. Pass `-Wall` for compile-time pattern exhaustiveness and redundancy warnings.
 
-### Single-parameter type classes
+### Type classes, higher-kinded types & Monads
 
 ```haskell
 class Score a where
@@ -84,17 +85,18 @@ main = printInt (twice (Just 21))
 
 This program prints `42`. Starting from `main`, the compiler specializes `twice` for `Maybe Int` and `score` for both `Maybe Int` and `Int`. Repeated calls share generated functions. Instance selection takes place at compile time and the program calls the selected methods directly.
 
-- A class parameter ranges over first-order types. Methods can have defaults and their result type can select the instance. Superclasses, multiple constraints such as `(Score a, Score b) => ...`, and inferred top-level constraints are supported.
-- Instance heads must be fully applied types such as `Int`, `[a]` or `Maybe a`. Each constraint in an instance context applies to a variable in its head. A type synonym shares the instances of its expanded type.
+- Supports **single- and multi-parameter type classes**, **functional dependencies (`| a -> b`)**, **type equality constraints (`a ~ b`)**, **higher-kinded type variables and constructors** with full compile-time kind inference and checking (`kind mismatch` diagnostics), **flexible contexts and flexible instances** (with depth-bounded context reduction), default methods, return-type dispatch, superclasses, and inferred top-level constraints.
+- Supports **Rank-2 CPS function-wrapping `newtype`s** (`newtype ParsecT s u m a = ParsecT { unParser :: forall b . ... -> m b }`), built-in **CPP preprocessing** (`#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif`/`#define`/`#undef`/`#include`/`MIN_VERSION_base` + `-DNAME[=VAL]`), **overloaded string literals** (`IsString` defaulting to zero-allocation `Str` or `[Char]` as required), and `deriving (Typeable, Data)` marker instances.
+- `FastPrelude` and standard `Prelude` provide the modern `base-4.13` hierarchy: `Semigroup` -> `Monoid`, `Functor` -> `Applicative` -> `Alternative`/`Monad`/`MonadFail`/`MonadPlus`, `Foldable`, `Traversable`, standard `Show` (`ShowS`/`showsPrec`/`showList`), and `Read` (`ReadS`/`readsPrec`/`ReadPrec`/`lexP`). Generic `do` notation works on any `Monad` (including nominal function-wrapping newtypes such as `StateT`, `ReaderT`, and `ParsecT` with zero heap closures), and refutable `<-` bindings desugar through `MonadFail.fail`.
 - The compiler type-checks all implementations and emits LLVM definitions only for reachable methods. An empty import such as `import M ()` brings the module's instances into the program.
-- A call with no matching instance produces `no instance for`. If two instance heads for the same class can match the same type, the compiler reports `overlapping instances for`. [Missing instance example](../tests/err/class.hs) · [Overlapping instances example](../tests/err/class_overlap.hs)
+- A call with no matching instance produces `no instance for`. If two instance heads for the same class can match the same type, the compiler reports `overlapping instances for`. [HKT & Monad example](../tests/ok/hkt_monad.hs) · [Missing instance example](../tests/err/class.hs) · [Overlapping instances example](../tests/err/class_overlap.hs)
 
 ### Deriving instances
 
 ```haskell
-data Color = Red | Green | Blue deriving (Eq, Ord, Show, Enum, Bounded)
-data Tree a = Leaf a | Branch (Tree a) (Tree a) deriving (Eq, Show)
-newtype Age = Age Int deriving Show
+data Color = Red | Green | Blue deriving (Eq, Ord, Show, Read, Enum, Bounded)
+data Tree a = Leaf a | Branch (Tree a) (Tree a) deriving (Eq, Show, Read)
+newtype Age = Age Int deriving (Eq, Show, Read)
 
 main = withRegion 4096 $ do
   putStrLn (show [Green..maxBound])          -- [Green,Blue]
@@ -108,13 +110,15 @@ A type needs at least one constructor for stock deriving. Write `deriving Eq` fo
 |---|---|
 | `Eq` | Compare constructors, then fields from left to right, stopping at the first difference. |
 | `Ord` | Order constructors by declaration order. Within a constructor, compare fields lexicographically with `compare`. The type needs an `Eq` instance. |
-| `Show` | `show` returns a `Str` containing the constructor name. Nested applications and negative numeric fields receive parentheses where needed. String concatenation requires an active region. |
+| `Show` | `show` / `showPrec` / `showsPrec` format constructors, records, infix constructors, and tuples with parenthesization as needed. String concatenation requires an active region. |
+| `Read` | `readsPrec` / `read` / `readMaybe` parse constructors, records, infix constructors, tuples, and arbitrarily nested parentheses with zero closures stored in data. |
 | `Enum` | All constructors must be nullary. `fromEnum` numbers them from zero and `toEnum` traps on an out-of-range index. The instance also provides `succ`, `pred`, and finite ranges. |
 | `Bounded` | Use the first and last constructors of an enumeration. For a single constructor with fields, build each bound using the corresponding bound of each field. |
+| `Ix` | Supported for enumerations and single-constructor product types (`range`, `index`, `inRange`, `rangeSize` per H2010 Ch. 11 & 19.2). |
 
-The compiler infers the context from field instances and superclasses. The example needs only `Eq a` for `Eq (Tree a)`. Phantom parameters can stay unconstrained, and mutually recursive types can derive instances together. Missing field instances and overlaps with handwritten instances are reported at the declaration. Only reachable methods generate specialized code. [Complete example](../tests/ok/deriving.hs)
+The compiler infers the context from field instances and superclasses. The example needs only `Eq a` for `Eq (Tree a)`. Phantom parameters can stay unconstrained, and mutually recursive types can derive instances together. Missing field instances and overlaps with handwritten instances are reported at the declaration. Only reachable methods generate specialized code. [Complete example](../tests/ok/deriving.hs) · [Read & numeric example](../tests/ok/numeric_read.hs)
 
-A `newtype` with a nonempty deriving clause has its own type and instances and uses its field's representation at runtime. In the example, `show (Age 7)` yields `Age 7`. A `newtype` with an omitted or empty deriving clause retains the existing behavior of sharing instances with its representation. Other classes can be implemented with a handwritten `instance`.
+All `newtype` declarations are **uniformly nominal** during typechecking and instance selection (including function-wrapping newtypes such as `IO`, `State`, and `Reader`), while erasing to their underlying field representation at zero runtime cost during specialization.
 
 ### Explicit Regions (`withRegion`) & Mutable Cells (`Ref a`)
 
@@ -125,41 +129,45 @@ A `newtype` with a nonempty deriving clause has its own type and instances and u
   - Local variables defined inside a region go out of scope upon exiting the region.
 - `Ref a`: region-allocated mutable reference (`newRef` / `readRef` / `writeRef`); element type `a` must be region-free (enforced by static rule R10), preventing dangling pointers.
 
-### Modules & `FastPrelude`
+### Modules, Foreign Function Interface (FFI), & Standard Library (31/31 Haskell 2010 Modules)
 
-- Every module implicitly imports `FastPrelude` unless it declares `import qualified Prelude()`.
-- There is no standard Haskell `Prelude`; any other `import Prelude` is a compile error.
+- Supports Haskell 2010 module export lists (`module M (x, T, T(..), T(C, f), module N) where`), **mutually recursive (cyclic) module imports**, explicit import lists (`import M (...)`), `hiding` lists (`import M hiding (...)`), `qualified` imports, `as` aliases, and Literate Haskell (`.lhs`) modules.
+- Every module implicitly imports `FastPrelude` unless it declares `import qualified Prelude()`, explicitly imports `Prelude`, or explicitly imports `FastPrelude`.
+- Supports **Haskell 2010 FFI (Ch. 8)**: `foreign import ccall` (static C functions, `&symbol` global/function addresses, and `"dynamic"` `FunPtr` calls), `foreign export ccall` (C-callable Haskell exports), CLI linking of `.c`/`.o`/`.a`/`.so`/`.dylib` files and `-l`/`-L`/`-Wl,` flags, and all 14 `Foreign.*` modules backed by FastHs regions with zero `malloc` and zero GC.
+- `lib/Prelude.hs` and `lib/` provide **all 31/31 Haskell 2010 Standard Library modules** (`Control.Monad`, `Data.Array`, `Data.Bits`, `Data.Char`, `Data.Complex`, `Data.Int`, `Data.Ix`, `Data.List`, `Data.Maybe`, `Data.Ratio`, `Data.Word`, `Foreign`, `Foreign.C`, `Foreign.C.{Error,String,Types}`, `Foreign.ForeignPtr`, `Foreign.Marshal`, `Foreign.Marshal.{Alloc,Array,Error,Utils}`, `Foreign.Ptr`, `Foreign.StablePtr`, `Foreign.Storable`, `Numeric`, `Prelude`, `System.Environment`, `System.Exit`, `System.IO`, `System.IO.Error`) plus modern `base-4.13`/`mtl` compatibility modules, enabling direct compilation of real Hackage libraries (`dlist`, `filepath`, `transformers`, `parsec`).
 
-## 2. Explicitly Rejected Features & Error Messages
+## 2. Explicitly Rejected Features & Strict / No-GC Boundary
 
-The following features are rejected during lexing, parsing, desugaring, specialization, or MIR checking (at both `-O0` and `-O2`):
+FastHs implements **100% of Strict Haskell 2010**. Only lazy/GC-only constructs or features violating static no-allocation and region-safety invariants are rejected during lexing, parsing, desugaring, specialization, or MIR checking (at both `-O0` and `-O2`):
 
 | Unsupported Feature | Error Message (substring) | Test |
 |---|---|---|
-| Record syntax (`data P = P { x :: Int }`, construction/update/pattern) | `record syntax is not supported` | `tests/err/record.hs` |
-| List comprehensions (`[x | x <- xs]`) | `list comprehensions are not supported` | `tests/err/list_comprehension.hs` |
 | Infinite list ranges (`[1..]`, `[1,2..]`) | `infinite list ranges are not supported` | Parser |
+| Irrefutable lazy patterns (`~pat`) | `irrefutable patterns` / parser | Parser |
 | Deriving `Enum` for constructors with fields | `deriving Enum requires constructors with no fields` | `tests/err/derive_enum.hs` |
-| `foreign` / `default` declarations | `foreign declarations are not supported` / `default declarations are not supported` | Parser |
-| Lazy patterns (`~p`) / string literal patterns | `irrefutable patterns (~) are not supported` / `string literal patterns are not supported` | Parser |
-| Top-level pattern bindings / polymorphic locals | `top-level pattern bindings are not supported` / `type inference failed (polymorphic local bindings are not supported; move them to top level)` | `tests/core/type_err.hs` |
-| Recursive non-function local bindings | `recursive value bindings are not supported` | Desugar |
+| Deriving `Ix` for multi-constructor types with fields | `deriving Ix requires an enumeration or a single constructor` | `tests/err/derive_ix.hs` |
+| Ambiguous `Num` under `default ()` | `ambiguous class constraint: FastPrelude.Num` | `tests/err/default_ambiguous.hs` |
+| Missing constraint in polymorphic local signature | `missing constraint` | `tests/err/local_sig_constraint.hs` |
+| Kind mismatch (e.g. `instance Functor Int`) | `kind mismatch` | `tests/err/kind_mismatch.hs` |
+| Excess explicit type applications (`id @Int @Bool`) | `too many type applications` | `tests/err/type_app_too_many.hs` |
+| Duplicate pattern variables (`f x x = ...`) | `conflicting definitions for pattern variable` | `tests/err/pat_dup_var.hs` |
+| Missing/unknown/duplicate fields in record syntax | `missing field` / `has no field` / `duplicate field` | `tests/err/record_*.hs` |
+| Recursive non-function local value bindings | `recursive value bindings are not supported` | Spec |
 | Function values escaping into ADTs or tuples | `escapes into data` | `tests/err/escape_data.hs`, `escape_tuple.hs` |
 | Unbounded recursive closure/type growth | `unbounded specialization` | `tests/err/escape_grow.hs` |
-| Allocation outside any region | `allocation outside of any region` | `tests/err/alloc_outside.hs` |
+| Allocation outside any region | `allocation outside of any region` | `tests/err/alloc_outside.hs`, `list_comp_region.hs` |
 | Region-backed values escaping `withRegion` | `escapes region` | `tests/err/region_escape.hs` |
 | Storing region-backed values inside `Ref` | `Ref contents must be region-free` | `tests/err/ref_boxed.hs` |
 | Function stack frame exceeding `--max-frame` | `exceeds the stack frame limit` | `tests/err/frame.hs` |
-| Importing standard `Prelude` | `FastHs has no standard Prelude; use FastPrelude` | Loader |
 
-## 3. `FastPrelude` API Summary
+## 3. `FastPrelude` & Standard Library Modules
 
-`lib/FastPrelude.hs` provides the GC-free standard library. The API tests include [prelude_api.hs](../tests/ok/prelude_api.hs) and [float.hs](../tests/ok/float.hs).
+`lib/FastPrelude.hs` provides the GC-free core prelude, alongside all **31/31 Haskell 2010 standard library modules** and `base`/`mtl` compatibility modules under `lib/`: `Data.Array`, `Data.Ix`, `Data.Complex`, `Numeric`, `Data.Maybe`, `Data.Either`, `Data.List`, `Data.List.NonEmpty`, `Data.Char`, `Data.String`, `Data.Bits`, `Data.Int`, `Data.Word`, `Data.Integer`, `Data.Ratio`, `Data.Void`, `Data.Function`, `Data.Ord`, `Data.Tuple`, `Data.Proxy`, `Data.Semigroup`, `Data.Monoid`, `Data.Foldable`, `Data.Traversable`, `Data.Functor`, `Data.Functor.{Identity,Const,Compose,Product,Sum,Classes,Contravariant}`, `Data.Bifunctor`, `Data.Bifoldable`, `Data.Bitraversable`, `Data.Typeable`, `Data.Data`, `Data.ByteString.Char8`, `Data.ByteString.Lazy.Char8`, `Data.Text`, `Data.Text.Lazy`, `Control.Applicative`, `Control.Monad`, `Control.Monad.{Fail,Fix,Zip,Trans,Identity}`, `Control.Monad.IO.Class`, `Control.Monad.{Reader,State,Cont,Error}.Class`, `Control.Exception`, `Control.DeepSeq`, `Foreign`, `Foreign.{Ptr,ForeignPtr,StablePtr,Storable,Marshal,C}`, `Foreign.Marshal.{Alloc,Array,Error,Utils}`, `Foreign.C.{Types,String,Error}`, `Text.Show`, `Text.Read`, `Debug.Trace`, `System.Environment`, `System.Exit`, `System.IO`, and `System.IO.Error`. Tests include [strict_h2010.hs](../tests/ok/strict_h2010.hs), [literate.lhs](../tests/ok/literate.lhs), [prelude_api.hs](../tests/ok/prelude_api.hs), [hkt_monad.hs](../tests/ok/hkt_monad.hs), [numeric_read.hs](../tests/ok/numeric_read.hs), [stdlib_modules.hs](../tests/ok/stdlib_modules.hs), [extensions.hs](../tests/ok/extensions.hs), and [hackage_compat.hs](../tests/ok/hackage_compat.hs).
 
-- **Arithmetic, bitwise & comparisons**: `+`, `-`, `*`, `/`, `quot`, `rem`, `negate`, `abs`, `min`, `max`, `==`, `/=`, `<`, `<=`, `>`, `>=`, `andI`, `orI`, `xorI`, `shlI`, `shrI`
-- **Booleans & combinators**: `&&`, `||`, `not`, `otherwise`, `id`, `const`, `.`, `flip`, `$`, `fst`, `snd`, `Maybe`, `Either`, `Ordering`
-- **Characters & strings**: `ord`, `chr`, `isDigit`, `isUpper`, `isLower`, `isAlpha`, `isAlphaNum`, `isSpace`, `strLen`, `strAt`, `strSlice`, `strEq`, `strCmp`, `strAppend`, `showInt`, `strFromChars`, `strToChars`, `strConcat`, `strNull`
-- **Tail-recursive list library**: `snoc`, `reverse`, `map`, `filter`, `foldl`, `foldr`, `length`, `++`, `concat`, `concatMap`, `zip`, `zipWith`, `unzip`, `null`, `head`, `tail`, `last`, `init`, `take`, `drop`, `splitAt`, `span`, `takeWhile`, `dropWhile`, `replicate`, `sum`, `and`, `or`, `any`, `all`, `elemBy`, `lookupBy`, `enumFromTo`, `enumFromThenTo`
-- **I/O, files, processes & regions**: `>>=`, `>>`, `return`, `mapM_`, `forM_`, `when`, `unless`, `printInt`, `readInt`, `putInt`, `putStr`, `putStrLn`, `ePutStr`, `ePutStrLn`, `putChar`, `openOut`, `hPutStr`, `hPutStrLn`, `hPutInt`, `hClose`, `fileExists`, `readFile`, `getArgs`, `getEnv`, `system`, `exitWith`, `panic`, `withRegion`, `newRef`, `readRef`, `writeRef`
+- **Numeric, bitwise & comparisons**: `Num`, `Real`, `Integral` (`quot`, `rem`, `div`, `mod`, `quotRem`, `divMod`, `fromIntegral`, `even`, `odd`, `gcd`, `lcm`, `^`, `^^`), `Fractional` (`/`, `recip`), `RealFrac` (`properFraction`, `truncate`, `floor`, `ceiling`, `round`), `Floating` (`pi`, `sqrt`, `exp`, `log`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `**`, `logBase`), `min`, `max`, `==`, `/=`, `<`, `<=`, `>`, `>=`, `andI`, `orI`, `xorI`, `shlI`, `shrI`, `ashrI`
+- **Booleans, functions, Functor/Applicative/Monad**: `&&`, `||`, `not`, `otherwise`, `id`, `const`, `.`, `flip`, `$`, `fst`, `snd`, `curry`, `uncurry`, `maybe`, `either`, `until`, `error`, `undefined`, `Maybe`, `Either`, `Ordering`, `fmap`, `<$>`, `<$`, `pure`, `liftA2`, `<*>`, `*>`, `<*`, `>>=`, `>>`, `return`, `fail`, `=<<`, `mapM`, `mapM_`, `forM`, `forM_`, `sequence`, `sequence_`, `when`, `unless`, `void`
+- **Characters, strings, Show & Read**: `Char`, `ord`, `chr`, `isDigit`, `isUpper`, `isLower`, `isAlpha`, `isAlphaNum`, `isSpace`, `strLen`, `strAt`, `strSlice`, `strEq`, `strCmp`, `strAppend`, `showInt`, `strFromChars`, `strToChars`, `strConcat`, `strNull`, `lines`, `unlines`, `words`, `unwords`, `ShowS`, `show`, `showPrec`, `showsPrec`, `shows`, `showString`, `showChar`, `showParen`, `readsPrec`, `read`, `readMaybe`, `readParen`
+- **Tail-recursive list library**: `snoc`, `reverse`, `map`, `filter`, `foldl`, `foldl1`, `foldr`, `foldr1`, `scanl`, `scanr`, `length`, `++`, `concat`, `concatMap`, `zip`, `zip3`, `zipWith`, `zipWith3`, `unzip`, `unzip3`, `null`, `head`, `tail`, `last`, `init`, `!!`, `take`, `drop`, `splitAt`, `span`, `break`, `takeWhile`, `dropWhile`, `replicate`, `sum`, `product`, `maximum`, `minimum`, `and`, `or`, `any`, `all`, `elem`, `notElem`, `elemBy`, `lookup`, `lookupBy`, `enumFromTo`, `enumFromThenTo`
+- **I/O, files, processes & regions**: `print`, `printInt`, `readInt`, `printFloat`, `printDouble`, `readFloat`, `readDouble`, `putInt`, `putStr`, `putStrLn`, `ePutStr`, `ePutStrLn`, `putChar`, `openOut`, `hPutStr`, `hPutStrLn`, `hPutInt`, `hClose`, `fileExists`, `readFile`, `writeFile`, `getArgs`, `getEnv`, `system`, `exitWith`, `panic`, `withRegion`, `newRef`, `readRef`, `writeRef`
 
 `system [program, arg1, ...]` runs an executable directly and returns its exit code. Each `Str` is one argument, including empty strings and arguments containing spaces, quotes or backslashes. On Windows the runtime converts UTF-8 paths, arguments and environment variables at the UTF-16 OS boundary. File contents and line endings are read and written as bytes.

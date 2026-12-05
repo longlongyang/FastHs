@@ -1,31 +1,88 @@
 module FastPrelude where
 import qualified Prelude()
 
+infixl 9 !!
 infixr 9 .
-infixl 7 *, /, `quot`, `rem`
+infixr 8 ^, ^^, **
+infixl 7 *, /, `quot`, `rem`, `div`, `mod`
 infixl 6 +, -
-infixr 5 ++
-infix  4 ==, /=, <, <=, >, >=
+infixr 6 <>
+infixr 5 ++, :|
+infix  4 ==, /=, <, <=, >, >=, `elem`, `notElem`
+infixl 4 <$>, <$, <*>, *>, <*
+infixl 3 <|>
 infixr 3 &&
 infixr 2 ||
 infixl 1 >>=, >>
-infixr 0 $
+infixr 1 =<<
+infixr 0 $, $!
 
--- Core dialect types include Int, Float, Double, Bool, Str, Ref, lists and tuples.
-type Char = Int
+-- Core dialect types include Int, Float, Double, Char, Bool, Str, Ref, lists and tuples.
+
+type String = [Char]
+type FilePath = String
 
 data World = World
 newtype IO a = IO (World -> a)
 
-data Maybe a = Nothing | Just a deriving (Eq, Ord, Show)
-data Either a b = Left a | Right b deriving (Eq, Ord, Show)
-data Ordering = LT | EQ | GT deriving (Eq, Ord, Show, Enum, Bounded)
+data Maybe a = Nothing | Just a deriving (Eq, Ord, Show, Read)
+data Either a b = Left a | Right b deriving (Eq, Ord, Show, Read)
+data Ordering = LT | EQ | GT deriving (Eq, Ord, Show, Read, Enum, Bounded)
+data NonEmpty a = a :| [a] deriving (Eq, Ord, Show, Read)
 
 unIO :: IO a -> World -> a
 unIO (IO f) = f
 
-fromString :: Str -> Str
-fromString s = s
+seq :: a -> b -> b
+seq _ y = y
+
+($!) :: (a -> b) -> a -> b
+f $! x = f x
+
+class IsString a where
+  fromString :: String -> a
+  fromStrLit :: Str -> a
+  fromStrLit s = fromString (strToChars s)
+
+instance IsString Str where
+  fromString = strFromChars
+  fromStrLit = _primitive "fast.strIdentity"
+
+instance a ~ Char => IsString [a] where
+  fromString s = s
+  fromStrLit = _primitive "fast.strToChars"
+
+class PutStr s where
+  toStr :: s -> Str
+
+instance PutStr Str where
+  toStr s = s
+
+instance a ~ Char => PutStr [a] where
+  toStr = strFromChars
+
+-- =========================================================================
+-- Core Type Classes: Eq, Ord, Enum, Bounded, Show, Read
+-- =========================================================================
+
+class Eq a where
+  (==), (/=) :: a -> a -> Bool
+  x /= y = not (x == y)
+
+class Eq a => Ord a where
+  compare :: a -> a -> Ordering
+  (<), (<=), (>), (>=) :: a -> a -> Bool
+  compare x y = if x == y then EQ else if x <= y then LT else GT
+  x <  y = case compare x y of { LT -> True; _ -> False }
+  x <= y = case compare x y of { GT -> False; _ -> True }
+  x >  y = case compare x y of { GT -> True; _ -> False }
+  x >= y = case compare x y of { LT -> False; _ -> True }
+
+max :: Ord a => a -> a -> a
+max x y = if x >= y then x else y
+
+min :: Ord a => a -> a -> a
+min x y = if x <= y then x else y
 
 class Enum a where
   fromEnum :: a -> Int
@@ -40,11 +97,13 @@ class Bounded a where
 enumFromTo :: Enum a => a -> a -> [a]
 enumFromTo lo hi =
   let start = fromEnum lo
-      end = fromEnum hi
-      cap = end - start + 1
-      go i acc = if i == start then reverse (primListSnoc cap acc lo)
-                 else go (i - 1) (primListSnoc cap acc (toEnum i))
-  in if end < start then [] else go end []
+      end   = fromEnum hi
+  in if end < start then []
+     else
+       let n   = end - start + 1
+           buf = primListAlloc n
+           go i b = if i >= n then b else go (i + 1) (primListPoke b i (toEnum (start + i)))
+       in go 0 buf
 
 enumFromThenTo :: Enum a => a -> a -> a -> [a]
 enumFromThenTo lo next hi =
@@ -60,123 +119,674 @@ enumFromThenTo lo next hi =
         in if more then go after acc1 else acc1
   in if (if ascending then start > end else start < end) then [] else go start []
 
+type ShowS = String -> String
+
+class Show a where
+  showsPrec :: Int -> a -> ShowS
+  show :: a -> String
+  showList :: [a] -> ShowS
+  showsPrec _ x s = show x ++ s
+  show x = showsPrec 0 x []
+  showList = showListDefault shows
+
+shows :: Show a => a -> ShowS
+shows = showsPrec 0
+
+showString :: String -> ShowS
+showString = (++)
+
+showChar :: Char -> ShowS
+showChar = (:)
+
+showParen :: Bool -> ShowS -> ShowS
+showParen b p = if b then showChar '(' . p . showChar ')' else p
+
+showListWith :: (a -> ShowS) -> [a] -> ShowS
+showListWith _ []     s = '[' : ']' : s
+showListWith sh (x:xs) s = '[' : sh x (showl xs)
+  where
+    showl []     = ']' : s
+    showl (y:ys) = ',' : sh y (showl ys)
+
+showListDefault :: (a -> ShowS) -> [a] -> ShowS
+showListDefault = showListWith
+
+showNumberPrec :: Int -> Str -> ShowS
+showNumberPrec p s =
+  showParen (p > 6 && strLen s > 0 && strAt s 0 == '-') (showString (strToChars s))
+
+type ReadS a = String -> [(a, String)]
+
+newtype ReadPrec a = ReadPrec (Int -> ReadS a)
+
+data Lexeme
+  = Ident String
+  | Symbol String
+  | Punc String
+  | Char Char
+  | String String
+  | Number String
+  deriving (Eq, Ord, Show)
+
+readPrec_to_S :: ReadPrec a -> Int -> ReadS a
+readPrec_to_S (ReadPrec f) = f
+
+readS_to_Prec :: (Int -> ReadS a) -> ReadPrec a
+readS_to_Prec = ReadPrec
+
+minPrec :: Int
+minPrec = 0
+
+prec :: Int -> ReadPrec a -> ReadPrec a
+prec p (ReadPrec f) = ReadPrec (\q s -> if q <= p then f p s else [])
+
+step :: ReadPrec a -> ReadPrec a
+step (ReadPrec f) = ReadPrec (\p s -> f (p + 1) s)
+
+reset :: ReadPrec a -> ReadPrec a
+reset (ReadPrec f) = ReadPrec (\_ s -> f 0 s)
+
+parens :: ReadPrec a -> ReadPrec a
+parens (ReadPrec f) = ReadPrec (\p s -> f p s ++ readParenMand (f 0) s)
+
+class Read a where
+  readsPrec    :: Int -> ReadS a
+  readList     :: ReadS [a]
+  readPrec     :: ReadPrec a
+  readListPrec :: ReadPrec [a]
+  readsPrec    = readPrec_to_S readPrec
+  readList     = readListDefault
+  readPrec     = readS_to_Prec readsPrec
+  readListPrec = readListPrecDefault
+
+reads :: Read a => ReadS a
+reads = readsPrec 0
+
+-- =========================================================================
+-- Numeric Hierarchy: Num, Real, Integral, Fractional, RealFrac, Floating, RealFloat
+-- =========================================================================
+
 class Num a where
   (+), (-), (*) :: a -> a -> a
-  negate, abs :: a -> a
-  fromInteger :: Int -> a
+  negate, abs, signum :: a -> a
+  fromInteger :: Integer -> a
+  x - y = x + negate y
+  negate x = 0 - x
+
+class (Num a, Ord a) => Real a where
+  toRational :: a -> Rational
+
+class (Real a, Enum a) => Integral a where
+  quot, rem, div, mod :: a -> a -> a
+  quotRem, divMod :: a -> a -> (a, a)
+  toInteger :: a -> Integer
+  quot x y = fst (quotRem x y)
+  rem x y = snd (quotRem x y)
+  div x y = fst (divMod x y)
+  mod x y = snd (divMod x y)
+  quotRem x y = (quot x y, rem x y)
+  divMod x y =
+    let (q, r) = quotRem x y
+    in if signum r == negate (signum y) && r /= 0 then (q - 1, r + y) else (q, r)
+
+toInt :: Integral a => a -> Int
+toInt x = integerToInt (toInteger x)
+
+fromIntegral :: (Integral a, Num b) => a -> b
+fromIntegral x = fromInteger (toInteger x)
+
+even :: Integral a => a -> Bool
+even n = rem n 2 == 0
+
+odd :: Integral a => a -> Bool
+odd n = not (even n)
+
+gcd :: Integral a => a -> a -> a
+gcd x y =
+  let go a b = if b == 0 then a else go b (rem a b)
+  in go (abs x) (abs y)
+
+lcm :: Integral a => a -> a -> a
+lcm _ 0 = 0
+lcm 0 _ = 0
+lcm x y = abs (quot x (gcd x y) * y)
+
+(^) :: (Num a, Integral b) => a -> b -> a
+x0 ^ n0
+  | n0 < 0    = panic "(^): negative exponent"
+  | otherwise =
+      let go b e acc =
+            if e == 0 then acc
+            else if rem e 2 == 0 then go (b * b) (quot e 2) acc
+            else go (b * b) (quot e 2) (acc * b)
+      in go x0 n0 1
+
+(^^) :: (Fractional a, Integral b) => a -> b -> a
+x ^^ n = if n >= 0 then x ^ n else recip (x ^ negate n)
+
+subtract :: Num a => a -> a -> a
+subtract x y = y - x
 
 class Num a => Fractional a where
   (/) :: a -> a -> a
+  recip :: a -> a
+  fromRational :: Rational -> a
   fromDecimal :: Str -> a
+  recip x = 1 / x
+  fromDecimal s = fromRational (parseRatioDecimal s)
 
-class Eq a where
-  (==), (/=) :: a -> a -> Bool
-  x /= y = not (x == y)
+realToFrac :: (Real a, Fractional b) => a -> b
+realToFrac x = fromRational (toRational x)
 
-class Eq a => Ord a where
-  compare :: a -> a -> Ordering
-  (<), (<=), (>), (>=) :: a -> a -> Bool
-  compare x y = if x == y then EQ else if x <= y then LT else GT
-  x <  y = case compare x y of { LT -> True; _ -> False }
-  x <= y = case compare x y of { GT -> False; _ -> True }
-  x >  y = case compare x y of { GT -> True; _ -> False }
-  x >= y = case compare x y of { LT -> False; _ -> True }
+class (Real a, Fractional a) => RealFrac a where
+  properFraction :: Integral b => a -> (b, a)
+  truncate :: Integral b => a -> b
+  round :: Integral b => a -> b
+  ceiling :: Integral b => a -> b
+  floor :: Integral b => a -> b
+  truncate x = fst (properFraction x)
+  floor x =
+    let (n, r) = properFraction x
+    in if r < 0 then n - 1 else n
+  ceiling x =
+    let (n, r) = properFraction x
+    in if r > 0 then n + 1 else n
+  round x =
+    let (n, r) = properFraction x
+        m = if r < 0 then n - 1 else n + 1
+        absR = abs r
+    in if absR < 0.5 then n
+       else if absR > 0.5 then m
+       else if even n then n else m
 
-class Show a where
-  show :: a -> Str
-  showPrec :: Int -> a -> Str
-  showPrec _ x = show x
+class Fractional a => Floating a where
+  pi :: a
+  exp, log, sqrt :: a -> a
+  (**), logBase :: a -> a -> a
+  sin, cos, tan :: a -> a
+  asin, acos, atan :: a -> a
+  sinh, cosh, tanh :: a -> a
+  asinh, acosh, atanh :: a -> a
+  x ** y = exp (log x * y)
+  logBase b x = log x / log b
+  tan x = sin x / cos x
+  tanh x = sinh x / cosh x
 
-showParen :: Bool -> Str -> Str
-showParen enclose s = if enclose then strConcat ["(", s, ")"] else s
+class (RealFrac a, Floating a) => RealFloat a where
+  floatRadix :: a -> Integer
+  floatDigits :: a -> Int
+  floatRange :: a -> (Int, Int)
+  decodeFloat :: a -> (Integer, Int)
+  encodeFloat :: Integer -> Int -> a
+  exponent :: a -> Int
+  significand :: a -> a
+  scaleFloat :: Int -> a -> a
+  isNaN :: a -> Bool
+  isInfinite :: a -> Bool
+  isDenormalized :: a -> Bool
+  isNegativeZero :: a -> Bool
+  isIEEE :: a -> Bool
+  atan2 :: a -> a -> a
+  exponent x =
+    let (m, n) = decodeFloat x
+    in if m == 0 then 0 else n + floatDigits x
+  significand x =
+    let (m, _) = decodeFloat x
+    in encodeFloat m (negate (floatDigits x))
+  scaleFloat 0 x = x
+  scaleFloat k x
+    | isNaN x || isInfinite x || x == 0 = x
+    | otherwise =
+        let (m, n) = decodeFloat x
+        in encodeFloat m (n + k)
+  atan2 y x
+    | x > 0            = atan (y / x)
+    | x == 0 && y > 0  = pi / 2
+    | x < 0  && y > 0  = pi + atan (y / x)
+    | (x <= 0 && y < 0) || (x < 0 && isNegativeZero y) || (isNegativeZero x && isNegativeZero y) =
+        negate (atan2 (negate y) x)
+    | y == 0 && (x < 0 || isNegativeZero x) = pi
+    | x == 0 && y == 0 = y
+    | otherwise        = x + y
 
-showNumberPrec :: Int -> Str -> Str
-showNumberPrec p s = showParen (p > 6 && strAt s 0 == '-') s
+-- =========================================================================
+-- Higher-Kinded Type Classes: Functor, Applicative, Monad
+-- =========================================================================
 
-instance Show Int where
-  show = showInt
-  showPrec p x = showNumberPrec p (showInt x)
+class Functor f where
+  fmap :: (a -> b) -> f a -> f b
+  (<$) :: a -> f b -> f a
+  x <$ fb = fmap (\_ -> x) fb
 
-instance Show Float where
-  show = showFloat
-  showPrec p x = showNumberPrec p (showFloat x)
+(<$>) :: Functor f => (a -> b) -> f a -> f b
+(<$>) = fmap
 
-instance Show Double where
-  show = showDouble
-  showPrec p x = showNumberPrec p (showDouble x)
+class Functor f => Applicative f where
+  pure :: a -> f a
+  liftA2 :: (a -> b -> c) -> f a -> f b -> f c
+  (<*>) :: f (a -> b) -> f a -> f b
+  (*>) :: f a -> f b -> f b
+  (<*) :: f a -> f b -> f a
+  (<*>) = liftA2 id
+  liftA2 f x = (<*>) (fmap f x)
+  (*>) = liftA2 (\_ y -> y)
+  (<*) = liftA2 (\x _ -> x)
 
-instance Bounded Int where
-  minBound = -9223372036854775808
-  maxBound = 9223372036854775807
+class Applicative m => Monad m where
+  (>>=) :: m a -> (a -> m b) -> m b
+  (>>) :: m a -> m b -> m b
+  return :: a -> m a
+  m >> k = m >>= (\_ -> k)
+  return = pure
 
-instance Enum Int where
-  fromEnum x = x
-  toEnum x = x
+(=<<) :: Monad m => (a -> m b) -> m a -> m b
+f =<< m = m >>= f
 
-instance Eq Str where
-  (==) = strEq
+class Monad m => MonadFail m where
+  fail :: String -> m a
 
-instance Ord Str where
-  compare = strCmp
+class Applicative f => Alternative f where
+  empty :: f a
+  (<|>) :: f a -> f a -> f a
+  some :: f a -> f [a]
+  many :: f a -> f [a]
+  some v = liftA2 (:) v (many v)
+  many v = some v <|> pure []
 
-instance Show Str where
-  show s =
-    let hex n = if n < 10 then '0' + n else 'a' + n - 10
-        escape '"'  = "\\\""
-        escape '\\' = "\\\\"
-        escape '\n' = "\\n"
-        escape '\r' = "\\r"
-        escape '\t' = "\\t"
-        escape c = if c >= 32 && c <= 126 then strFromChars [c]
-                   else strFromChars ['\\', 'x', hex (c `quot` 16), hex (c `rem` 16), '\\', '&']
-    in strConcat ("\"" : map escape (strToChars s) ++ ["\""])
+class (Alternative m, Monad m) => MonadPlus m where
+  mzero :: m a
+  mplus :: m a -> m a -> m a
+  mzero = empty
+  mplus = (<|>)
 
-instance Eq a => Eq [a] where
-  (==) [] [] = True
-  (==) (x:xs) (y:ys) = if x == y then xs == ys else False
-  (==) _ _ = False
+class Semigroup a where
+  (<>) :: a -> a -> a
+  sconcat :: NonEmpty a -> a
+  stimes :: Integral b => b -> a -> a
+  sconcat (a :| as) =
+    let go x []     = x
+        go x (y:ys) = x <> go y ys
+    in go a as
+  stimes n0 x0 =
+    if n0 <= 0 then panic "stimes: positive multiplier expected"
+    else
+      let go x n
+            | n == 1    = x
+            | even n    = go (x <> x) (quot n 2)
+            | otherwise = x <> go (x <> x) (quot n 2)
+      in go x0 n0
 
-instance Ord a => Ord [a] where
-  compare [] [] = EQ
-  compare [] _ = LT
-  compare _ [] = GT
-  compare (x:xs) (y:ys) = case compare x y of { EQ -> compare xs ys; order -> order }
+class Semigroup a => Monoid a where
+  mempty :: a
+  mappend :: a -> a -> a
+  mconcat :: [a] -> a
+  mappend = (<>)
+  mconcat = foldr mappend mempty
 
-instance Show a => Show [a] where
-  show [] = "[]"
-  show (x:xs) = strConcat ("[" : show x : concatMap (\y -> [",", show y]) xs ++ ["]"])
+class Foldable t where
+  fold :: Monoid m => t m -> m
+  foldMap :: Monoid m => (a -> m) -> t a -> m
+  foldr :: (a -> b -> b) -> b -> t a -> b
+  foldr' :: (a -> b -> b) -> b -> t a -> b
+  foldl :: (b -> a -> b) -> b -> t a -> b
+  foldl' :: (b -> a -> b) -> b -> t a -> b
+  foldr1 :: (a -> a -> a) -> t a -> a
+  foldl1 :: (a -> a -> a) -> t a -> a
+  toList :: t a -> [a]
+  null :: t a -> Bool
+  length :: t a -> Int
+  elem :: Eq a => a -> t a -> Bool
+  maximum :: Ord a => t a -> a
+  minimum :: Ord a => t a -> a
+  sum :: Num a => t a -> a
+  product :: Num a => t a -> a
+  fold = foldMap id
+  foldMap f = foldr (\x acc -> mappend (f x) acc) mempty
+  foldr f z t = listFoldr f z (toList t)
+  foldr' = foldr
+  foldl f z t = listFoldl f z (toList t)
+  foldl' = foldl
+  foldr1 f t = listFoldr1 f (toList t)
+  foldl1 f t = listFoldl1 f (toList t)
+  toList = foldMap (\x -> [x])
+  null t = listNull (toList t)
+  length t = listLength (toList t)
+  elem x t = listElem x (toList t)
+  maximum t = listMaximum (toList t)
+  minimum t = listMinimum (toList t)
+  sum t = listSum (toList t)
+  product t = listProduct (toList t)
 
-instance Num Int where
-  (+) = _primitive "+"
-  (-) = _primitive "-"
-  (*) = _primitive "*"
-  negate = _primitive "neg"
-  abs x = if x < 0 then negate x else x
-  fromInteger = _primitive "fast.intIdentity"
+class (Functor t, Foldable t) => Traversable t where
+  traverse :: Applicative f => (a -> f b) -> t a -> f (t b)
+  sequenceA :: Applicative f => t (f a) -> f (t a)
+  mapM :: Monad m => (a -> m b) -> t a -> m (t b)
+  sequence :: Monad m => t (m a) -> m (t a)
+  traverse f = sequenceA . fmap f
+  sequenceA = traverse id
+  mapM = traverse
+  sequence = sequenceA
 
-instance Num Float where
-  (+) = _primitive "fast.f32.add"
-  (-) = _primitive "fast.f32.sub"
-  (*) = _primitive "fast.f32.mul"
-  negate = _primitive "fast.f32.neg"
-  abs = _primitive "fast.f32.abs"
-  fromInteger = _primitive "fast.f32.fromInt"
+instance Functor IO where
+  fmap f ma = IO (\w -> let a = unIO ma w in if primIoHasErr w then primIoZero w else f a)
 
-instance Num Double where
-  (+) = _primitive "fast.f64.add"
-  (-) = _primitive "fast.f64.sub"
-  (*) = _primitive "fast.f64.mul"
-  negate = _primitive "fast.f64.neg"
-  abs = _primitive "fast.f64.abs"
-  fromInteger = _primitive "fast.f64.fromInt"
+instance Applicative IO where
+  pure x = IO (\_ -> x)
+  liftA2 f ma mb = IO (\w ->
+    let a = unIO ma w
+    in if primIoHasErr w then primIoZero w
+       else let b = unIO mb w
+            in if primIoHasErr w then primIoZero w else f a b)
+  mf <*> ma = IO (\w ->
+    let f = unIO mf w
+    in if primIoHasErr w then primIoZero w
+       else let a = unIO ma w
+            in if primIoHasErr w then primIoZero w else f a)
 
-instance Fractional Float where
-  (/) = _primitive "fast.f32.div"
-  fromDecimal = _primitive "fast.f32.parse"
+instance Monad IO where
+  m >>= k = IO (\w -> let a = unIO m w in if primIoHasErr w then primIoZero w else unIO (k a) w)
+  m >> k = IO (\w -> let _ = unIO m w in if primIoHasErr w then primIoZero w else unIO k w)
+  return x = IO (\_ -> x)
 
-instance Fractional Double where
-  (/) = _primitive "fast.f64.div"
-  fromDecimal = _primitive "fast.f64.parse"
+instance MonadFail IO where
+  fail msg = ioError (userError msg)
+
+instance Semigroup a => Semigroup (IO a) where
+  (<>) = liftA2 (<>)
+
+instance Monoid a => Monoid (IO a) where
+  mempty = pure mempty
+
+instance Functor Maybe where
+  fmap _ Nothing  = Nothing
+  fmap f (Just x) = Just (f x)
+
+instance Applicative Maybe where
+  pure = Just
+  liftA2 f (Just x) (Just y) = Just (f x y)
+  liftA2 _ _        _        = Nothing
+
+instance Monad Maybe where
+  Nothing >>= _ = Nothing
+  Just x  >>= f = f x
+
+instance MonadFail Maybe where
+  fail _ = Nothing
+
+instance Alternative Maybe where
+  empty = Nothing
+  Nothing <|> r = r
+  l       <|> _ = l
+
+instance MonadPlus Maybe
+
+instance Semigroup a => Semigroup (Maybe a) where
+  Nothing <> b       = b
+  a       <> Nothing = a
+  Just a  <> Just b  = Just (a <> b)
+
+instance Semigroup a => Monoid (Maybe a) where
+  mempty = Nothing
+
+instance Foldable Maybe where
+  foldMap _ Nothing  = mempty
+  foldMap f (Just x) = f x
+  foldr _ z Nothing  = z
+  foldr f z (Just x) = f x z
+  foldl _ z Nothing  = z
+  foldl f z (Just x) = f z x
+  null Nothing  = True
+  null (Just _) = False
+  length Nothing  = 0
+  length (Just _) = 1
+  toList Nothing  = []
+  toList (Just x) = [x]
+
+instance Traversable Maybe where
+  traverse _ Nothing  = pure Nothing
+  traverse f (Just x) = fmap Just (f x)
+
+instance Functor (Either e) where
+  fmap _ (Left e)  = Left e
+  fmap f (Right x) = Right (f x)
+
+instance Applicative (Either e) where
+  pure = Right
+  liftA2 _ (Left e)  _         = Left e
+  liftA2 _ _         (Left e)  = Left e
+  liftA2 f (Right x) (Right y) = Right (f x y)
+
+instance Monad (Either e) where
+  Left e  >>= _ = Left e
+  Right x >>= f = f x
+
+instance Semigroup (Either a b) where
+  Left _ <> b = b
+  a      <> _ = a
+
+instance Foldable (Either e) where
+  foldMap _ (Left _)  = mempty
+  foldMap f (Right y) = f y
+  foldr _ z (Left _)  = z
+  foldr f z (Right y) = f y z
+  null (Left _)  = True
+  null (Right _) = False
+  length (Left _)  = 0
+  length (Right _) = 1
+  toList (Left _)  = []
+  toList (Right y) = [y]
+
+instance Traversable (Either e) where
+  traverse _ (Left x)  = pure (Left x)
+  traverse f (Right y) = fmap Right (f y)
+
+instance Functor [] where
+  fmap = map
+
+instance Applicative [] where
+  pure x = [x]
+  liftA2 f xs ys = concatMap (\x -> map (\y -> f x y) ys) xs
+
+instance Monad [] where
+  xs >>= f = concatMap f xs
+
+instance MonadFail [] where
+  fail _ = []
+
+instance Alternative [] where
+  empty = []
+  (<|>) = (++)
+
+instance MonadPlus []
+
+instance Semigroup [a] where
+  (<>) = (++)
+
+instance Monoid [a] where
+  mempty = []
+  mconcat = concat
+
+instance Foldable [] where
+  foldMap f xs = listFoldr (\x acc -> mappend (f x) acc) mempty xs
+  foldr = listFoldr
+  foldr' = listFoldr
+  foldl = listFoldl
+  foldl' = listFoldl
+  foldr1 = listFoldr1
+  foldl1 = listFoldl1
+  toList xs = xs
+  null = listNull
+  length = listLength
+  elem = listElem
+  maximum = listMaximum
+  minimum = listMinimum
+  sum = listSum
+  product = listProduct
+
+instance Traversable [] where
+  traverse _ []     = pure []
+  traverse f (x:xs) = liftA2 (:) (f x) (traverse f xs)
+  mapM = listMapM
+
+instance Functor NonEmpty where
+  fmap f (a :| as) = f a :| map f as
+
+instance Applicative NonEmpty where
+  pure a = a :| []
+  (f :| fs) <*> (a :| as) =
+    case concatMap (\g -> map g (a : as)) (f : fs) of
+      (y:ys) -> y :| ys
+      []     -> panic "NonEmpty.<*>: impossible"
+
+instance Monad NonEmpty where
+  (a :| as) >>= f =
+    let (b :| bs) = f a
+        rest = concatMap (\x -> let (y :| ys) = f x in y : ys) as
+    in b :| (bs ++ rest)
+
+instance Semigroup (NonEmpty a) where
+  (a :| as) <> (b :| bs) = a :| (as ++ (b : bs))
+
+instance Foldable NonEmpty where
+  foldMap f (a :| as) = mappend (f a) (foldMap f as)
+  foldr f z (a :| as) = f a (listFoldr f z as)
+  foldl f z (a :| as) = listFoldl f (f z a) as
+  toList (a :| as) = a : as
+  null _ = False
+  length (_ :| as) = 1 + listLength as
+
+instance Traversable NonEmpty where
+  traverse f (a :| as) = liftA2 (:|) (f a) (traverse f as)
+
+instance Functor ((,) e) where
+  fmap f (e, a) = (e, f a)
+
+instance Foldable ((,) e) where
+  foldMap f (_, y) = f y
+  foldr f z (_, y) = f y z
+  foldl f z (_, y) = f z y
+  null _ = False
+  length _ = 1
+  toList (_, y) = [y]
+
+instance Traversable ((,) e) where
+  traverse f (e, y) = fmap (\b -> (e, b)) (f y)
+
+instance Functor ((->) r) where
+  fmap f g = \r -> f (g r)
+
+instance Applicative ((->) r) where
+  pure x = \_ -> x
+  liftA2 f g h = \r -> f (g r) (h r)
+  f <*> g = \r -> f r (g r)
+
+instance Monad ((->) r) where
+  f >>= k = \r -> k (f r) r
+
+instance Semigroup b => Semigroup (a -> b) where
+  (f <> g) x = f x <> g x
+
+instance Monoid b => Monoid (a -> b) where
+  mempty _ = mempty
+
+instance Semigroup () where
+  _ <> _ = ()
+
+instance Monoid () where
+  mempty = ()
+
+instance Semigroup Ordering where
+  LT <> _ = LT
+  EQ <> y = y
+  GT <> _ = GT
+
+instance Monoid Ordering where
+  mempty = EQ
+
+instance (Semigroup a, Semigroup b) => Semigroup (a, b) where
+  (a1, b1) <> (a2, b2) = (a1 <> a2, b1 <> b2)
+
+instance (Monoid a, Monoid b) => Monoid (a, b) where
+  mempty = (mempty, mempty)
+
+instance (Semigroup a, Semigroup b, Semigroup c) => Semigroup (a, b, c) where
+  (a1, b1, c1) <> (a2, b2, c2) = (a1 <> a2, b1 <> b2, c1 <> c2)
+
+instance (Monoid a, Monoid b, Monoid c) => Monoid (a, b, c) where
+  mempty = (mempty, mempty, mempty)
+
+instance Semigroup Str where
+  (<>) = strAppend
+
+instance Monoid Str where
+  mempty = ""
+  mconcat = strConcat
+
+instance Functor ReadPrec where
+  fmap g (ReadPrec f) = ReadPrec (\p s -> map (\(x, r) -> (g x, r)) (f p s))
+
+instance Applicative ReadPrec where
+  pure x = ReadPrec (\_ s -> [(x, s)])
+  liftA2 g (ReadPrec fa) (ReadPrec fb) =
+    ReadPrec (\p s ->
+      concatMap (\(a, s1) ->
+        map (\(b, s2) -> (g a b, s2)) (fb p s1)) (fa p s))
+
+instance Monad ReadPrec where
+  ReadPrec fa >>= k =
+    ReadPrec (\p s ->
+      concatMap (\(a, s1) -> readPrec_to_S (k a) p s1) (fa p s))
+
+instance MonadFail ReadPrec where
+  fail _ = ReadPrec (\_ _ -> [])
+
+instance Alternative ReadPrec where
+  empty = ReadPrec (\_ _ -> [])
+  ReadPrec f <|> ReadPrec g = ReadPrec (\p s -> f p s ++ g p s)
+
+instance MonadPlus ReadPrec
+
+mapM_ :: (Foldable t, Monad m) => (a -> m b) -> t a -> m ()
+mapM_ f t =
+  let go []     = return ()
+      go (x:xs) = f x >> go xs
+  in go (toList t)
+
+forM_ :: (Foldable t, Monad m) => t a -> (a -> m b) -> m ()
+forM_ xs f = mapM_ f xs
+
+listMapM :: Monad m => (a -> m b) -> [a] -> m [b]
+listMapM f xs0 =
+  let go []     acc = return (reverse acc)
+      go (x:xs) acc = f x >>= (\y -> go xs (y : acc))
+  in go xs0 []
+
+forM :: (Traversable t, Monad m) => t a -> (a -> m b) -> m (t b)
+forM xs f = mapM f xs
+
+sequence_ :: (Foldable t, Monad m) => t (m a) -> m ()
+sequence_ = mapM_ id
+
+void :: Functor f => f a -> f ()
+void = fmap (\_ -> ())
+
+when :: Applicative f => Bool -> f () -> f ()
+when True  act = act
+when False _   = pure ()
+
+unless :: Applicative f => Bool -> f () -> f ()
+unless True  _   = pure ()
+unless False act = act
+
+-- =========================================================================
+-- Primitive & Built-in Type Instances
+-- =========================================================================
+
+primQuotInt :: Int -> Int -> Int
+primQuotInt = _primitive "quot"
+
+primRemInt :: Int -> Int -> Int
+primRemInt = _primitive "rem"
 
 instance Eq Int where
   (==) = _primitive "=="
@@ -188,6 +798,87 @@ instance Ord Int where
   (>)  = _primitive ">"
   (>=) = _primitive ">="
 
+instance Bounded Int where
+  minBound = -9223372036854775808
+  maxBound = 9223372036854775807
+
+instance Enum Int where
+  fromEnum x = x
+  toEnum x = x
+
+instance Num Int where
+  (+) = _primitive "+"
+  (-) = _primitive "-"
+  (*) = _primitive "*"
+  negate = _primitive "neg"
+  abs x = if x < 0 then negate x else x
+  signum x = if x < 0 then -1 else if x > 0 then 1 else 0
+  fromInteger = integerToInt
+
+instance Real Int where
+  toRational x = Ratio (fromInt x) (Integer False [1])
+
+instance Integral Int where
+  quot = primQuotInt
+  rem = primRemInt
+  toInteger = fromInt
+
+instance Show Int where
+  showsPrec p x = showNumberPrec p (showInt x)
+
+-- Distinct Char type
+ord :: Char -> Int
+ord = _primitive "fast.intIdentity"
+
+primChr :: Int -> Char
+primChr = _primitive "fast.intIdentity"
+
+chr :: Int -> Char
+chr n = if n < 0 || n > 1114111 then panic "chr: out of range" else primChr n
+
+instance Eq Char where
+  a == b = ord a == ord b
+
+instance Ord Char where
+  compare a b = compare (ord a) (ord b)
+
+instance Enum Char where
+  fromEnum = ord
+  toEnum = chr
+
+instance Bounded Char where
+  minBound = '\0'
+  maxBound = primChr 1114111
+
+showLitChar :: Char -> ShowS
+showLitChar c s =
+  let code = ord c
+  in if c == '\\' then '\\' : '\\' : s
+     else if c == '\n' then '\\' : 'n' : s
+     else if c == '\r' then '\\' : 'r' : s
+     else if c == '\t' then '\\' : 't' : s
+     else if c == '\0' then '\\' : 'N' : 'U' : 'L' : s
+     else if code >= 32 && code <= 126 then c : s
+     else '\\' : strToChars (showInt code) ++ s
+
+showLitString :: String -> ShowS
+showLitString [] s = s
+showLitString (c:cs) s =
+  if c == '"' then '\\' : '"' : showLitString cs s
+  else showLitChar c (showLitString cs s)
+
+instance Show Char where
+  showsPrec _ '\'' s = '\'' : '\\' : '\'' : '\'' : s
+  showsPrec _ c    s = '\'' : showLitChar c ('\'' : s)
+  showList cs s = '"' : showLitString cs ('"' : s)
+
+primIntToFloat :: Int -> Float
+primIntToFloat = _primitive "fast.f32.fromInt"
+
+primIntToDouble :: Int -> Double
+primIntToDouble = _primitive "fast.f64.fromInt"
+
+-- Float & Double instances
 instance Eq Float where
   (==) = _primitive "fast.f32.oeq"
   (/=) = _primitive "fast.f32.une"
@@ -197,6 +888,31 @@ instance Ord Float where
   (<=) = _primitive "fast.f32.ole"
   (>)  = _primitive "fast.f32.ogt"
   (>=) = _primitive "fast.f32.oge"
+
+instance Num Float where
+  (+) = _primitive "fast.f32.add"
+  (-) = _primitive "fast.f32.sub"
+  (*) = _primitive "fast.f32.mul"
+  negate = _primitive "fast.f32.neg"
+  abs = _primitive "fast.f32.abs"
+  signum x = if x < 0.0 then -1.0 else if x > 0.0 then 1.0 else x
+  fromInteger = integerToFloat
+
+instance Real Float where
+  toRational = floatToRational
+
+instance Fractional Float where
+  (/) = _primitive "fast.f32.div"
+  fromRational = ratioToFloat
+  fromDecimal = _primitive "fast.f32.parse"
+
+instance RealFrac Float where
+  properFraction x =
+    let n = truncateFloat x
+    in (fromIntegral n, x - primIntToFloat n)
+
+instance Show Float where
+  showsPrec p x = showNumberPrec p (showFloat x)
 
 instance Eq Double where
   (==) = _primitive "fast.f64.oeq"
@@ -208,17 +924,1032 @@ instance Ord Double where
   (>)  = _primitive "fast.f64.ogt"
   (>=) = _primitive "fast.f64.oge"
 
-quot :: Int -> Int -> Int
-quot = _primitive "quot"
+instance Num Double where
+  (+) = _primitive "fast.f64.add"
+  (-) = _primitive "fast.f64.sub"
+  (*) = _primitive "fast.f64.mul"
+  negate = _primitive "fast.f64.neg"
+  abs = _primitive "fast.f64.abs"
+  signum x = if x < 0.0 then -1.0 else if x > 0.0 then 1.0 else x
+  fromInteger = integerToDouble
 
-rem :: Int -> Int -> Int
-rem = _primitive "rem"
+instance Real Double where
+  toRational = doubleToRational
 
-max :: Ord a => a -> a -> a
-max x y = if x >= y then x else y
+instance Fractional Double where
+  (/) = _primitive "fast.f64.div"
+  fromRational = ratioToDouble
+  fromDecimal = _primitive "fast.f64.parse"
 
-min :: Ord a => a -> a -> a
-min x y = if x <= y then x else y
+instance RealFrac Double where
+  properFraction x =
+    let n = truncateDouble x
+    in (fromIntegral n, x - primIntToDouble n)
+
+instance Show Double where
+  showsPrec p x = showNumberPrec p (showDouble x)
+
+-- Pure IEEE-754 Floating implementation (hardware sqrt + bitcast range reduction, zero libm)
+primSqrtFloat :: Float -> Float
+primSqrtFloat = _primitive "fast.f32.sqrt"
+
+primSqrtDouble :: Double -> Double
+primSqrtDouble = _primitive "fast.f64.sqrt"
+
+f64ToBits :: Double -> Int
+f64ToBits = _primitive "fast.f64.toBits"
+
+f64FromBits :: Int -> Double
+f64FromBits = _primitive "fast.f64.fromBits"
+
+f32ToBits :: Float -> Int
+f32ToBits = _primitive "fast.f32.toBits"
+
+f32FromBits :: Int -> Float
+f32FromBits = _primitive "fast.f32.fromBits"
+
+roundDoubleNearest :: Double -> Int
+roundDoubleNearest x =
+  if x >= 0.0 then truncateDouble (x + 0.5)
+  else truncateDouble (x - 0.5)
+
+expDouble :: Double -> Double
+expDouble x =
+  if x /= x then x
+  else if x > 709.782712893384 then 1.0 / 0.0
+  else if x < -745.1332191019412 then 0.0
+  else
+    let k = roundDoubleNearest (x * 1.44269504088896340736)
+        kf = primIntToDouble k
+        r = (x - kf * 0.69314718036912381649) - kf * 1.90821492927058770002e-10
+        p = 1.0 + r * (1.0 + r * (0.5 + r * (1.66666666666666657415e-1
+          + r * (4.16666666666666643537e-2 + r * (8.33333333333333321769e-3
+          + r * (1.38888888888888894193e-3 + r * (1.98412698412698412698e-4
+          + r * (2.48015873015873015873e-5 + r * (2.75573192239858906526e-6
+          + r * (2.75573192239858906526e-7 + r * (2.50521083854417187750e-8
+          + r * 2.08767569878680989792e-9)))))))))))
+    in if k >= -1022 then p * f64FromBits (shlI (k + 1023) 52)
+       else (p * f64FromBits (shlI (k + 1535) 52)) * f64FromBits (shlI 511 52)
+
+logDouble :: Double -> Double
+logDouble x =
+  if x /= x || x < 0.0 then 0.0 / 0.0
+  else if x == 0.0 then -1.0 / 0.0
+  else if x == 1.0 / 0.0 then x
+  else
+    let (x1, bias) = if x < 2.2250738585072014e-308 then (x * 18014398509481984.0, -54) else (x, 0)
+        bits = f64ToBits x1
+        e0 = andI (shrI bits 52) 2047 - 1023 + bias
+        mBits = orI (andI bits 4503599627370495) 4607182418800017408
+        m0 = f64FromBits mBits
+        (m, e) = if m0 > 1.4142135623730951 then (m0 * 0.5, e0 + 1) else (m0, e0)
+        u = (m - 1.0) / (m + 1.0)
+        u2 = u * u
+        series = 2.0 * u * (1.0 + u2 * (3.33333333333333333333e-1
+          + u2 * (0.2 + u2 * (1.42857142857142857143e-1
+          + u2 * (1.11111111111111111111e-1 + u2 * (9.09090909090909090909e-2
+          + u2 * (7.69230769230769230769e-2 + u2 * (6.66666666666666666667e-2
+          + u2 * (5.88235294117647058824e-2 + u2 * (5.26315789473684210526e-2
+          + u2 * 4.76190476190476190476e-2))))))))))
+        ef = primIntToDouble e
+    in ef * 0.69314718036912381649 + (series + ef * 1.90821492927058770002e-10)
+
+sinKernel :: Double -> Double
+sinKernel r =
+  let r2 = r * r
+  in r * (1.0 + r2 * (-1.66666666666666657415e-1
+       + r2 * (8.33333333333333321769e-3
+       + r2 * (-1.98412698412698412698e-4
+       + r2 * (2.75573192239858906526e-6
+       + r2 * (-2.50521083854417187750e-8
+       + r2 * (1.60590438368216145994e-10
+       + r2 * (-7.64716373181981647590e-13
+       + r2 * 2.81145725434552076320e-15))))))))
+
+cosKernel :: Double -> Double
+cosKernel r =
+  let r2 = r * r
+  in 1.0 + r2 * (-0.5
+       + r2 * (4.16666666666666643537e-2
+       + r2 * (-1.38888888888888894193e-3
+       + r2 * (2.48015873015873015873e-5
+       + r2 * (-2.75573192239858906526e-7
+       + r2 * (2.08767569878680989792e-9
+       + r2 * (-1.14707455977297247139e-11
+       + r2 * 4.77947733238738529744e-14)))))))
+
+reducePiOver2 :: Double -> (Int, Double)
+reducePiOver2 x =
+  let q = roundDoubleNearest (x * 0.63661977236758134308)
+      qf = primIntToDouble q
+      r = ((x - qf * 1.57079632673412561417) - qf * 6.07710050650619224932e-11) - qf * 2.02226624879595063154e-21
+  in (andI q 3, r)
+
+sinDouble :: Double -> Double
+sinDouble x =
+  if x /= x || x == 1.0 / 0.0 || x == -1.0 / 0.0 then 0.0 / 0.0
+  else
+    let (quad, r) = reducePiOver2 x
+    in if quad == 0 then sinKernel r
+       else if quad == 1 then cosKernel r
+       else if quad == 2 then negate (sinKernel r)
+       else negate (cosKernel r)
+
+cosDouble :: Double -> Double
+cosDouble x =
+  if x /= x || x == 1.0 / 0.0 || x == -1.0 / 0.0 then 0.0 / 0.0
+  else
+    let (quad, r) = reducePiOver2 x
+    in if quad == 0 then cosKernel r
+       else if quad == 1 then negate (sinKernel r)
+       else if quad == 2 then negate (cosKernel r)
+       else sinKernel r
+
+atanSmall :: Double -> Double
+atanSmall u =
+  let u2 = u * u
+  in u * (1.0 + u2 * (-3.33333333333333333333e-1
+       + u2 * (0.2
+       + u2 * (-1.42857142857142857143e-1
+       + u2 * (1.11111111111111111111e-1
+       + u2 * (-9.09090909090909090909e-2
+       + u2 * (7.69230769230769230769e-2
+       + u2 * (-6.66666666666666666667e-2
+       + u2 * (5.88235294117647058824e-2
+       + u2 * (-5.26315789473684210526e-2
+       + u2 * (4.76190476190476190476e-2
+       + u2 * (-4.34782608695652173913e-2))))))))))))
+
+atanDouble :: Double -> Double
+atanDouble x =
+  if x /= x then x
+  else if x < 0.0 then negate (atanDouble (negate x))
+  else if x > 1.0 then 1.57079632679489661923 - atanDouble (1.0 / x)
+  else if x > 0.2679491924311227 then
+    let t = (x * 1.73205080756887729353 - 1.0) / (1.73205080756887729353 + x)
+    in 0.52359877559829887308 + atanSmall t
+  else atanSmall x
+
+asinDouble :: Double -> Double
+asinDouble x =
+  if x /= x || x < -1.0 || x > 1.0 then 0.0 / 0.0
+  else if x == 1.0 then 1.57079632679489661923
+  else if x == -1.0 then -1.57079632679489661923
+  else atanDouble (x / primSqrtDouble (1.0 - x * x))
+
+acosDouble :: Double -> Double
+acosDouble x =
+  if x /= x || x < -1.0 || x > 1.0 then 0.0 / 0.0
+  else if x == -1.0 then 3.14159265358979323846
+  else 2.0 * atanDouble (primSqrtDouble ((1.0 - x) / (1.0 + x)))
+
+sinhDouble :: Double -> Double
+sinhDouble x =
+  if abs x < 1.0e-4 then x * (1.0 + x * x / 6.0)
+  else let e = expDouble x in (e - 1.0 / e) * 0.5
+
+coshDouble :: Double -> Double
+coshDouble x =
+  let e = expDouble (abs x)
+  in (e + 1.0 / e) * 0.5
+
+tanhDouble :: Double -> Double
+tanhDouble x =
+  if x /= x then x
+  else if x > 20.0 then 1.0
+  else if x < -20.0 then -1.0
+  else if abs x < 1.0e-4 then x - x * x * x / 3.0
+  else let e2 = expDouble (2.0 * x) in (e2 - 1.0) / (e2 + 1.0)
+
+asinhDouble :: Double -> Double
+asinhDouble x =
+  let ax = abs x
+      r = if ax > 1.0e8 then logDouble ax + 0.69314718055994530942
+          else logDouble (ax + primSqrtDouble (ax * ax + 1.0))
+  in if x < 0.0 then negate r else r
+
+acoshDouble :: Double -> Double
+acoshDouble x =
+  if x < 1.0 then 0.0 / 0.0
+  else logDouble (x + primSqrtDouble (x * x - 1.0))
+
+atanhDouble :: Double -> Double
+atanhDouble x =
+  if x < -1.0 || x > 1.0 then 0.0 / 0.0
+  else 0.5 * logDouble ((1.0 + x) / (1.0 - x))
+
+powDouble :: Double -> Double -> Double
+powDouble x y =
+  if y == 0.0 then 1.0
+  else if x == 0.0 then (if y > 0.0 then 0.0 else 1.0 / 0.0)
+  else if x < 0.0 then
+    let yi = truncateDouble y
+    in if primIntToDouble yi == y then
+         let mag = expDouble (y * logDouble (negate x))
+         in if rem yi 2 == 0 then mag else negate mag
+       else 0.0 / 0.0
+  else expDouble (y * logDouble x)
+
+instance Floating Double where
+  pi = 3.14159265358979323846
+  exp = expDouble
+  log = logDouble
+  sqrt = primSqrtDouble
+  (**) = powDouble
+  sin = sinDouble
+  cos = cosDouble
+  tan x = sinDouble x / cosDouble x
+  asin = asinDouble
+  acos = acosDouble
+  atan = atanDouble
+  sinh = sinhDouble
+  cosh = coshDouble
+  tanh = tanhDouble
+  asinh = asinhDouble
+  acosh = acoshDouble
+  atanh = atanhDouble
+
+instance Floating Float where
+  pi = 3.14159265358979323846
+  exp x = doubleToFloat (expDouble (floatToDouble x))
+  log x = doubleToFloat (logDouble (floatToDouble x))
+  sqrt = primSqrtFloat
+  x ** y = doubleToFloat (powDouble (floatToDouble x) (floatToDouble y))
+  sin x = doubleToFloat (sinDouble (floatToDouble x))
+  cos x = doubleToFloat (cosDouble (floatToDouble x))
+  tan x = doubleToFloat (sinDouble (floatToDouble x) / cosDouble (floatToDouble x))
+  asin x = doubleToFloat (asinDouble (floatToDouble x))
+  acos x = doubleToFloat (acosDouble (floatToDouble x))
+  atan x = doubleToFloat (atanDouble (floatToDouble x))
+  sinh x = doubleToFloat (sinhDouble (floatToDouble x))
+  cosh x = doubleToFloat (coshDouble (floatToDouble x))
+  tanh x = doubleToFloat (tanhDouble (floatToDouble x))
+  asinh x = doubleToFloat (asinhDouble (floatToDouble x))
+  acosh x = doubleToFloat (acoshDouble (floatToDouble x))
+  atanh x = doubleToFloat (atanhDouble (floatToDouble x))
+
+-- =========================================================================
+-- Arbitrary-Precision Integer & Exact Ratio / Rational (Region-Allocated)
+-- =========================================================================
+
+data Integer = Integer Bool [Int]
+
+limbBase :: Int
+limbBase = 1000000000
+
+normLimbs :: [Int] -> [Int]
+normLimbs xs = reverse (dropWhile (== 0) (reverse xs))
+
+mkInteger :: Bool -> [Int] -> Integer
+mkInteger neg ls =
+  let ls' = normLimbs ls
+  in if null ls' then Integer False [] else Integer neg ls'
+
+fromInt :: Int -> Integer
+fromInt 0 = Integer False []
+fromInt n
+  | n > 0 =
+      let go 0 = []
+          go k = rem k limbBase : go (quot k limbBase)
+      in Integer False (go n)
+  | otherwise =
+      let go 0 = []
+          go k = negate (rem k limbBase) : go (quot k limbBase)
+      in Integer True (go n)
+
+integerToInt :: Integer -> Int
+integerToInt (Integer neg ls) =
+  let mag = foldr (\d acc -> acc * limbBase + d) 0 ls
+  in if neg then negate mag else mag
+
+integerToDouble :: Integer -> Double
+integerToDouble (Integer neg ls) =
+  let mag = foldr (\d acc -> acc * 1.0e9 + primIntToDouble d) 0.0 ls
+  in if neg then negate mag else mag
+
+integerToFloat :: Integer -> Float
+integerToFloat x = doubleToFloat (integerToDouble x)
+
+cmpNat :: [Int] -> [Int] -> Ordering
+cmpNat xs ys =
+  let lx = length xs
+      ly = length ys
+  in if lx /= ly then compare lx ly
+     else
+       let go [] [] = EQ
+           go (a:as) (b:bs) = case compare a b of { EQ -> go as bs; o -> o }
+           go _ _ = EQ
+       in go (reverse xs) (reverse ys)
+
+addNat :: [Int] -> [Int] -> [Int]
+addNat xs0 ys0 =
+  let go [] [] 0 acc = reverse acc
+      go [] [] c acc = reverse (c : acc)
+      go (x:xs) [] c acc =
+        let s = x + c
+        in if s >= limbBase then go xs [] 1 ((s - limbBase) : acc)
+           else go xs [] 0 (s : acc)
+      go [] (y:ys) c acc =
+        let s = y + c
+        in if s >= limbBase then go [] ys 1 ((s - limbBase) : acc)
+           else go [] ys 0 (s : acc)
+      go (x:xs) (y:ys) c acc =
+        let s = x + y + c
+        in if s >= limbBase then go xs ys 1 ((s - limbBase) : acc)
+           else go xs ys 0 (s : acc)
+  in go xs0 ys0 0 []
+
+subNat :: [Int] -> [Int] -> [Int]
+subNat xs0 ys0 =
+  let go [] _ _ acc = normLimbs (reverse acc)
+      go (x:xs) [] b acc =
+        let d = x - b
+        in if d < 0 then go xs [] 1 ((d + limbBase) : acc)
+           else go xs [] 0 (d : acc)
+      go (x:xs) (y:ys) b acc =
+        let d = x - y - b
+        in if d < 0 then go xs ys 1 ((d + limbBase) : acc)
+           else go xs ys 0 (d : acc)
+  in go xs0 ys0 0 []
+
+mulNatSingle :: [Int] -> Int -> [Int]
+mulNatSingle _ 0 = []
+mulNatSingle xs 1 = xs
+mulNatSingle xs0 m =
+  let go [] 0 acc = reverse acc
+      go [] c acc = reverse (c : acc)
+      go (x:xs) c acc =
+        let p = x * m + c
+        in go xs (quot p limbBase) (rem p limbBase : acc)
+  in go xs0 0 []
+
+mulNat :: [Int] -> [Int] -> [Int]
+mulNat [] _ = []
+mulNat _ [] = []
+mulNat xs ys =
+  let go [] _ acc = acc
+      go (y:rs) shift acc =
+        let prod = mulNatSingle xs y
+            shifted = if null prod then [] else replicate shift 0 ++ prod
+        in go rs (shift + 1) (addNat acc shifted)
+  in normLimbs (go ys 0 [])
+
+divModNat :: [Int] -> [Int] -> ([Int], [Int])
+divModNat _ [] = panic "Integer: divide by zero"
+divModNat num den =
+  case cmpNat num den of
+    LT -> ([], num)
+    EQ -> ([1], [])
+    GT ->
+      let findDigit remCur =
+            let go lo hi =
+                  if lo >= hi then lo
+                  else
+                    let mid = quot (lo + hi + 1) 2
+                    in case cmpNat (mulNatSingle den mid) remCur of
+                         GT -> go lo (mid - 1)
+                         _  -> go mid hi
+            in go 0 (limbBase - 1)
+          step [] qAcc rCur = (normLimbs qAcc, normLimbs rCur)
+          step (d:ds) qAcc rCur =
+            let r1 = normLimbs (d : rCur)
+                q = findDigit r1
+                r2 = if q == 0 then r1 else subNat r1 (mulNatSingle den q)
+            in step ds (q : qAcc) r2
+      in step (reverse num) [] []
+
+addInteger :: Integer -> Integer -> Integer
+addInteger (Integer s1 a) (Integer s2 b) =
+  if s1 == s2 then mkInteger s1 (addNat a b)
+  else case cmpNat a b of
+    EQ -> Integer False []
+    GT -> mkInteger s1 (subNat a b)
+    LT -> mkInteger s2 (subNat b a)
+
+negInteger :: Integer -> Integer
+negInteger (Integer _ []) = Integer False []
+negInteger (Integer s ls) = Integer (not s) ls
+
+pad9 :: Int -> Str
+pad9 d =
+  let s = showInt d
+      pad = 9 - strLen s
+  in if pad <= 0 then s else strAppend (strFromChars (replicate pad '0')) s
+
+showInteger :: Integer -> Str
+showInteger (Integer _ []) = "0"
+showInteger (Integer neg ls) =
+  case reverse ls of
+    []     -> "0"
+    (h:ts) ->
+      let body = strConcat (showInt h : map pad9 ts)
+      in if neg then strAppend "-" body else body
+
+parseNatDigits :: Str -> Int -> Int -> [Int]
+parseNatDigits s start end =
+  let chunkVal a b =
+        let go i acc = if i >= b then acc else go (i + 1) (acc * 10 + (ord (strAt s i) - ord '0'))
+        in go a 0
+      go pos acc =
+        if pos <= start then normLimbs (reverse acc)
+        else
+          let lo = if pos - 9 < start then start else pos - 9
+          in go lo (chunkVal lo pos : acc)
+  in go end []
+
+parseRadixInteger :: Int -> Str -> Int -> Int -> Integer
+parseRadixInteger base s start end =
+  let bInt = fromInt base
+      dval c =
+        if isDigit c then ord c - ord '0'
+        else if c >= 'a' && c <= 'f' then 10 + (ord c - ord 'a')
+        else 10 + (ord c - ord 'A')
+      go i acc =
+        if i >= end then acc
+        else go (i + 1) (acc * bInt + fromInt (dval (strAt s i)))
+  in go start (Integer False [])
+
+integerFromStr :: Str -> Integer
+integerFromStr s =
+  let n = strLen s
+      (isNeg, i0) = if n > 0 && strAt s 0 == '-' then (True, 1) else (False, 0)
+      mag =
+        if i0 + 1 < n && strAt s i0 == '0' then
+          let b = strAt s (i0 + 1)
+          in if b == 'x' || b == 'X' then parseRadixInteger 16 s (i0 + 2) n
+             else if b == 'o' || b == 'O' then parseRadixInteger 8 s (i0 + 2) n
+             else if b == 'b' || b == 'B' then parseRadixInteger 2 s (i0 + 2) n
+             else mkInteger False (parseNatDigits s i0 n)
+        else mkInteger False (parseNatDigits s i0 n)
+  in if isNeg then negInteger mag else mag
+
+readIntegerRaw :: Bool -> ReadS Integer
+readIntegerRaw isNeg s0 =
+  let s1 = skipSpacesChars s0
+      mDigits = if isNeg then
+                  case s1 of { ('-':rs) -> Just rs; _ -> Nothing }
+                else Just s1
+  in case mDigits of
+       Just (c:cs) | isDigit c ->
+         let (ds, rest) = span isDigit (c:cs)
+             s = strFromChars ds
+             ls = parseNatDigits s 0 (strLen s)
+         in [(mkInteger isNeg ls, rest)]
+       _ -> []
+
+instance Eq Integer where
+  Integer s1 a == Integer s2 b = s1 == s2 && a == b
+
+instance Ord Integer where
+  compare (Integer s1 a) (Integer s2 b)
+    | s1 && not s2 = LT
+    | not s1 && s2 = GT
+    | s1           = cmpNat b a
+    | otherwise    = cmpNat a b
+
+instance Show Integer where
+  showsPrec p x = showNumberPrec p (showInteger x)
+
+instance Read Integer where
+  readsPrec d s =
+    readParen False (readIntegerRaw False) s ++
+    readParen (d > 6) (readIntegerRaw True) s
+
+instance Enum Integer where
+  fromEnum = integerToInt
+  toEnum = fromInt
+  succ x = x + 1
+  pred x = x - 1
+
+instance Num Integer where
+  (+) = addInteger
+  x - y = addInteger x (negInteger y)
+  Integer s1 a * Integer s2 b = mkInteger (s1 /= s2) (mulNat a b)
+  negate = negInteger
+  abs (Integer _ ls) = mkInteger False ls
+  signum (Integer _ []) = Integer False []
+  signum (Integer True _) = Integer True [1]
+  signum (Integer False _) = Integer False [1]
+  fromInteger x = x
+
+instance Real Integer where
+  toRational x = Ratio x (Integer False [1])
+
+instance Integral Integer where
+  quotRem (Integer s1 a) (Integer s2 b) =
+    let (q, r) = divModNat a b
+    in (mkInteger (s1 /= s2) q, mkInteger s1 r)
+  toInteger x = x
+
+-- Exact Ratio & Rational
+infixl 7 %
+
+data Ratio a = Ratio a a
+
+type Rational = Ratio Integer
+
+reduce :: Integral a => a -> a -> Ratio a
+reduce _ 0 = panic "Data.Ratio.%: zero denominator"
+reduce x y =
+  let (x1, y1) = if y < 0 then (negate x, negate y) else (x, y)
+      g = gcd x1 y1
+  in Ratio (quot x1 g) (quot y1 g)
+
+(%) :: Integral a => a -> a -> Ratio a
+(%) = reduce
+
+numerator :: Ratio a -> a
+numerator (Ratio n _) = n
+
+denominator :: Ratio a -> a
+denominator (Ratio _ d) = d
+
+instance Eq a => Eq (Ratio a) where
+  Ratio n1 d1 == Ratio n2 d2 = n1 == n2 && d1 == d2
+
+instance Integral a => Ord (Ratio a) where
+  compare (Ratio n1 d1) (Ratio n2 d2) = compare (n1 * d2) (n2 * d1)
+
+instance Show a => Show (Ratio a) where
+  showsPrec p (Ratio n d) =
+    showParen (p > 7) (showsPrec 8 n . showString " % " . showsPrec 8 d)
+
+instance Integral a => Num (Ratio a) where
+  Ratio n1 d1 + Ratio n2 d2 = reduce (n1 * d2 + n2 * d1) (d1 * d2)
+  Ratio n1 d1 - Ratio n2 d2 = reduce (n1 * d2 - n2 * d1) (d1 * d2)
+  Ratio n1 d1 * Ratio n2 d2 = reduce (n1 * n2) (d1 * d2)
+  negate (Ratio n d) = Ratio (negate n) d
+  abs (Ratio n d) = Ratio (abs n) d
+  signum (Ratio n _) = Ratio (signum n) 1
+  fromInteger n = Ratio (fromInteger n) 1
+
+instance Integral a => Real (Ratio a) where
+  toRational (Ratio n d) = reduce (toInteger n) (toInteger d)
+
+parseRatioDecimal :: Integral a => Str -> Ratio a
+parseRatioDecimal s0 =
+  let s = skipSpaces s0
+      n = strLen s
+      (isNeg, i0) = if n > 0 && strAt s 0 == '-' then (True, 1)
+                    else if n > 0 && strAt s 0 == '+' then (False, 1)
+                    else (False, 0)
+      readDigits i acc cnt =
+        if i < n && isDigit (strAt s i)
+        then readDigits (i + 1) (acc * 10 + fromInt (ord (strAt s i) - ord '0')) (cnt + 1)
+        else (i, acc, cnt)
+      (i1, intPart, _) = readDigits i0 (Integer False []) 0
+      (i2, mant, fracDigits) =
+        if i1 < n && strAt s i1 == '.'
+        then readDigits (i1 + 1) intPart 0
+        else (i1, intPart, 0)
+      expPart =
+        if i2 < n && (strAt s i2 == 'e' || strAt s i2 == 'E') then
+          let (eNeg, j0) = if i2 + 1 < n && strAt s (i2 + 1) == '-' then (True, i2 + 2)
+                           else if i2 + 1 < n && strAt s (i2 + 1) == '+' then (False, i2 + 2)
+                           else (False, i2 + 1)
+              scanE j acc = if j < n && isDigit (strAt s j) then scanE (j + 1) (acc * 10 + (ord (strAt s j) - ord '0')) else acc
+              ev = scanE j0 0
+          in if eNeg then negate ev else ev
+        else 0
+      netExp = expPart - fracDigits
+      signedMant = if isNeg then negate mant else mant
+      r = if netExp >= 0 then reduce (signedMant * (10 ^ netExp)) (Integer False [1])
+          else reduce signedMant (10 ^ negate netExp)
+  in Ratio (fromInteger (numerator r)) (fromInteger (denominator r))
+
+instance Integral a => Fractional (Ratio a) where
+  Ratio n1 d1 / Ratio n2 d2 = reduce (n1 * d2) (d1 * n2)
+  recip (Ratio n d) = reduce d n
+  fromRational (Ratio n d) = reduce (fromInteger n) (fromInteger d)
+  fromDecimal = parseRatioDecimal
+
+instance Integral a => RealFrac (Ratio a) where
+  properFraction (Ratio n d) =
+    let (q, r) = quotRem n d
+    in (fromIntegral q, Ratio r d)
+
+-- Exact IEEE-754 <-> Rational & RealFloat instances
+scaleDoublePow2 :: Double -> Int -> Double
+scaleDoublePow2 x k
+  | k == 0 || x == 0.0 || x /= x = x
+  | k > 1023  = scaleDoublePow2 (x * f64FromBits (shlI 2046 52)) (k - 1023)
+  | k < -1022 = scaleDoublePow2 (x * f64FromBits (shlI 1 52)) (k + 1022)
+  | otherwise = x * f64FromBits (shlI (k + 1023) 52)
+
+decodeDoubleParts :: Double -> (Integer, Int)
+decodeDoubleParts x =
+  let bits = f64ToBits x
+      neg  = shrI bits 63 /= 0
+      rawE = andI (shrI bits 52) 2047
+      frac = andI bits 4503599627370495
+  in if rawE == 0 && frac == 0 then (Integer False [], 0)
+     else if rawE == 2047 then
+       let m = orI frac 4503599627370496
+       in (if neg then negate (fromInt m) else fromInt m, 972)
+     else if rawE == 0 then
+       -- Subnormal: normalize mantissa to 53 bits
+       let norm m e = if andI m 4503599627370496 /= 0 then (m, e) else norm (shlI m 1) (e - 1)
+           (m, e) = norm frac (-1074)
+       in (if neg then negate (fromInt m) else fromInt m, e)
+     else
+       let m = orI frac 4503599627370496
+       in (if neg then negate (fromInt m) else fromInt m, rawE - 1075)
+
+decodeFloatParts :: Float -> (Integer, Int)
+decodeFloatParts x =
+  let bits = f32ToBits x
+      neg  = andI (shrI bits 31) 1 /= 0
+      rawE = andI (shrI bits 23) 255
+      frac = andI bits 8388607
+  in if rawE == 0 && frac == 0 then (Integer False [], 0)
+     else if rawE == 255 then
+       let m = orI frac 8388608
+       in (if neg then negate (fromInt m) else fromInt m, 105)
+     else if rawE == 0 then
+       let norm m e = if andI m 8388608 /= 0 then (m, e) else norm (shlI m 1) (e - 1)
+           (m, e) = norm frac (-149)
+       in (if neg then negate (fromInt m) else fromInt m, e)
+     else
+       let m = orI frac 8388608
+       in (if neg then negate (fromInt m) else fromInt m, rawE - 150)
+
+encodeDoubleParts :: Integer -> Int -> Double
+encodeDoubleParts m e = scaleDoublePow2 (integerToDouble m) e
+
+doubleToRational :: Double -> Rational
+doubleToRational x =
+  let (m, e) = decodeDoubleParts x
+  in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False [1])
+     else reduce m (2 ^ negate e)
+
+floatToRational :: Float -> Rational
+floatToRational x =
+  let (m, e) = decodeFloatParts x
+  in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False [1])
+     else reduce m (2 ^ negate e)
+
+ratioToDouble :: Rational -> Double
+ratioToDouble (Ratio n d) =
+  if n == 0 then 0.0
+  else integerToDouble n / integerToDouble d
+
+ratioToFloat :: Rational -> Float
+ratioToFloat r = doubleToFloat (ratioToDouble r)
+
+instance Enum Double where
+  fromEnum = truncate
+  toEnum = fromIntegral
+  succ x = x + 1.0
+  pred x = x - 1.0
+
+instance Enum Float where
+  fromEnum = truncate
+  toEnum = fromIntegral
+  succ x = x + 1.0
+  pred x = x - 1.0
+
+instance RealFloat Double where
+  floatRadix _ = 2
+  floatDigits _ = 53
+  floatRange _ = (-1021, 1024)
+  decodeFloat = decodeDoubleParts
+  encodeFloat = encodeDoubleParts
+  isNaN x = x /= x
+  isInfinite x =
+    let bits = f64ToBits x
+    in andI (shrI bits 52) 2047 == 2047 && andI bits 4503599627370495 == 0
+  isDenormalized x =
+    let bits = f64ToBits x
+    in andI (shrI bits 52) 2047 == 0 && andI bits 4503599627370495 /= 0
+  isNegativeZero x = f64ToBits x == -9223372036854775808
+  isIEEE _ = True
+
+instance RealFloat Float where
+  floatRadix _ = 2
+  floatDigits _ = 24
+  floatRange _ = (-125, 128)
+  decodeFloat = decodeFloatParts
+  encodeFloat m e = doubleToFloat (encodeDoubleParts m e)
+  isNaN x = x /= x
+  isInfinite x =
+    let bits = f32ToBits x
+    in andI (shrI bits 23) 255 == 255 && andI bits 8388607 == 0
+  isDenormalized x =
+    let bits = f32ToBits x
+    in andI (shrI bits 23) 255 == 0 && andI bits 8388607 /= 0
+  isNegativeZero x = f32ToBits x == 2147483648
+  isIEEE _ = True
+
+-- Str and list instances
+instance Eq Str where
+  (==) = strEq
+
+instance Ord Str where
+  compare = strCmp
+
+instance Show Str where
+  showsPrec _ s rest =
+    let hex n = chr (if n < 10 then ord '0' + n else ord 'a' + n - 10)
+        escape '"'  = "\\\""
+        escape '\\' = "\\\\"
+        escape '\n' = "\\n"
+        escape '\r' = "\\r"
+        escape '\t' = "\\t"
+        escape c =
+          let code = ord c
+          in if code >= 32 && code <= 126 then strFromChars [c]
+             else if code < 256 then strFromChars ['\\', 'x', hex (quot code 16), hex (rem code 16), '\\', '&']
+             else strConcat ["\\", showInt code, "\\&"]
+    in strToChars (strConcat ("\"" : map escape (strToChars s) ++ ["\""])) ++ rest
+
+instance Eq a => Eq [a] where
+  (==) xs ys =
+    let nx = abs (primListSpan xs)
+        ny = abs (primListSpan ys)
+        eqLinked []     []     = True
+        eqLinked (a:as) (b:bs) = if a == b then eqLinked as bs else False
+        eqLinked _      _      = False
+    in if nx /= 0 && ny /= 0 then
+         if nx /= ny then False
+         else let go i = if i == nx then True
+                         else if primPackedAt xs i == primPackedAt ys i then go (i + 1)
+                         else False
+              in go 0
+       else eqLinked xs ys
+
+instance Ord a => Ord [a] where
+  compare [] [] = EQ
+  compare [] _ = LT
+  compare _ [] = GT
+  compare (x:xs) (y:ys) = case compare x y of { EQ -> compare xs ys; order -> order }
+
+instance Show a => Show [a] where
+  showsPrec _ = showList
+
+-- =========================================================================
+-- Read Combinators & Built-in Read Instances
+-- =========================================================================
+
+skipSpaces :: Str -> Str
+skipSpaces s =
+  let n = strLen s
+      go i = if i < n && isSpace (strAt s i) then go (i + 1) else i
+      k = go 0
+  in if k == 0 then s else strSlice s k (n - k)
+
+skipSpacesChars :: String -> String
+skipSpacesChars (c:cs) | isSpace c = skipSpacesChars cs
+skipSpacesChars cs = cs
+
+matchStrPrefix :: Str -> String -> Maybe String
+matchStrPrefix tok cs0 =
+  let n = strLen tok
+      go i cs =
+        if i >= n then Just cs
+        else case cs of
+               (c:rs) | c == strAt tok i -> go (i + 1) rs
+               _ -> Nothing
+  in go 0 cs0
+
+readLit :: Str -> ReadS ()
+readLit tok s0 =
+  case matchStrPrefix tok (skipSpacesChars s0) of
+    Just rest -> [((), rest)]
+    Nothing   -> []
+
+isReadSymChar :: Char -> Bool
+isReadSymChar c =
+  c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '*' ||
+  c == '+' || c == '.' || c == '/' || c == '<' || c == '=' || c == '>' ||
+  c == '?' || c == '@' || c == '\\' || c == '^' || c == '|' || c == '-' ||
+  c == '~' || c == ':'
+
+isReadPuncChar :: Char -> Bool
+isReadPuncChar c =
+  c == '(' || c == ')' || c == '[' || c == ']' || c == ',' || c == '{' || c == '}' || c == ';'
+
+readConTok :: Str -> ReadS ()
+readConTok tok s0 =
+  let s = skipSpacesChars s0
+  in if listNull s || strLen tok == 0 then []
+     else if isReadSymChar (strAt tok 0) then
+       let (hd, tl) = span isReadSymChar s
+       in if strEq (strFromChars hd) tok then [((), tl)] else []
+     else
+       let isIdChar c = isAlphaNum c || c == '_' || c == '\''
+           (hd, tl) = span isIdChar s
+       in if strEq (strFromChars hd) tok then [((), tl)] else []
+
+readFieldTok :: Str -> ReadS ()
+readFieldTok = readConTok
+
+readParenMand :: ReadS a -> ReadS a
+readParenMand g s =
+  concatMap (\(_, s1) ->
+    concatMap (\(x, s2) ->
+      concatMap (\(_, s3) -> [(x, s3)]) (readLit ")" s2)
+    ) (readParenOpt g s1)
+  ) (readLit "(" s)
+
+readParenOpt :: ReadS a -> ReadS a
+readParenOpt g s = g s ++ readParenMand g s
+
+readParen :: Bool -> ReadS a -> ReadS a
+readParen b g s = if b then readParenMand g s else readParenOpt g s
+
+readMaybe :: Read a => String -> Maybe a
+readMaybe s =
+  let go [] = Nothing
+      go ((x, rest) : xs) =
+        if listNull (skipSpacesChars rest) then Just x else go xs
+  in go (readsPrec 0 s)
+
+read :: Read a => String -> a
+read s =
+  case readMaybe s of
+    Just x  -> x
+    Nothing -> panic (strAppend "read: no parse: " (strFromChars s))
+
+readIntUnsigned :: Bool -> ReadS Int
+readIntUnsigned isNeg s0 =
+  let s1 = skipSpacesChars s0
+      mDigits = if isNeg then
+                  case s1 of { ('-':rs) -> Just rs; _ -> Nothing }
+                else Just s1
+      go (c:cs) acc | isDigit c = go cs (acc * 10 - (ord c - ord '0'))
+      go cs     acc             = (acc, cs)
+  in case mDigits of
+       Just (c:cs) | isDigit c ->
+         let (negVal, rest) = go (c:cs) 0
+             val = if isNeg then negVal else negate negVal
+         in [(val, rest)]
+       _ -> []
+
+instance Read Int where
+  readsPrec d s =
+    readParen False (readIntUnsigned False) s ++
+    readParen (d > 6) (readIntUnsigned True) s
+
+readFloatSlice :: Bool -> ReadS Str
+readFloatSlice isNeg s0 =
+  let s1 = skipSpacesChars s0
+      (pfx, s2) =
+        if isNeg then
+          case s1 of { ('-':rs) -> (['-'], rs); _ -> ([], []) }
+        else ([], s1)
+  in case s2 of
+       (c:_) | isDigit c ->
+         let (d1, r1) = span isDigit s2
+             (frac, r2) =
+               case r1 of
+                 ('.':c2:rs2) | isDigit c2 ->
+                   let (d2, r2') = span isDigit (c2:rs2)
+                   in ('.' : d2, r2')
+                 _ -> ([], r1)
+             (expP, r3) =
+               case r2 of
+                 (ec:rs2) | ec == 'e' || ec == 'E' ->
+                   let (sgn, rs3) = case rs2 of
+                                      (sc:rs3') | sc == '+' || sc == '-' -> ([sc], rs3')
+                                      _ -> ([], rs2)
+                       (d3, r3') = span isDigit rs3
+                   in if listNull d3 then ([], r2) else (ec : sgn ++ d3, r3')
+                 _ -> ([], r2)
+         in [(strFromChars (pfx ++ d1 ++ frac ++ expP), r3)]
+       _ -> []
+
+instance Read Double where
+  readsPrec d s =
+    readParen False (\s1 -> map (\(t, r) -> (fromDecimal t, r)) (readFloatSlice False s1)) s ++
+    readParen (d > 6) (\s1 -> map (\(t, r) -> (fromDecimal t, r)) (readFloatSlice True s1)) s
+
+instance Read Float where
+  readsPrec d s =
+    readParen False (\s1 -> map (\(t, r) -> (fromDecimal t, r)) (readFloatSlice False s1)) s ++
+    readParen (d > 6) (\s1 -> map (\(t, r) -> (fromDecimal t, r)) (readFloatSlice True s1)) s
+
+readHexDigitVal :: Char -> Int
+readHexDigitVal c =
+  if c >= '0' && c <= '9' then ord c - ord '0'
+  else if c >= 'a' && c <= 'f' then ord c - ord 'a' + 10
+  else if c >= 'A' && c <= 'F' then ord c - ord 'A' + 10
+  else -1
+
+readEscapeChars :: String -> Maybe (Maybe Char, String)
+readEscapeChars [] = Nothing
+readEscapeChars (c:cs) =
+  if c == 'n' then Just (Just '\n', cs)
+  else if c == 'r' then Just (Just '\r', cs)
+  else if c == 't' then Just (Just '\t', cs)
+  else if c == 'a' then Just (Just '\a', cs)
+  else if c == 'b' then Just (Just '\b', cs)
+  else if c == 'f' then Just (Just '\f', cs)
+  else if c == 'v' then Just (Just '\v', cs)
+  else if c == '\\' then Just (Just '\\', cs)
+  else if c == '\'' then Just (Just '\'', cs)
+  else if c == '"' then Just (Just '"', cs)
+  else if c == '&' then Just (Nothing, cs)
+  else if c == 'x' then
+    let go (h:hs) acc cnt | readHexDigitVal h >= 0 = go hs (acc * 16 + readHexDigitVal h) (cnt + 1)
+        go hs     acc cnt                          = (acc, cnt, hs)
+        (val, cnt, rest) = go cs 0 0
+    in if cnt > 0 && val <= 1114111 then Just (Just (chr val), rest) else Nothing
+  else if c == 'o' then
+    let go (h:hs) acc cnt | h >= '0' && h <= '7' = go hs (acc * 8 + (ord h - ord '0')) (cnt + 1)
+        go hs     acc cnt                        = (acc, cnt, hs)
+        (val, cnt, rest) = go cs 0 0
+    in if cnt > 0 && val <= 1114111 then Just (Just (chr val), rest) else Nothing
+  else if isDigit c then
+    let go (h:hs) acc | isDigit h = go hs (acc * 10 + (ord h - ord '0'))
+        go hs     acc             = (acc, hs)
+        (val, rest) = go (c:cs) 0
+    in if val <= 1114111 then Just (Just (chr val), rest) else Nothing
+  else case (c, cs) of
+    ('N', 'U':'L':rest) -> Just (Just '\0', rest)
+    _ -> Nothing
+
+readCharRaw :: ReadS Char
+readCharRaw s0 =
+  case skipSpacesChars s0 of
+    ('\'':'\\':rs) ->
+      case readEscapeChars rs of
+        Just (Just ch, '\'':rest) -> [(ch, rest)]
+        _ -> []
+    ('\'':ch:'\'':rest) | ch /= '\'' -> [(ch, rest)]
+    _ -> []
+
+readStringRaw :: ReadS String
+readStringRaw s0 =
+  let go []     _   = []
+      go (c:cs) acc =
+        if c == '"' then [(reverse acc, cs)]
+        else if c == '\\' then
+          case readEscapeChars cs of
+            Just (Just ch, rest) -> go rest (ch : acc)
+            Just (Nothing, rest) -> go rest acc
+            Nothing -> []
+        else go cs (c : acc)
+  in case skipSpacesChars s0 of
+       ('"':rs) -> go rs []
+       _        -> []
+
+readStrRaw :: ReadS Str
+readStrRaw s = map (\(cs, r) -> (strFromChars cs, r)) (readStringRaw s)
+
+instance Read Char where
+  readsPrec _ = readParen False readCharRaw
+  readList = readParen False readStringRaw
+
+instance Read Str where
+  readsPrec _ = readParen False readStrRaw
+
+readListRest :: Read a => [a] -> ReadS [a]
+readListRest acc s =
+  concatMap (\(_, s1) -> [(reverse acc, s1)]) (readLit "]" s) ++
+  concatMap (\(_, s1) ->
+    concatMap (\(x, s2) -> readListRest (x : acc) s2) (readsPrec 0 s1)
+  ) (readLit "," s)
+
+readListRaw :: Read a => ReadS [a]
+readListRaw s =
+  concatMap (\(_, s1) ->
+    concatMap (\(_, s2) -> [([], s2)]) (readLit "]" s1) ++
+    concatMap (\(x, s2) -> readListRest [x] s2) (readsPrec 0 s1)
+  ) (readLit "[" s)
+
+readListDefault :: Read a => ReadS [a]
+readListDefault = readParen False readListRaw
+
+readListPrecDefault :: Read a => ReadPrec [a]
+readListPrecDefault = readS_to_Prec (\_ -> readListDefault)
+
+lexChars :: ReadS Lexeme
+lexChars s0 =
+  case skipSpacesChars s0 of
+    [] -> []
+    s@(c:cs) ->
+      if isReadPuncChar c then [(Punc [c], cs)]
+      else if c == '\'' then map (\(ch, r) -> (Char ch, r)) (readCharRaw s)
+      else if c == '"'  then map (\(st, r) -> (String st, r)) (readStringRaw s)
+      else if isAlpha c || c == '_' then
+        let (hd, tl) = span (\ch -> isAlphaNum ch || ch == '_' || ch == '\'') s
+        in [(Ident hd, tl)]
+      else if isDigit c then
+        map (\(num, r) -> (Number (strToChars num), r)) (readFloatSlice False s)
+      else if isReadSymChar c then
+        let (hd, tl) = span isReadSymChar s
+        in [(Symbol hd, tl)]
+      else []
+
+lexP :: ReadPrec Lexeme
+lexP = readS_to_Prec (\_ -> lexChars)
+
+instance Read a => Read [a] where
+  readsPrec _ = readList
+
+-- =========================================================================
+-- Low-level Conversions & Bitwise Primitives
+-- =========================================================================
 
 floatToDouble :: Float -> Double
 floatToDouble = _primitive "fast.f64.convert"
@@ -247,7 +1978,31 @@ shlI = _primitive "fast.shlI"
 shrI :: Int -> Int -> Int
 shrI = _primitive "fast.shrI"
 
--- Bool and basic combinators
+ashrI :: Int -> Int -> Int
+ashrI = _primitive "fast.ashrI"
+
+uquotI :: Int -> Int -> Int
+uquotI = _primitive "fast.uquot"
+
+uremI :: Int -> Int -> Int
+uremI = _primitive "fast.urem"
+
+ultI :: Int -> Int -> Bool
+ultI = _primitive "fast.ult"
+
+uleI :: Int -> Int -> Bool
+uleI = _primitive "fast.ule"
+
+ugtI :: Int -> Int -> Bool
+ugtI = _primitive "fast.ugt"
+
+ugeI :: Int -> Int -> Bool
+ugeI = _primitive "fast.uge"
+
+-- =========================================================================
+-- Bool, Functions, Tuples, Maybe, Either Combinators
+-- =========================================================================
+
 (&&) :: Bool -> Bool -> Bool
 True  && y = y
 False && _ = False
@@ -284,39 +2039,32 @@ fst (x, _) = x
 snd :: (a, b) -> b
 snd (_, y) = y
 
--- IO monad combinators
-(>>=) :: IO a -> (a -> IO b) -> IO b
-m >>= k = IO (\w -> unIO (k (unIO m w)) w)
+curry :: ((a, b) -> c) -> a -> b -> c
+curry f x y = f (x, y)
 
-(>>) :: IO a -> IO b -> IO b
-m >> k = IO (\w -> let r = unIO m w in unIO k w)
+uncurry :: (a -> b -> c) -> (a, b) -> c
+uncurry f (x, y) = f x y
 
-return :: a -> IO a
-return x = IO (\_ -> x)
+maybe :: b -> (a -> b) -> Maybe a -> b
+maybe z _ Nothing  = z
+maybe _ f (Just x) = f x
 
-mapM_ :: (a -> IO b) -> [a] -> IO ()
-mapM_ f xs = IO (\w ->
-  let go []     = ()
-      go (a:as) = let r = unIO (f a) w in go as
-  in go xs)
+either :: (a -> c) -> (b -> c) -> Either a b -> c
+either f _ (Left x)  = f x
+either _ g (Right y) = g y
 
-forM_ :: [a] -> (a -> IO b) -> IO ()
-forM_ xs f = mapM_ f xs
+until :: (a -> Bool) -> (a -> a) -> a -> a
+until p f x = if p x then x else until p f (f x)
 
-when :: Bool -> IO () -> IO ()
-when True  act = act
-when False _   = return ()
+error :: PutStr s => s -> a
+error s = panic (toStr s)
 
-unless :: Bool -> IO () -> IO ()
-unless True  _   = return ()
-unless False act = act
+undefined :: a
+undefined = panic "Prelude.undefined"
 
--- Char predicates (Char = Int)
-ord :: Char -> Int
-ord c = c
-
-chr :: Int -> Char
-chr n = n
+-- =========================================================================
+-- Char Predicates & Strings
+-- =========================================================================
 
 isDigit :: Char -> Bool
 isDigit c = c >= '0' && c <= '9'
@@ -336,7 +2084,6 @@ isAlphaNum c = isAlpha c || isDigit c
 isSpace :: Char -> Bool
 isSpace c = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
 
--- Strings
 strLen :: Str -> Int
 strLen = _primitive "fast.strLen"
 
@@ -373,17 +2120,10 @@ primStrCopy :: Str -> Int -> Str -> Str
 primStrCopy = _primitive "fast.strCopy"
 
 strFromChars :: [Char] -> Str
-strFromChars cs =
-  let n  = length cs
-      s0 = primStrAlloc n
-      go []     _ s = s
-      go (c:xs) i s = go xs (i + 1) (primStrPoke s i c)
-  in go cs 0 s0
+strFromChars = _primitive "fast.strFromChars"
 
 strToChars :: Str -> [Char]
-strToChars s =
-  let go i acc = if i < 0 then acc else go (i - 1) (strAt s i : acc)
-  in go (strLen s - 1) []
+strToChars = _primitive "fast.strToChars"
 
 strConcat :: [Str] -> Str
 strConcat ss =
@@ -396,15 +2136,46 @@ strConcat ss =
 strNull :: Str -> Bool
 strNull s = strLen s == 0
 
--- Tail-recursive list operations
--- Append to a packed prefix. The optional initial capacity is in elements.
+lines :: Str -> [Str]
+lines s =
+  let n = strLen s
+      go i start acc =
+        if i >= n then
+          if start < n then reverse (strSlice s start (n - start) : acc)
+          else reverse acc
+        else if strAt s i == '\n' then
+          go (i + 1) (i + 1) (strSlice s start (i - start) : acc)
+        else go (i + 1) start acc
+  in if n == 0 then [] else go 0 0 []
+
+unlines :: [Str] -> Str
+unlines ss = strConcat (concatMap (\s -> [s, "\n"]) ss)
+
+words :: Str -> [Str]
+words s =
+  let n = strLen s
+      skipSp i = if i < n && isSpace (strAt s i) then skipSp (i + 1) else i
+      scanWd i = if i < n && not (isSpace (strAt s i)) then scanWd (i + 1) else i
+      go i acc =
+        let a = skipSp i
+        in if a >= n then reverse acc
+           else let b = scanWd a in go b (strSlice s a (b - a) : acc)
+  in go 0 []
+
+unwords :: [Str] -> Str
+unwords []     = ""
+unwords (x:xs) = strConcat (x : concatMap (\w -> [" ", w]) xs)
+
+-- =========================================================================
+-- Tail-Recursive List Operations
+-- =========================================================================
+
 primListSnoc :: Int -> [a] -> a -> [a]
 primListSnoc = _primitive "fast.listSnoc"
 
 snoc :: [a] -> a -> [a]
 snoc xs x = primListSnoc 0 xs x
 
--- A signed length for packed views, zero for ordinary cons cells and [].
 primListSpan :: [a] -> Int
 primListSpan = _primitive "fast.listSpan"
 
@@ -414,16 +2185,42 @@ reverse = _primitive "fast.listReverse"
 primPackedAt :: [a] -> Int -> a
 primPackedAt = _primitive "fast.packedAt"
 
+primListAppend :: [a] -> [a] -> [a]
+primListAppend = _primitive "fast.listAppend"
+
+primListSlice :: [a] -> Int -> Int -> [a]
+primListSlice = _primitive "fast.listSlice"
+
+primListAlloc :: Int -> [a]
+primListAlloc = _primitive "fast.listAlloc"
+
+primListPoke :: [a] -> Int -> a -> [a]
+primListPoke = _primitive "fast.listPoke"
+
 map :: (a -> b) -> [a] -> [b]
 map f xs =
-  let cap = abs (primListSpan xs)
-  in foldl (\acc x -> primListSnoc cap acc (f x)) [] xs
+  let n = abs (primListSpan xs)
+  in if n /= 0 then
+       let buf = primListAlloc n
+           go i b = if i == n then b else go (i + 1) (primListPoke b i (f (primPackedAt xs i)))
+       in go 0 buf
+     else foldl (\acc x -> snoc acc (f x)) [] xs
 
 filter :: (a -> Bool) -> [a] -> [a]
-filter p xs = foldl (\acc x -> if p x then snoc acc x else acc) [] xs
+filter p xs =
+  let n = abs (primListSpan xs)
+  in if n /= 0 then
+       let buf = primListAlloc n
+           go i j b =
+             if i == n then primListSlice b 0 j
+             else let x = primPackedAt xs i
+                  in if p x then go (i + 1) (j + 1) (primListPoke b j x)
+                     else go (i + 1) j b
+       in go 0 0 buf
+     else foldl (\acc x -> if p x then snoc acc x else acc) [] xs
 
-foldl :: (b -> a -> b) -> b -> [a] -> b
-foldl f z xs =
+listFoldl :: (b -> a -> b) -> b -> [a] -> b
+listFoldl f z xs =
   let packed ys n i acc = if i == n then acc
                           else packed ys n (i + 1) (f acc (primPackedAt ys i))
       go acc ys = let n = abs (primListSpan ys)
@@ -431,29 +2228,45 @@ foldl f z xs =
                      else case ys of { [] -> acc; (a:as) -> go (f acc a) as }
   in go z xs
 
-foldr :: (a -> b -> b) -> b -> [a] -> b
-foldr f z xs = foldl (\acc x -> f x acc) z (reverse xs)
+listFoldr :: (a -> b -> b) -> b -> [a] -> b
+listFoldr _ z []     = z
+listFoldr f z (x:xs) = f x (listFoldr f z xs)
 
-length :: [a] -> Int
-length xs =
+listFoldl1 :: (a -> a -> a) -> [a] -> a
+listFoldl1 f (x:xs) = listFoldl f x xs
+listFoldl1 _ []     = panic "foldl1: empty list"
+
+listFoldr1 :: (a -> a -> a) -> [a] -> a
+listFoldr1 _ []     = panic "foldr1: empty list"
+listFoldr1 f xs     =
+  case reverse xs of
+    (lastX:revInit) -> listFoldl (\acc x -> f x acc) lastX revInit
+    [] -> panic "foldr1: empty list"
+
+scanl :: (b -> a -> b) -> b -> [a] -> [b]
+scanl f z xs =
+  let go _   []     acc = reverse acc
+      go cur (a:as) acc = let nxt = f cur a in go nxt as (nxt : acc)
+  in go z xs [z]
+
+scanr :: (a -> b -> b) -> b -> [a] -> [b]
+scanr f z xs =
+  let go _   []     acc = acc
+      go cur (a:as) acc = let nxt = f a cur in go nxt as (nxt : acc)
+  in go z (reverse xs) [z]
+
+listLength :: [a] -> Int
+listLength xs =
   let go ys n = let k = primListSpan ys
                 in if k /= 0 then n + abs k
                    else case ys of { [] -> n; (_:as) -> go as (n + 1) }
   in go xs 0
 
 (++) :: [a] -> [a] -> [a]
-xs ++ ys =
-  let go []     acc = acc
-      go (a:as) acc = go as (a : acc)
-  in go (reverse xs) ys
+(++) = primListAppend
 
 concat :: [[a]] -> [a]
-concat xss =
-  let pushAll []     acc = acc
-      pushAll (a:as) acc = pushAll as (a : acc)
-      go []       acc = reverse acc
-      go (ys:yss) acc = go yss (pushAll ys acc)
-  in go xss []
+concat = _primitive "fast.listConcat"
 
 concatMap :: (a -> [b]) -> [a] -> [b]
 concatMap f xs =
@@ -483,9 +2296,27 @@ unzip ps =
       go ((a, b):xs) as bs = go xs (a : as) (b : bs)
   in go ps [] []
 
-null :: [a] -> Bool
-null []    = True
-null (_:_) = False
+zip3 :: [a] -> [b] -> [c] -> [(a, b, c)]
+zip3 xs ys zs =
+  let go (a:as) (b:bs) (c:cs) acc = go as bs cs ((a, b, c) : acc)
+      go _      _      _      acc = reverse acc
+  in go xs ys zs []
+
+zipWith3 :: (a -> b -> c -> d) -> [a] -> [b] -> [c] -> [d]
+zipWith3 f xs ys zs =
+  let go (a:as) (b:bs) (c:cs) acc = go as bs cs (f a b c : acc)
+      go _      _      _      acc = reverse acc
+  in go xs ys zs []
+
+unzip3 :: [(a, b, c)] -> ([a], [b], [c])
+unzip3 ps =
+  let go []            as bs cs = (reverse as, reverse bs, reverse cs)
+      go ((a, b, c):r) as bs cs = go r (a : as) (b : bs) (c : cs)
+  in go ps [] [] []
+
+listNull :: [a] -> Bool
+listNull []    = True
+listNull (_:_) = False
 
 head :: [a] -> a
 head (a:_) = a
@@ -496,91 +2327,214 @@ tail (_:as) = as
 tail []     = panic "tail: empty list"
 
 last :: [a] -> a
-last []     = panic "last: empty list"
-last (a:as) =
-  let go cur []     = cur
-      go _   (x:xs) = go x xs
-  in go a as
+last xs0 =
+  let go ys =
+        let n = abs (primListSpan ys)
+        in if n /= 0 then primPackedAt ys (n - 1)
+           else case ys of
+                  []     -> panic "last: empty list"
+                  (a:[]) -> a
+                  (_:as) -> go as
+  in go xs0
 
 init :: [a] -> [a]
-init []     = panic "init: empty list"
-init (a:as) =
-  let go _   []     acc = reverse acc
-      go cur (x:xs) acc = go x xs (cur : acc)
-  in go a as []
+init xs =
+  let n = abs (primListSpan xs)
+  in if n /= 0 then primListSlice xs 0 (n - 1)
+     else case xs of
+            []     -> panic "init: empty list"
+            (a:as) ->
+              let go cur ys acc =
+                    let m = abs (primListSpan ys)
+                    in if m /= 0 then primListAppend (snoc acc cur) (primListSlice ys 0 (m - 1))
+                       else case ys of
+                              []     -> acc
+                              (x:rs) -> go x rs (snoc acc cur)
+              in go a as []
+
+(!!) :: [a] -> Int -> a
+xs !! i0
+  | i0 < 0    = panic "(!!): negative index"
+  | otherwise =
+      let n = abs (primListSpan xs)
+      in if n /= 0 then
+           if i0 < n then primPackedAt xs i0 else panic "(!!): index too large"
+         else
+           let go []     _ = panic "(!!): index too large"
+               go (a:as) k = if k == 0 then a else go as (k - 1)
+           in go xs i0
 
 take :: Int -> [a] -> [a]
 take n xs =
-  let go k _      acc | k <= 0 = reverse acc
-      go _ []     acc          = reverse acc
-      go k (a:as) acc          = go (k - 1) as (a : acc)
-  in go n xs []
+  let m = abs (primListSpan xs)
+  in if m /= 0 then
+       if n <= 0 then [] else primListSlice xs 0 (if n < m then n else m)
+     else
+       let go k _      acc | k <= 0 = reverse acc
+           go _ []     acc          = reverse acc
+           go k (a:as) acc          = go (k - 1) as (a : acc)
+       in go n xs []
 
 drop :: Int -> [a] -> [a]
 drop n xs =
-  let go k ys     | k <= 0 = ys
-      go _ []              = []
-      go k (_:as)          = go (k - 1) as
-  in go n xs
+  let m = abs (primListSpan xs)
+  in if m /= 0 then
+       if n <= 0 then xs else if n >= m then [] else primListSlice xs n (m - n)
+     else
+       let go k ys | k <= 0 = ys
+           go _ []          = []
+           go k (_:as)      = go (k - 1) as
+       in go n xs
 
 splitAt :: Int -> [a] -> ([a], [a])
 splitAt n xs =
-  let go k ys     acc | k <= 0 = (reverse acc, ys)
-      go _ []     acc          = (reverse acc, [])
-      go k (a:as) acc          = go (k - 1) as (a : acc)
-  in go n xs []
+  let m = abs (primListSpan xs)
+  in if m /= 0 then
+       let k = if n <= 0 then 0 else if n >= m then m else n
+       in (primListSlice xs 0 k, primListSlice xs k (m - k))
+     else
+       let go k ys     acc | k <= 0 = (reverse acc, ys)
+           go _ []     acc          = (reverse acc, [])
+           go k (a:as) acc          = go (k - 1) as (a : acc)
+       in go n xs []
 
 span :: (a -> Bool) -> [a] -> ([a], [a])
 span p xs =
-  let go []     acc = (reverse acc, [])
-      go (a:as) acc = if p a then go as (a : acc) else (reverse acc, a : as)
-  in go xs []
+  let scanPacked ys n i =
+        if i == n then (ys, [])
+        else if p (primPackedAt ys i) then scanPacked ys n (i + 1)
+        else (primListSlice ys 0 i, primListSlice ys i (n - i))
+      n0 = abs (primListSpan xs)
+  in if n0 /= 0 then scanPacked xs n0 0
+     else
+       let go ys acc =
+             let m = abs (primListSpan ys)
+             in if m /= 0 then
+                  let (a, b) = scanPacked ys m 0
+                  in (primListAppend acc a, b)
+                else case ys of
+                       []     -> (acc, [])
+                       (a:as) -> if p a then go as (snoc acc a) else (acc, a : as)
+       in go xs []
+
+break :: (a -> Bool) -> [a] -> ([a], [a])
+break p = span (\x -> not (p x))
 
 takeWhile :: (a -> Bool) -> [a] -> [a]
 takeWhile p xs =
-  let go []     acc = reverse acc
-      go (a:as) acc = if p a then go as (a : acc) else reverse acc
-  in go xs []
+  let scanPacked ys n i =
+        if i == n then ys
+        else if p (primPackedAt ys i) then scanPacked ys n (i + 1)
+        else primListSlice ys 0 i
+      n0 = abs (primListSpan xs)
+  in if n0 /= 0 then scanPacked xs n0 0
+     else
+       let go ys acc =
+             let m = abs (primListSpan ys)
+             in if m /= 0 then primListAppend acc (scanPacked ys m 0)
+                else case ys of
+                       []     -> acc
+                       (a:as) -> if p a then go as (snoc acc a) else acc
+       in go xs []
 
 dropWhile :: (a -> Bool) -> [a] -> [a]
 dropWhile p xs =
-  let go []     = []
-      go (a:as) = if p a then go as else a : as
+  let scanPacked ys n i =
+        if i == n then []
+        else if p (primPackedAt ys i) then scanPacked ys n (i + 1)
+        else primListSlice ys i (n - i)
+      go ys =
+        let m = abs (primListSpan ys)
+        in if m /= 0 then scanPacked ys m 0
+           else case ys of
+                  []     -> []
+                  (a:as) -> if p a then go as else a : as
   in go xs
 
 replicate :: Int -> a -> [a]
 replicate n x =
-  let go k acc = if k <= 0 then acc else go (k - 1) (primListSnoc n acc x)
-  in go n []
+  if n <= 0 then []
+  else
+    let buf = primListAlloc n
+        go i b = if i == n then b else go (i + 1) (primListPoke b i x)
+    in go 0 buf
 
-sum :: Num a => [a] -> a
-sum xs = foldl (+) 0 xs
+listSum :: Num a => [a] -> a
+listSum xs = listFoldl (+) 0 xs
 
-and :: [Bool] -> Bool
-and []     = True
-and (b:bs) = if b then and bs else False
+listProduct :: Num a => [a] -> a
+listProduct xs = listFoldl (*) 1 xs
 
-or :: [Bool] -> Bool
-or []     = False
-or (b:bs) = if b then True else or bs
+listMaximum :: Ord a => [a] -> a
+listMaximum = listFoldl1 max
 
-any :: (a -> Bool) -> [a] -> Bool
-any _ []     = False
-any p (a:as) = if p a then True else any p as
+listMinimum :: Ord a => [a] -> a
+listMinimum = listFoldl1 min
 
-all :: (a -> Bool) -> [a] -> Bool
-all _ []     = True
-all p (a:as) = if p a then all p as else False
+and :: Foldable t => t Bool -> Bool
+and t =
+  let go []     = True
+      go (b:bs) = if b then go bs else False
+  in go (toList t)
+
+or :: Foldable t => t Bool -> Bool
+or t =
+  let go []     = False
+      go (b:bs) = if b then True else go bs
+  in go (toList t)
+
+any :: Foldable t => (a -> Bool) -> t a -> Bool
+any p t =
+  let xs = toList t
+      n  = abs (primListSpan xs)
+  in if n /= 0 then
+       let go i = if i == n then False else if p (primPackedAt xs i) then True else go (i + 1)
+       in go 0
+     else
+       let go []     = False
+           go (a:as) = if p a then True else go as
+       in go xs
+
+all :: Foldable t => (a -> Bool) -> t a -> Bool
+all p t =
+  let xs = toList t
+      n  = abs (primListSpan xs)
+  in if n /= 0 then
+       let go i = if i == n then True else if p (primPackedAt xs i) then go (i + 1) else False
+       in go 0
+     else
+       let go []     = True
+           go (a:as) = if p a then go as else False
+       in go xs
 
 elemBy :: (a -> a -> Bool) -> a -> [a] -> Bool
-elemBy _  _ []     = False
-elemBy eq x (a:as) = if eq x a then True else elemBy eq x as
+elemBy eq x xs =
+  let n = abs (primListSpan xs)
+  in if n /= 0 then
+       let go i = if i == n then False else if eq x (primPackedAt xs i) then True else go (i + 1)
+       in go 0
+     else
+       let go []     = False
+           go (a:as) = if eq x a then True else go as
+       in go xs
+
+listElem :: Eq a => a -> [a] -> Bool
+listElem = elemBy (==)
+
+notElem :: (Foldable t, Eq a) => a -> t a -> Bool
+notElem x xs = not (elem x xs)
 
 lookupBy :: (k -> k -> Bool) -> k -> [(k, v)] -> Maybe v
 lookupBy _  _ []          = Nothing
 lookupBy eq k ((a, v):xs) = if eq k a then Just v else lookupBy eq k xs
 
--- IO primitives and helpers
+lookup :: Eq a => a -> [(a, b)] -> Maybe b
+lookup = lookupBy (==)
+
+-- =========================================================================
+-- IO Primitives, Regions & Mutable Refs
+-- =========================================================================
+
 primPrintInt :: Int -> World -> ()
 primPrintInt = _primitive "fast.printInt"
 
@@ -665,26 +2619,29 @@ panic = _primitive "fast.panic"
 putInt :: Int -> IO ()
 putInt n = IO (\w -> primPutInt 1 n w)
 
-putStr :: Str -> IO ()
-putStr s = IO (\w -> primPutStr 1 s w)
+putStr :: PutStr s => s -> IO ()
+putStr s = IO (\w -> primPutStr 1 (toStr s) w)
 
-putStrLn :: Str -> IO ()
-putStrLn s = IO (\w -> let r = primPutStr 1 s w in primPutChar 1 '\n' w)
+putStrLn :: PutStr s => s -> IO ()
+putStrLn s = IO (\w -> let _ = primPutStr 1 (toStr s) w in primPutChar 1 '\n' w)
 
-ePutStr :: Str -> IO ()
-ePutStr s = IO (\w -> primPutStr 2 s w)
+print :: Show a => a -> IO ()
+print x = putStrLn (show x)
 
-ePutStrLn :: Str -> IO ()
-ePutStrLn s = IO (\w -> let r = primPutStr 2 s w in primPutChar 2 '\n' w)
+ePutStr :: PutStr s => s -> IO ()
+ePutStr s = IO (\w -> primPutStr 2 (toStr s) w)
+
+ePutStrLn :: PutStr s => s -> IO ()
+ePutStrLn s = IO (\w -> let _ = primPutStr 2 (toStr s) w in primPutChar 2 '\n' w)
 
 putChar :: Char -> IO ()
 putChar c = IO (\w -> primPutChar 1 c w)
 
-hPutStr :: Int -> Str -> IO ()
-hPutStr fd s = IO (\w -> primPutStr fd s w)
+hPutStr :: PutStr s => Int -> s -> IO ()
+hPutStr fd s = IO (\w -> primPutStr fd (toStr s) w)
 
-hPutStrLn :: Int -> Str -> IO ()
-hPutStrLn fd s = IO (\w -> let r = primPutStr fd s w in primPutChar fd '\n' w)
+hPutStrLn :: PutStr s => Int -> s -> IO ()
+hPutStrLn fd s = IO (\w -> let _ = primPutStr fd (toStr s) w in primPutChar fd '\n' w)
 
 hPutInt :: Int -> Int -> IO ()
 hPutInt fd n = IO (\w -> primPutInt fd n w)
@@ -698,8 +2655,14 @@ openOut path = IO (\w -> primOpenOut path w)
 fileExists :: Str -> IO Bool
 fileExists path = IO (\w -> primFileExists path w)
 
-readFile :: Str -> IO Str
-readFile path = IO (\w -> primReadFile path w)
+readFile :: (PutStr p, IsString s) => p -> IO s
+readFile path = IO (\w -> fromStrLit (primReadFile (toStr path) w))
+
+writeFile :: (PutStr p, PutStr s) => p -> s -> IO ()
+writeFile path content = do
+  fd <- openOut (toStr path)
+  hPutStr fd (toStr content)
+  hClose fd
 
 getArgs :: IO [Str]
 getArgs = IO (\w ->
@@ -716,16 +2679,15 @@ getEnv name = IO (\w ->
 system :: [Str] -> IO Int
 system args =
   IO (\w ->
-    let r0 = primProcReset w
+    let _ = primProcReset w
     in let feed []     = ()
-           feed (a:as) = let r = primProcArg a w in feed as
-       in let r1 = feed args
+           feed (a:as) = let _ = primProcArg a w in feed as
+       in let _ = feed args
           in primProcRun w)
 
 exitWith :: Int -> IO a
 exitWith code = IO (\w -> primExit code w)
 
--- Explicit regions and mutable Refs (region-free contents only)
 primWithRegion :: Int -> (World -> a) -> World -> a
 primWithRegion = _primitive "fast.withRegion"
 
@@ -749,3 +2711,220 @@ readRef r = IO (\w -> primReadRef r w)
 
 writeRef :: Ref a -> a -> IO ()
 writeRef r x = IO (\w -> primWriteRef r x w)
+
+-- =========================================================================
+-- Extended Handle I/O, Structured IOError, Errno & Raw FFI Memory Primitives
+-- =========================================================================
+
+primOpenMode :: Str -> Int -> World -> Int
+primOpenMode = _primitive "fast.openMode"
+
+primHFlush :: Int -> World -> ()
+primHFlush = _primitive "fast.hFlush"
+
+primHGetChar :: Int -> World -> Int
+primHGetChar = _primitive "fast.hGetChar"
+
+primHLookAhead :: Int -> World -> Int
+primHLookAhead = _primitive "fast.hLookAhead"
+
+primHGetLine :: Int -> World -> Str
+primHGetLine = _primitive "fast.hGetLine"
+
+primHGetContents :: Int -> World -> Str
+primHGetContents = _primitive "fast.hGetContents"
+
+primHIsEOF :: Int -> World -> Bool
+primHIsEOF = _primitive "fast.hIsEOF"
+
+primHSeek :: Int -> Int -> Int -> World -> Int
+primHSeek = _primitive "fast.hSeek"
+
+primHTell :: Int -> World -> Int
+primHTell = _primitive "fast.hTell"
+
+primHFileSize :: Int -> World -> Int
+primHFileSize = _primitive "fast.hFileSize"
+
+primHIsSeekable :: Int -> World -> Bool
+primHIsSeekable = _primitive "fast.hIsSeekable"
+
+primHIsOpen :: Int -> World -> Bool
+primHIsOpen = _primitive "fast.hIsOpen"
+
+primHIsReadable :: Int -> World -> Bool
+primHIsReadable = _primitive "fast.hIsReadable"
+
+primHIsWritable :: Int -> World -> Bool
+primHIsWritable = _primitive "fast.hIsWritable"
+
+primHSetBuf :: Int -> Int -> Int -> World -> ()
+primHSetBuf = _primitive "fast.hSetBuf"
+
+primHGetBuf :: Int -> World -> Int
+primHGetBuf = _primitive "fast.hGetBuf"
+
+primGetErrno :: World -> Int
+primGetErrno = _primitive "fast.getErrno"
+
+primSetErrno :: Int -> World -> ()
+primSetErrno = _primitive "fast.setErrno"
+
+primIoTryEnter :: World -> ()
+primIoTryEnter = _primitive "fast.ioTryEnter"
+
+primIoTryExit :: World -> ()
+primIoTryExit = _primitive "fast.ioTryExit"
+
+primIoHasErr :: World -> Bool
+primIoHasErr = _primitive "fast.ioHasErr"
+
+primIoClearErr :: World -> ()
+primIoClearErr = _primitive "fast.ioClearErr"
+
+primIoRaise :: Int -> Int -> Str -> Str -> Str -> World -> ()
+primIoRaise = _primitive "fast.ioRaise"
+
+primIoErrKind :: World -> Int
+primIoErrKind = _primitive "fast.ioErrKind"
+
+primIoErrHandle :: World -> Int
+primIoErrHandle = _primitive "fast.ioErrHandle"
+
+primIoErrLoc :: World -> Str
+primIoErrLoc = _primitive "fast.ioErrLoc"
+
+primIoErrMsg :: World -> Str
+primIoErrMsg = _primitive "fast.ioErrMsg"
+
+primIoErrFile :: World -> Str
+primIoErrFile = _primitive "fast.ioErrFile"
+
+primIoZero :: World -> a
+primIoZero = _primitive "fast.ioZero"
+
+primZeroVal :: () -> a
+primZeroVal = _primitive "fast.zeroVal"
+
+primRefToAddr :: Ref a -> Int
+primRefToAddr = _primitive "fast.refToAddr"
+
+primAddrToRef :: Int -> Ref a
+primAddrToRef = _primitive "fast.addrToRef"
+
+-- Raw FFI Memory Primitives
+primPeekI8 :: Int -> World -> Int
+primPeekI8 = _primitive "fast.peekI8"
+
+primPeekI16 :: Int -> World -> Int
+primPeekI16 = _primitive "fast.peekI16"
+
+primPeekI32 :: Int -> World -> Int
+primPeekI32 = _primitive "fast.peekI32"
+
+primPeekI64 :: Int -> World -> Int
+primPeekI64 = _primitive "fast.peekI64"
+
+primPeekU8 :: Int -> World -> Int
+primPeekU8 = _primitive "fast.peekU8"
+
+primPeekU16 :: Int -> World -> Int
+primPeekU16 = _primitive "fast.peekU16"
+
+primPeekU32 :: Int -> World -> Int
+primPeekU32 = _primitive "fast.peekU32"
+
+primPeekF32 :: Int -> World -> Float
+primPeekF32 = _primitive "fast.peekF32"
+
+primPeekF64 :: Int -> World -> Double
+primPeekF64 = _primitive "fast.peekF64"
+
+primPokeI8 :: Int -> Int -> World -> ()
+primPokeI8 = _primitive "fast.pokeI8"
+
+primPokeI16 :: Int -> Int -> World -> ()
+primPokeI16 = _primitive "fast.pokeI16"
+
+primPokeI32 :: Int -> Int -> World -> ()
+primPokeI32 = _primitive "fast.pokeI32"
+
+primPokeI64 :: Int -> Int -> World -> ()
+primPokeI64 = _primitive "fast.pokeI64"
+
+primPokeF32 :: Int -> Float -> World -> ()
+primPokeF32 = _primitive "fast.pokeF32"
+
+primPokeF64 :: Int -> Double -> World -> ()
+primPokeF64 = _primitive "fast.pokeF64"
+
+primAllocaBytes :: Int -> World -> Int
+primAllocaBytes = _primitive "fast.allocaBytes"
+
+primCopyMem :: Int -> Int -> Int -> World -> ()
+primCopyMem = _primitive "fast.copyMem"
+
+primMoveMem :: Int -> Int -> Int -> World -> ()
+primMoveMem = _primitive "fast.moveMem"
+
+primFillMem :: Int -> Int -> Int -> World -> ()
+primFillMem = _primitive "fast.fillMem"
+
+primCstrLen :: Int -> World -> Int
+primCstrLen = _primitive "fast.cstrLen"
+
+data IOErrorType
+  = UserErrorType
+  | DoesNotExistType
+  | AlreadyExistsType
+  | AlreadyInUseType
+  | FullErrorType
+  | EOFErrorType
+  | IllegalOperationType
+  | PermissionErrorType
+  deriving (Eq, Ord, Enum, Bounded, Show)
+
+data IOError = IOError IOErrorType Str Str (Maybe Int) (Maybe Str)
+  deriving (Eq)
+
+instance Show IOError where
+  showsPrec _ (IOError _ loc msg _ mfile) =
+    let locP = if strNull loc then id else showString (strToChars loc) . showString ": "
+        fileP = case mfile of { Just f | not (strNull f) -> showString (strToChars f) . showString ": "; _ -> id }
+    in locP . fileP . showString (strToChars msg)
+
+userError :: String -> IOError
+userError s = IOError UserErrorType "user error" (strFromChars s) Nothing Nothing
+
+ioError :: IOError -> IO a
+ioError (IOError ty loc msg mh mf) = IO (\w ->
+  let k = fromEnum ty
+      h = case mh of { Just fd -> fd; Nothing -> -1 }
+      f = case mf of { Just fp -> fp; Nothing -> "" }
+      _ = primIoRaise k h loc msg f w
+  in primIoZero w)
+
+readPendingIOError :: World -> IOError
+readPendingIOError w =
+  let ty = toEnum (primIoErrKind w)
+      h  = primIoErrHandle w
+      mh = if h < 0 then Nothing else Just h
+      loc = primIoErrLoc w
+      msg = primIoErrMsg w
+      f   = primIoErrFile w
+      mf  = if strNull f then Nothing else Just f
+  in IOError ty loc msg mh mf
+
+catchIOError :: IO a -> (IOError -> IO a) -> IO a
+catchIOError (IO act) handler = IO (\w ->
+  let _ = primIoTryEnter w
+      res = act w
+      _ = primIoTryExit w
+  in if primIoHasErr w then
+       let err = readPendingIOError w
+           _ = primIoClearErr w
+       in unIO (handler err) w
+     else res)
+
+tryIOError :: IO a -> IO (Either IOError a)
+tryIOError act = catchIOError (fmap Right act) (\e -> return (Left e))

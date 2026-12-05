@@ -44,6 +44,7 @@ data Operand
   | OBool Bool
   | OUnit
   | OStr Str
+  | OStrList MTy Str
 
 data MRhs
   = RAtom Operand
@@ -85,17 +86,20 @@ mfInRegion (MFun _ _ _ ir _) = ir
 mfBody :: MFun -> [MStmt]
 mfBody (MFun _ _ _ _ b) = b
 
--- MProg layouts funs mainName
-data MProg = MProg [Layout] [MFun] Str
+-- MProg layouts funs mainName exports
+data MProg = MProg [Layout] [MFun] Str [FExport]
 
 mpLayouts :: MProg -> [Layout]
-mpLayouts (MProg ls _ _) = ls
+mpLayouts (MProg ls _ _ _) = ls
 
 mpFuns :: MProg -> [MFun]
-mpFuns (MProg _ fs _) = fs
+mpFuns (MProg _ fs _ _) = fs
 
 mpMain :: MProg -> Str
-mpMain (MProg _ _ m) = m
+mpMain (MProg _ _ m _) = m
+
+mpExports :: MProg -> [FExport]
+mpExports (MProg _ _ _ es) = es
 
 operandMTy :: Operand -> MTy
 operandMTy (OVar v)  = mvTy v
@@ -103,7 +107,8 @@ operandMTy (OInt _)  = MInt
 operandMTy (OFloat w _) = MFloat w
 operandMTy (OBool _) = MBool
 operandMTy OUnit     = MUnit
-operandMTy (OStr _)  = MStr
+operandMTy (OStr _)       = MStr
+operandMTy (OStrList t _) = t
 
 rhsOperands :: MRhs -> [Operand]
 rhsOperands (RAtom op)        = [op]
@@ -150,11 +155,14 @@ funFrameBytes layouts fn =
 -- =========================================================================
 
 data Dest = DVar MVar | DRet
-type LoopInfo = Maybe (Str, [MVar])
+data LoopMode
+  = LNone
+  | LTail Str [MVar]
+  | LCons Str [MVar] MVar Int
 
 lowerProgram :: FProg -> MProg
-lowerProgram (FProg layouts funs mainFn) =
-  MProg layouts (map lowerFun funs) mainFn
+lowerProgram (FProg layouts funs mainFn exps) =
+  MProg layouts (map lowerFun funs) mainFn exps
 
 hasTailSelfCall :: Str -> FExp -> Bool
 hasTailSelfCall self e =
@@ -167,21 +175,79 @@ hasTailSelfCall self e =
       case md of { Just d -> hasTailSelfCall self d; Nothing -> False }
     _ -> False
 
+mentionsCall :: Str -> FExp -> Bool
+mentionsCall self e =
+  case e of
+    FCall fn _      -> strEq fn self
+    FLet _ rhs b    -> mentionsCall self rhs || mentionsCall self b
+    FIf _ t f       -> mentionsCall self t || mentionsCall self f
+    FCase _ alts md ->
+      any (\(_, _, b) -> mentionsCall self b) alts ||
+      case md of { Just d -> mentionsCall self d; Nothing -> False }
+    FRegion _ b     -> mentionsCall self b
+    _               -> False
+
+atomIsVar :: Str -> Atom -> Bool
+atomIsVar nm (AVar (x, _)) = strEq nm x
+atomIsVar _  _             = False
+
+checkConsLoop :: Str -> Int -> FExp -> (Bool, Bool)
+checkConsLoop self layIdx e =
+  case e of
+    FLet (vn, _) (FCall fn _) (FAlloc (MList i) _ [h, AVar (t, _)])
+      | strEq fn self && i == layIdx && strEq vn t && not (atomIsVar vn h) ->
+        (True, True)
+    FLet _ rhs b ->
+      if mentionsCall self rhs then (False, False)
+      else checkConsLoop self layIdx b
+    FIf _ t f ->
+      let (ht, st) = checkConsLoop self layIdx t
+          (hf, sf) = checkConsLoop self layIdx f
+      in (ht || hf, st && sf)
+    FCase _ alts md ->
+      let step (hAcc, sAcc) (_, _, b) =
+            let (hb, sb) = checkConsLoop self layIdx b
+            in (hAcc || hb, sAcc && sb)
+          (ha, sa) = foldl step (False, True) alts
+      in case md of
+           Just d  -> let (hd, sd) = checkConsLoop self layIdx d in (ha || hd, sa && sd)
+           Nothing -> (ha, sa)
+    FRegion _ _ -> (False, False)
+    _ -> (False, not (mentionsCall self e))
+
 lowerFun :: FFun -> MFun
 lowerFun (FFun name fparams ret inReg fbody) =
   let params = map (\(n, t) -> MVar n t (if isScalarMTy t then SParamVal else SParamRef)) fparams
-      canLoop = all (\p -> isScalarMTy (mvTy p)) params && hasTailSelfCall name fbody
+      allScalar = all (\p -> isScalarMTy (mvTy p)) params
+      canTail = allScalar && hasTailSelfCall name fbody
+      consLay =
+        if not canTail && allScalar && inReg then
+          case ret of
+            MList i ->
+              let (hasC, safeC) = checkConsLoop name i fbody
+              in if hasC && safeC then Just i else Nothing
+            _ -> Nothing
+        else Nothing
       body =
-        if canLoop then
+        if canTail then
           let loopVars  = map (\p -> MVar (strAppend "lp_" (mvName p)) (mvTy p) SReg) params
               initStmts = map (\(lv, p) -> SSet lv (RAtom (OVar p))) (zip loopVars params)
               vmap0     = smFromList (map (\(p, lv) -> (mvName p, lv)) (zip params loopVars))
-              (loopBody, _) = lowerExp (Just (name, loopVars)) ret vmap0 DRet fbody 0
+              (loopBody, _) = lowerExp (LTail name loopVars) ret vmap0 DRet fbody 0
           in initStmts ++ [SLoop loopBody]
-        else
-          let vmap0 = smFromList (map (\p -> (mvName p, p)) params)
-              (ss, _) = lowerExp Nothing ret vmap0 DRet fbody 0
-          in ss
+        else case consLay of
+          Just layIdx ->
+            let loopVars  = map (\p -> MVar (strAppend "lp_" (mvName p)) (mvTy p) SReg) params
+                accVar    = MVar "trmc_acc" (MList layIdx) SReg
+                initStmts = SSet accVar (RConstCell layIdx 0)
+                          : map (\(lv, p) -> SSet lv (RAtom (OVar p))) (zip loopVars params)
+                vmap0     = smFromList (map (\(p, lv) -> (mvName p, lv)) (zip params loopVars))
+                (loopBody, _) = lowerExp (LCons name loopVars accVar layIdx) ret vmap0 DRet fbody 0
+            in initStmts ++ [SLoop loopBody]
+          Nothing ->
+            let vmap0 = smFromList (map (\p -> (mvName p, p)) params)
+                (ss, _) = lowerExp LNone ret vmap0 DRet fbody 0
+            in ss
   in MFun name params ret inReg body
 
 freshMVar :: Str -> MTy -> Storage -> Int -> (MVar, Int)
@@ -202,7 +268,8 @@ lowerAtom _    (AInt k)      = OInt k
 lowerAtom _    (AFloat w k)  = OFloat w k
 lowerAtom _    (ABool b)     = OBool b
 lowerAtom _    AUnit         = OUnit
-lowerAtom _    (AStr s)      = OStr s
+lowerAtom _    (AStr s)       = OStr s
+lowerAtom _    (AStrList t s) = OStrList t s
 
 stmtsTerminate :: [MStmt] -> Bool
 stmtsTerminate []     = False
@@ -227,86 +294,115 @@ emitRhs retTy DRet     rhs cnt =
   let (tmp, cnt1) = freshMVar "ret" retTy (localStorage retTy) cnt
   in ([SSet tmp rhs, SReturn (OVar tmp)], cnt1)
 
-lowerExp :: LoopInfo -> MTy -> StrMap MVar -> Dest -> FExp -> Int -> ([MStmt], Int)
-lowerExp loopInfo retTy vmap dest fexp cnt =
-  case fexp of
-    FAtom a ->
-      let op = lowerAtom vmap a
-      in case dest of
-           DVar v -> ([SSet v (RAtom op)], cnt)
-           DRet   -> ([SReturn op], cnt)
-    FCall fn args ->
-      case (dest, loopInfo) of
-        (DRet, Just (selfName, loopVars)) ->
-          if strEq fn selfName then
-            let ops = map (lowerAtom vmap) args
-                mkTmps []     c acc = (reverse acc, c)
-                mkTmps (lv:r) c acc =
-                  let (t, c1) = freshMVar "tco" (mvTy lv) SReg c
-                  in mkTmps r c1 (t : acc)
-                (tmps, cnt1) = mkTmps loopVars cnt []
-                evalTmps   = map (\(t, op) -> SSet t (RAtom op)) (zip tmps ops)
-                updateVars = map (\(lv, t) -> SSet lv (RAtom (OVar t))) (zip loopVars tmps)
-            in (evalTmps ++ updateVars ++ [SContinue], cnt1)
-          else emitRhs retTy dest (RCall fn (map (lowerAtom vmap) args)) cnt
-        _ -> emitRhs retTy dest (RCall fn (map (lowerAtom vmap) args)) cnt
-    FPrim p args ->
-      emitRhs retTy dest (RPrim p (map (lowerAtom vmap) args)) cnt
-    FCon (MData layIdx) tag args ->
-      emitRhs retTy dest (RCon layIdx tag (map (lowerAtom vmap) args)) cnt
-    FCon t _ _ ->
-      die (strAppend "internal error: FCon with non-data type " (showMTy t))
-    FAlloc ty tag args ->
-      emitRhs retTy dest (RAlloc (boxedLayoutIndex ty) tag (map (lowerAtom vmap) args)) cnt
-    FConstCell ty tag ->
-      emitRhs retTy dest (RConstCell (boxedLayoutIndex ty) tag) cnt
-    FRegion cap body ->
-      let opCap = lowerAtom vmap cap
-      in case dest of
-           DVar v ->
-             let (bs, cnt1) = lowerExp Nothing retTy vmap (DVar v) body cnt
-             in ([SRegion opCap v bs], cnt1)
-           DRet ->
-             let (tmp, cnt1) = freshMVar "reg_ret" retTy (localStorage retTy) cnt
-                 (bs,  cnt2) = lowerExp Nothing retTy vmap (DVar tmp) body cnt1
-             in if stmtsTerminate bs
-                then ([SRegion opCap tmp bs], cnt2)
-                else ([SRegion opCap tmp bs, SReturn (OVar tmp)], cnt2)
-    FLet (vn, vt) rhs body ->
-      let mv = MVar vn vt (localStorage vt)
-          (s1, cnt1) = lowerExp loopInfo retTy vmap (DVar mv) rhs cnt
-      in if stmtsTerminate s1
-         then (s1, cnt1)
-         else
-           let (s2, cnt2) = lowerExp loopInfo retTy (smInsert vn mv vmap) dest body cnt1
-           in (s1 ++ s2, cnt2)
-    FIf c t e ->
-      let (st, cnt1) = lowerExp loopInfo retTy vmap dest t cnt
-          (se, cnt2) = lowerExp loopInfo retTy vmap dest e cnt1
-      in ([SIf (lowerAtom vmap c) st se], cnt2)
-    FCase a alts mdef ->
-      let opA = lowerAtom vmap a
-          (tagVar, cnt1) = freshMVar "tag" MInt SReg cnt
-          lowerAlts []     c acc = (reverse acc, c)
-          lowerAlts (al:r) c acc =
-            let (al', c1) = lowerAlt loopInfo retTy vmap dest opA al c
-            in lowerAlts r c1 (al' : acc)
-          (alts', cnt2) = lowerAlts alts cnt1 []
-          (defStmts, cnt3) =
-            case mdef of
-              Just d  -> lowerExp loopInfo retTy vmap dest d cnt2
-              Nothing -> ([STrap "impossible constructor tag"], cnt2)
-      in ([SSet tagVar (RTag opA), SSwitch (OVar tagVar) alts' defStmts], cnt3)
-    FTrap msg -> ([STrap msg], cnt)
-    FPanic a  -> ([SPanic (lowerAtom vmap a)], cnt)
-    FExit a   -> ([SExit (lowerAtom vmap a)], cnt)
+emitTailContinue :: [MVar] -> [Operand] -> Int -> ([MStmt], Int)
+emitTailContinue loopVars ops cnt =
+  let mkTmps []     c acc = (reverse acc, c)
+      mkTmps (lv:r) c acc =
+        let (t, c1) = freshMVar "tco" (mvTy lv) SReg c
+        in mkTmps r c1 (t : acc)
+      (tmps, cnt1) = mkTmps loopVars cnt []
+      evalTmps   = map (\(t, op) -> SSet t (RAtom op)) (zip tmps ops)
+      updateVars = map (\(lv, t) -> SSet lv (RAtom (OVar t))) (zip loopVars tmps)
+  in (evalTmps ++ updateVars ++ [SContinue], cnt1)
 
-lowerAlt :: LoopInfo -> MTy -> StrMap MVar -> Dest -> Operand -> (Int, [FVar], FExp) -> Int -> ((Int, [MStmt]), Int)
-lowerAlt loopInfo retTy vmap dest opA (tag, fvars, body) cnt =
+emitConsBase :: MTy -> MVar -> FExp -> StrMap MVar -> Int -> ([MStmt], Int)
+emitConsBase retTy acc fexp vmap cnt =
+  case fexp of
+    FConstCell (MList _) 0 -> ([SReturn (OVar acc)], cnt)
+    FAtom a ->
+      let (outV, cnt1) = freshMVar "trmc_out" retTy SReg cnt
+      in ([SSet outV (RPrim "fast.listAppend" [OVar acc, lowerAtom vmap a]), SReturn (OVar outV)], cnt1)
+    _ ->
+      let (baseV, cnt1) = freshMVar "trmc_base" retTy SReg cnt
+          (bs, cnt2)    = lowerExp LNone retTy vmap (DVar baseV) fexp cnt1
+          (outV, cnt3)  = freshMVar "trmc_out" retTy SReg cnt2
+      in if stmtsTerminate bs then (bs, cnt2)
+         else (bs ++ [SSet outV (RPrim "fast.listAppend" [OVar acc, OVar baseV]), SReturn (OVar outV)], cnt3)
+
+lowerExp :: LoopMode -> MTy -> StrMap MVar -> Dest -> FExp -> Int -> ([MStmt], Int)
+lowerExp loopMode retTy vmap dest fexp cnt =
+  case (dest, loopMode, fexp) of
+    (DRet, LCons selfName loopVars acc layIdx, FLet (vn, _) (FCall fn args) (FAlloc (MList i) _ [h, AVar (t, _)]))
+      | strEq fn selfName && i == layIdx && strEq vn t && not (atomIsVar vn h) ->
+        let snocStmt = SSet acc (RPrim "fast.listSnoc" [OInt 8, OVar acc, lowerAtom vmap h])
+            (contStmts, cnt1) = emitTailContinue loopVars (map (lowerAtom vmap) args) cnt
+        in (snocStmt : contStmts, cnt1)
+    (DRet, LCons _ _ acc _, FAtom _)         -> emitConsBase retTy acc fexp vmap cnt
+    (DRet, LCons _ _ acc _, FCall _ _)       -> emitConsBase retTy acc fexp vmap cnt
+    (DRet, LCons _ _ acc _, FPrim _ _)       -> emitConsBase retTy acc fexp vmap cnt
+    (DRet, LCons _ _ acc _, FAlloc _ _ _)    -> emitConsBase retTy acc fexp vmap cnt
+    (DRet, LCons _ _ acc _, FConstCell _ _)  -> emitConsBase retTy acc fexp vmap cnt
+    _ ->
+      case fexp of
+        FAtom a ->
+          let op = lowerAtom vmap a
+          in case dest of
+               DVar v -> ([SSet v (RAtom op)], cnt)
+               DRet   -> ([SReturn op], cnt)
+        FCall fn args ->
+          case (dest, loopMode) of
+            (DRet, LTail selfName loopVars) ->
+              if strEq fn selfName then
+                emitTailContinue loopVars (map (lowerAtom vmap) args) cnt
+              else emitRhs retTy dest (RCall fn (map (lowerAtom vmap) args)) cnt
+            _ -> emitRhs retTy dest (RCall fn (map (lowerAtom vmap) args)) cnt
+        FPrim p args ->
+          emitRhs retTy dest (RPrim p (map (lowerAtom vmap) args)) cnt
+        FCon (MData layIdx) tag args ->
+          emitRhs retTy dest (RCon layIdx tag (map (lowerAtom vmap) args)) cnt
+        FCon t _ _ ->
+          die (strAppend "internal error: FCon with non-data type " (showMTy t))
+        FAlloc ty tag args ->
+          emitRhs retTy dest (RAlloc (boxedLayoutIndex ty) tag (map (lowerAtom vmap) args)) cnt
+        FConstCell ty tag ->
+          emitRhs retTy dest (RConstCell (boxedLayoutIndex ty) tag) cnt
+        FRegion cap body ->
+          let opCap = lowerAtom vmap cap
+          in case dest of
+               DVar v ->
+                 let (bs, cnt1) = lowerExp LNone retTy vmap (DVar v) body cnt
+                 in ([SRegion opCap v bs], cnt1)
+               DRet ->
+                 let (tmp, cnt1) = freshMVar "reg_ret" retTy (localStorage retTy) cnt
+                     (bs,  cnt2) = lowerExp LNone retTy vmap (DVar tmp) body cnt1
+                 in if stmtsTerminate bs
+                    then ([SRegion opCap tmp bs], cnt2)
+                    else ([SRegion opCap tmp bs, SReturn (OVar tmp)], cnt2)
+        FLet (vn, vt) rhs body ->
+          let mv = MVar vn vt (localStorage vt)
+              (s1, cnt1) = lowerExp LNone retTy vmap (DVar mv) rhs cnt
+          in if stmtsTerminate s1
+             then (s1, cnt1)
+             else
+               let (s2, cnt2) = lowerExp loopMode retTy (smInsert vn mv vmap) dest body cnt1
+               in (s1 ++ s2, cnt2)
+        FIf c t e ->
+          let (st, cnt1) = lowerExp loopMode retTy vmap dest t cnt
+              (se, cnt2) = lowerExp loopMode retTy vmap dest e cnt1
+          in ([SIf (lowerAtom vmap c) st se], cnt2)
+        FCase a alts mdef ->
+          let opA = lowerAtom vmap a
+              (tagVar, cnt1) = freshMVar "tag" MInt SReg cnt
+              lowerAlts []     c acc = (reverse acc, c)
+              lowerAlts (al:r) c acc =
+                let (al', c1) = lowerAlt loopMode retTy vmap dest opA al c
+                in lowerAlts r c1 (al' : acc)
+              (alts', cnt2) = lowerAlts alts cnt1 []
+              (defStmts, cnt3) =
+                case mdef of
+                  Just d  -> lowerExp loopMode retTy vmap dest d cnt2
+                  Nothing -> ([STrap "impossible constructor tag"], cnt2)
+          in ([SSet tagVar (RTag opA), SSwitch (OVar tagVar) alts' defStmts], cnt3)
+        FTrap msg -> ([STrap msg], cnt)
+        FPanic a  -> ([SPanic (lowerAtom vmap a)], cnt)
+        FExit a   -> ([SExit (lowerAtom vmap a)], cnt)
+
+lowerAlt :: LoopMode -> MTy -> StrMap MVar -> Dest -> Operand -> (Int, [FVar], FExp) -> Int -> ((Int, [MStmt]), Int)
+lowerAlt loopMode retTy vmap dest opA (tag, fvars, body) cnt =
   let mvs      = map (\(fn, ft) -> MVar fn ft (localStorage ft)) fvars
       extracts = map (\(idx, mv) -> SSet mv (RField opA tag idx)) (zipIdx mvs)
       vmap'    = foldl (\m mv -> smInsert (mvName mv) mv m) vmap mvs
-      (bodyStmts, cnt1) = lowerExp loopInfo retTy vmap' dest body cnt
+      (bodyStmts, cnt1) = lowerExp loopMode retTy vmap' dest body cnt
   in ((tag, extracts ++ bodyStmts), cnt1)
 
 -- =========================================================================
@@ -328,7 +424,8 @@ showOperand (OInt k)  = showInt k
 showOperand (OFloat w k) = showAtom (AFloat w k)
 showOperand (OBool b) = if b then "true" else "false"
 showOperand OUnit     = "()"
-showOperand (OStr s)  = strConcat ["\"", s, "\""]
+showOperand (OStr s)       = strConcat ["\"", s, "\""]
+showOperand (OStrList _ s) = strConcat ["\"", s, "\"L"]
 
 showMRhs :: MRhs -> Str
 showMRhs (RAtom op)        = showOperand op
@@ -367,7 +464,7 @@ showMStmt ind stmt =
        SExit op   -> strConcat [pad, "exit ", showOperand op, "\n"]
 
 showMProg :: MProg -> Str
-showMProg (MProg layouts funs mainFn) =
+showMProg (MProg layouts funs mainFn _) =
   strConcat
     [ "=== MIR Layouts ===\n"
     , strConcat (map (\(i, Layout nm cons boxed) ->

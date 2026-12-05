@@ -1,14 +1,17 @@
 module Fhs.Classes where
 import Fhs.Util
 import Fhs.StrMap
+import Fhs.IntMap
 import Fhs.Syntax
 import Fhs.Types
 import Fhs.Derive (DerivedInstance)
 
--- Method names are canonical. The first quantified variable of a method
--- scheme is always the class parameter, even for result-only methods.
-data ClassInfo = ClassInfo SLoc [Str] (StrMap Scheme) (StrMap [Decl])
-data InstanceInfo = InstanceInfo SLoc Ty [Pred] (StrMap [Decl])
+-- Method names are canonical. The first k quantified variables of a method
+-- scheme are always the k class parameters in declaration order.
+-- ClassInfo loc params funDeps closedSupers methodSigs defaultEqns
+data ClassInfo = ClassInfo SLoc [Str] [([Int], [Int])] [Pred] (StrMap Scheme) (StrMap [Decl])
+-- InstanceInfo loc headTys context methodEqns
+data InstanceInfo = InstanceInfo SLoc [Ty] [Pred] (StrMap [Decl])
 -- Class declarations, instances by class, and the owner of each method.
 data ClassEnv = ClassEnv (StrMap ClassInfo) (StrMap [InstanceInfo]) (StrMap Str)
 
@@ -20,6 +23,18 @@ getClass loc cls classes =
   case smLookup cls classes of
     Just info -> info
     Nothing   -> dieLoc loc (strAppend "unknown class: " cls)
+
+ciParams :: ClassInfo -> [Str]
+ciParams (ClassInfo _ ps _ _ _ _) = ps
+
+ciFunDeps :: ClassInfo -> [([Int], [Int])]
+ciFunDeps (ClassInfo _ _ fds _ _ _) = fds
+
+paramIndexOf :: SLoc -> [Str] -> Str -> Int
+paramIndexOf loc params v =
+  let go _ [] = dieLoc loc (strAppend "unknown class parameter in functional dependency: " v)
+      go i (p:ps) = if strEq p v then i else go (i + 1) ps
+  in go 0 params
 
 methodEquations :: StrMap Scheme -> [Decl] -> StrMap [Decl]
 methodEquations sigs ds =
@@ -33,92 +48,362 @@ methodEquations sigs ds =
   in foldr add smEmpty ds
 
 collectClass :: TypeEnv -> StrMap ClassInfo -> Decl -> StrMap ClassInfo
-collectClass te classes (DClass loc ctx cls param members) =
-  let superclass (PConstraint l q v) =
-        if strEq v param then showQName q else dieLoc l "superclass must constrain the class parameter"
+collectClass te classes (DClass loc ctx cls params rawFds members) =
+  let checkParamDup [] _ = ()
+      checkParamDup (v:vs) seen =
+        if elemStr v seen then dieLoc loc (strAppend "duplicate class parameter: " v)
+        else checkParamDup vs (v : seen)
+      _ = checkParamDup params []
+      fds = map (\(ls, rs) -> (map (paramIndexOf loc params) ls, map (paramIndexOf loc params) rs)) rawFds
+      superPreds = contextPreds te params ctx
       addSig m (DSig l names ps pt) =
         let Scheme vs preds ty = ptypeToScheme l te ps pt
-            sig = Scheme (param : filter (\v -> not (strEq v param)) vs) (IsIn cls (TVar param) : preds) ty
+            extraVs = filter (\v -> not (elemStr v params)) vs
+            sig = Scheme (params ++ extraVs) (IsIn cls (map TVar params) : preds) ty
             insert acc nm = if smMember nm acc then dieLoc l (strAppend "duplicate method: " nm)
                             else smInsert nm sig acc
-        in if elemStr param vs then foldl insert m names
+        in if any (\p -> elemStr p vs) params then foldl insert m names
            else dieLoc l "class parameter must occur in the method type"
       addSig m _ = m
       sigs = foldl addSig smEmpty members
-  in smInsert cls (ClassInfo loc (map superclass ctx) sigs (methodEquations sigs members)) classes
+  in smInsert cls (ClassInfo loc params fds superPreds sigs (methodEquations sigs members)) classes
 collectClass _ classes _ = classes
 
--- Fully applied instance heads make each context variable a proper
--- subterm of the head. Resolution therefore terminates structurally.
-validHeadType :: StrMap DataInfo -> Ty -> Bool
-validHeadType datas (TCon c ts) =
-  let arity = case smLookup c datas of
-                Just di -> length (diTyVars di)
-                Nothing -> case getTupleArity c of
-                             Just n -> n
-                             Nothing -> if strEq c tyConRef then 1 else if strEq c "->" then 2 else 0
-  in length ts == arity && all (validHeadType datas) ts
-validHeadType datas (TFun a b) = validHeadType datas a && validHeadType datas b
-validHeadType _ _ = True
+-- =========================================================================
+-- Kind Inference & Checking (Haskell 2010 HKT)
+-- =========================================================================
 
-headsOverlap :: Ty -> Ty -> Bool
-headsOverlap a b =
-  let av = freeTyVarsTy a
-      bv = freeTyVarsTy b
-      fresh start vs = map (\(i, v) -> (v, TMeta (start + i))) (zipIdx vs)
-  in case unify (substTy (fresh 0 av) a) (substTy (fresh (length av) bv) b) emptySubst of
-       Right _ -> True
-       Left _  -> False
+data KindState = KindState (IntMap Kind) Int
 
-collectInstance :: TypeEnv -> StrMap DataInfo -> StrMap ClassInfo -> StrMap [InstanceInfo] -> Decl -> StrMap [InstanceInfo]
-collectInstance te datas classes instances (DInstance loc ps q pt members) =
+freshKMeta :: KindState -> (Kind, KindState)
+freshKMeta (KindState s n) = (KMeta n, KindState s (n + 1))
+
+freshKMetas :: Int -> KindState -> ([Kind], KindState)
+freshKMetas k0 st0 =
+  let go k st acc =
+        if k <= 0 then (reverse acc, st)
+        else let (km, st1) = freshKMeta st
+             in go (k - 1) st1 (km : acc)
+  in go k0 st0 []
+
+unifyKindAt :: SLoc -> Kind -> Kind -> KindState -> KindState
+unifyKindAt loc k1 k2 (KindState s n) =
+  case unifyKind k1 k2 s of
+    Right s' -> KindState s' n
+    Left msg -> dieLoc loc (strAppend "kind mismatch: " msg)
+
+builtinTyConKinds :: StrMap Kind
+builtinTyConKinds =
+  smFromList
+    [ ("Int",    KStar)
+    , ("Float",  KStar)
+    , ("Double", KStar)
+    , ("Bool",   KStar)
+    , ("Str",    KStar)
+    , ("Char",   KStar)
+    , ("()",     KStar)
+    , ("[]",     KArr KStar KStar)
+    , ("Ref",    KArr KStar KStar)
+    , ("->",     KArr KStar (KArr KStar KStar))
+    ]
+
+lookupTyConKind :: SLoc -> StrMap Kind -> Str -> Kind
+lookupTyConKind loc kmap c =
+  case smLookup c kmap of
+    Just k -> k
+    Nothing ->
+      case getTupleArity c of
+        Just n  -> mkKArr (replicate n KStar) KStar
+        Nothing -> dieLoc loc (strAppend "unknown type constructor in kind check: " c)
+
+inferTyKind :: SLoc -> StrMap Kind -> [(Str, Kind)] -> Ty -> KindState -> (Kind, KindState)
+inferTyKind loc kmap venv ty st =
+  case ty of
+    TVar v ->
+      case lookupStr v venv of
+        Just k  -> (k, st)
+        Nothing -> freshKMeta st
+    TMeta _ -> freshKMeta st
+    TFun a b ->
+      let (ka, st1) = inferTyKind loc kmap venv a st
+          st2       = unifyKindAt loc ka KStar st1
+          (kb, st3) = inferTyKind loc kmap venv b st2
+          st4       = unifyKindAt loc kb KStar st3
+      in (KStar, st4)
+    TApp a b ->
+      let (ka, st1)   = inferTyKind loc kmap venv a st
+          (kb, st2)   = inferTyKind loc kmap venv b st1
+          (kRes, st3) = freshKMeta st2
+          st4         = unifyKindAt loc ka (KArr kb kRes) st3
+      in (kRes, st4)
+    TCon c args ->
+      let kHead = lookupTyConKind loc kmap c
+          applyArgs kf [] s = (kf, s)
+          applyArgs kf (arg:rest) s =
+            let (ka, s1)   = inferTyKind loc kmap venv arg s
+                (kRes, s2) = freshKMeta s1
+                s3         = unifyKindAt loc kf (KArr ka kRes) s2
+            in applyArgs kRes rest s3
+      in applyArgs kHead args st
+
+checkPredKind :: SLoc -> StrMap Kind -> StrMap [Kind] -> [(Str, Kind)] -> Pred -> KindState -> KindState
+checkPredKind loc kmap clsKs venv (IsIn cls tys) st =
+  if strEq cls "~" then
+    case tys of
+      [t1, t2] ->
+        let (k1, st1) = inferTyKind loc kmap venv t1 st
+            (k2, st2) = inferTyKind loc kmap venv t2 st1
+        in unifyKindAt loc k1 k2 st2
+      _ -> dieLoc loc "type equality (~) expects exactly two type arguments"
+  else case smLookup cls clsKs of
+    Nothing -> dieLoc loc (strAppend "unknown class: " cls)
+    Just expectedKs ->
+      if length tys /= length expectedKs
+      then dieLoc loc (strConcat ["wrong number of type arguments for class ", cls,
+                                  ": expected ", showInt (length expectedKs),
+                                  ", got ", showInt (length tys)])
+      else
+        let go [] [] s = s
+            go (t:ts) (ek:eks) s =
+              let (kt, s1) = inferTyKind loc kmap venv t s
+                  s2       = unifyKindAt loc kt ek s1
+              in go ts eks s2
+            go _ _ s = s
+        in go tys expectedKs st
+
+checkKinds :: TypeEnv -> [Decl] -> (StrMap Kind, StrMap [Kind])
+checkKinds te ds =
+  let -- 1. Assign fresh parameter kinds to all data, newtype, and class declarations
+      seedDecl (kmap, cks, st) d =
+        case d of
+          DData _ _ nm vs _ _ ->
+            let (pks, st1) = freshKMetas (length vs) st
+            in (smInsert nm (mkKArr pks KStar) kmap, cks, st1)
+          DNewtype _ _ nm vs _ _ ->
+            let (pks, st1) = freshKMetas (length vs) st
+            in (smInsert nm (mkKArr pks KStar) kmap, cks, st1)
+          DClass _ _ cls params _ _ ->
+            let (pks, st1) = freshKMetas (length params) st
+            in (kmap, smInsert cls pks cks, st1)
+          _ -> (kmap, cks, st)
+      (kmap0, cks0, st0) = foldl seedDecl (builtinTyConKinds, smEmpty, KindState imEmpty 0) ds
+      splitParamKs 0 _ = []
+      splitParamKs n (KArr a b) = a : splitParamKs (n - 1) b
+      splitParamKs _ _ = []
+      -- 2. Constrain data/newtype fields and class definitions
+      constrainDecl st d =
+        case d of
+          DData dloc dctx nm vs cs _ ->
+            let pks = splitParamKs (length vs) (lookupTyConKind noLoc kmap0 nm)
+                venv = zip vs pks
+                dpreds = contextPredsRaw te dctx
+                stD = foldl (\sa p -> checkPredKind dloc kmap0 cks0 venv p sa) st dpreds
+                checkField s (cloc, pt) =
+                  let (qvs, qctx, innerPt) = splitForallPType pt
+                      (qks, s0) = freshKMetas (length qvs) s
+                      fvenv = zip qvs qks ++ venv
+                      (kf, s1) = inferTyKind cloc kmap0 fvenv (expandTy cloc te (ptypeToTy innerPt)) s0
+                      s2 = unifyKindAt cloc kf KStar s1
+                      qpreds = contextPredsRaw te qctx
+                  in foldl (\sa p -> checkPredKind cloc kmap0 cks0 fvenv p sa) s2 qpreds
+                fields = concatMap (\(ConDecl cl _ fs _ _) -> map (\(_, pt) -> (cl, pt)) fs) cs
+            in foldl checkField stD fields
+          DNewtype dloc dctx nm vs (ConDecl cl _ fs _ _) _ ->
+            let pks = splitParamKs (length vs) (lookupTyConKind noLoc kmap0 nm)
+                venv = zip vs pks
+                dpreds = contextPredsRaw te dctx
+                stD = foldl (\sa p -> checkPredKind dloc kmap0 cks0 venv p sa) st dpreds
+                checkField s (_, pt) =
+                  let (qvs, qctx, innerPt) = splitForallPType pt
+                      (qks, s0) = freshKMetas (length qvs) s
+                      fvenv = zip qvs qks ++ venv
+                      (kf, s1) = inferTyKind cl kmap0 fvenv (expandTy cl te (ptypeToTy innerPt)) s0
+                      s2 = unifyKindAt cl kf KStar s1
+                      qpreds = contextPredsRaw te qctx
+                  in foldl (\sa p -> checkPredKind cl kmap0 cks0 fvenv p sa) s2 qpreds
+            in foldl checkField stD fs
+          DClass loc ctx cls params _ members ->
+            let pks = case smLookup cls cks0 of { Just ks -> ks; Nothing -> [] }
+                venv = zip params pks
+                supPreds = contextPreds te params ctx
+                st1 = foldl (\s p -> checkPredKind loc kmap0 cks0 venv p s) st supPreds
+                checkMeth s (DSig ml _ mctx mpt) =
+                  let (_, fctx, mbody) = splitForallPType mpt
+                      mty = expandTy ml te (ptypeToTy mbody)
+                      mpreds = contextPredsRaw te (mctx ++ fctx)
+                      allVs = nubStr (freeTyVarsTy mty ++ concatMap freeTyVarsPred mpreds)
+                      extraVs = filter (\v -> not (elemStr v params)) allVs
+                      (eks, s1) = freshKMetas (length extraVs) s
+                      mvenv = venv ++ zip extraVs eks
+                      (km, s2) = inferTyKind ml kmap0 mvenv mty s1
+                      s3 = unifyKindAt ml km KStar s2
+                  in foldl (\sa p -> checkPredKind ml kmap0 cks0 mvenv p sa) s3 mpreds
+                checkMeth s _ = s
+            in foldl checkMeth st1 members
+          _ -> st
+      KindState sub1 next1 = foldl constrainDecl st0 ds
+      -- 3. Zonk inferred kinds (defaulting unconstrained kind metas to *)
+      kmapZ = smFromList (map (\(k, kd) -> (k, zonkKind sub1 kd)) (smToList kmap0))
+      cksZ  = smFromList (map (\(c, ks) -> (c, map (zonkKind sub1) ks)) (smToList cks0))
+      -- 4. Validate all top-level type signatures and instance heads against zonked kinds
+      validateDecl st d =
+        case d of
+          DSig loc _ ctx pty ->
+            let (_, fctx, body) = splitForallPType pty
+                ty = expandTy loc te (ptypeToTy body)
+                preds = contextPredsRaw te (ctx ++ fctx)
+                vs = nubStr (freeTyVarsTy ty ++ concatMap freeTyVarsPred preds)
+                (vks, st1) = freshKMetas (length vs) st
+                venv = zip vs vks
+                (kt, st2) = inferTyKind loc kmapZ venv ty st1
+                st3 = unifyKindAt loc kt KStar st2
+            in foldl (\s p -> checkPredKind loc kmapZ cksZ venv p s) st3 preds
+          DInstance loc ctx q pts _ ->
+            let cls = showQName q
+                hdTys = map (\pt -> expandTy loc te (ptypeToTy pt)) pts
+                preds = contextPredsRaw te ctx
+                vs = nubStr (concatMap freeTyVarsTy hdTys ++ concatMap freeTyVarsPred preds)
+                (vks, st1) = freshKMetas (length vs) st
+                venv = zip vs vks
+                st2 = checkPredKind loc kmapZ cksZ venv (IsIn cls hdTys) st1
+            in foldl (\s p -> checkPredKind loc kmapZ cksZ venv p s) st2 preds
+          _ -> st
+      _ = foldl validateDecl (KindState imEmpty next1) ds
+  in (kmapZ, cksZ)
+
+-- =========================================================================
+-- Instance Collection, Superclass Closure & Context Reduction
+-- =========================================================================
+
+headsOverlap :: [Ty] -> [Ty] -> Bool
+headsOverlap as bs =
+  if length as /= length bs then False
+  else
+    let av = nubStr (concatMap freeTyVarsTy as)
+        bv = nubStr (concatMap freeTyVarsTy bs)
+        fresh start vs = map (\(i, v) -> (v, TMeta (start + i))) (zipIdx vs)
+        as' = map (substTy (fresh 0 av)) as
+        bs' = map (substTy (fresh (length av) bv)) bs
+        go [] [] _ = True
+        go (x:xs) (y:ys) st =
+          case unify x y st of
+            Right st1 -> go xs ys st1
+            Left _    -> False
+        go _ _ _ = False
+    in go as' bs' emptySubst
+
+collectInstance :: TypeEnv -> StrMap ClassInfo -> StrMap [InstanceInfo] -> Decl -> StrMap [InstanceInfo]
+collectInstance te classes instances (DInstance loc ps q pts members) =
   let cls = showQName q
-      ClassInfo _ _ sigs defaults = getClass loc cls classes
-      headTy = expandTy loc te (ptypeToTy pt)
-      ctx = contextPreds (freeTyVarsTy headTy) ps
+      ClassInfo _ params _ _ sigs defaults = getClass loc cls classes
+      headTys = map (\pt -> expandTy loc te (ptypeToTy pt)) pts
+      hdVars = nubStr (concatMap freeTyVarsTy headTys)
+      ctx = contextPredsRaw te ps
       defs = methodEquations sigs members
       required nm = not (smMember nm defs || smMember nm defaults)
       prev = case smLookup cls instances of { Just is -> is; Nothing -> [] }
-      overlap (InstanceInfo _ other _ _) = headsOverlap headTy other
-  in case headTy of
-       TVar _ -> dieLoc loc "instance head must have a type constructor"
-       _ -> if not (validHeadType datas headTy) then dieLoc loc (strAppend "wrong type constructor arity in instance head: " (showTy headTy))
-            else if any overlap prev then dieLoc loc (strAppend "overlapping instances for " (showPred (IsIn cls headTy)))
-            else case filter required (smKeys sigs) of
-                   nm : _ -> dieLoc loc (strAppend "missing method in instance: " nm)
-                   [] -> smInsert cls (InstanceInfo loc headTy ctx defs : prev) instances
-collectInstance _ _ _ instances _ = instances
+      overlap (InstanceInfo _ other _ _) = headsOverlap headTys other
+  in if length headTys /= length params
+     then dieLoc loc (strConcat ["wrong number of type arguments in instance head for ", cls])
+     else if all tyHeadIsVar headTys
+     then dieLoc loc "instance head must have at least one type constructor"
+     else if any overlap prev
+     then dieLoc loc (strAppend "overlapping instances for " (showPred (IsIn cls headTys)))
+     else case filter required (smKeys sigs) of
+            nm : _ -> dieLoc loc (strAppend "missing method in instance: " nm)
+            [] ->
+              let _ = hdVars
+              in smInsert cls (InstanceInfo loc headTys ctx defs : prev) instances
+collectInstance _ _ instances _ = instances
 
--- Close each superclass list once, including in diamond hierarchies.
+nubPreds :: [Pred] -> [Pred]
+nubPreds = go []
+  where
+    go acc [] = reverse acc
+    go acc (p:ps) =
+      if any (predEq p) acc then go acc ps
+      else go (p : acc) ps
+
+-- Close each superclass list once, including in diamond & multi-parameter hierarchies.
 closeClass :: StrMap ClassInfo -> [Str] -> StrMap ClassInfo -> Str -> StrMap ClassInfo
 closeClass raw path done cls =
   if smMember cls done then done
   else
-    let ClassInfo loc parents sigs defs = getClass noLoc cls raw
+    let ClassInfo loc params fds parents sigs defs = getClass noLoc cls raw
     in if elemStr cls path then dieLoc loc (strAppend "cyclic superclass: " cls)
        else
-         let done1 = foldl (closeClass raw (cls : path)) done parents
-             ancestors p = case getClass loc p done1 of { ClassInfo _ supers _ _ -> supers }
-             supers = nubStr (parents ++ concatMap ancestors parents)
-         in smInsert cls (ClassInfo loc supers sigs defs) done1
+         let parentNames = nubStr (map (\(IsIn p _) -> p) parents)
+             done1 = foldl (closeClass raw (cls : path)) done parentNames
+             expandParent p@(IsIn sCls sTys) =
+               if strEq sCls "~" then [p]
+               else case getClass loc sCls done1 of
+                 ClassInfo _ sParams _ sSupers _ _ ->
+                   let sub = zip sParams sTys
+                   in p : map (substPred sub) sSupers
+             supers = nubPreds (concatMap expandParent parents)
+         in smInsert cls (ClassInfo loc params fds supers sigs defs) done1
+
+determinedVars :: StrMap ClassInfo -> [Pred] -> [Str] -> [Str]
+determinedVars classes preds seed0 =
+  let step known =
+        let addPred acc (IsIn cls tys) =
+              if strEq cls "~" then
+                case tys of
+                  [t1, t2] ->
+                    let v1 = freeTyVarsTy t1
+                        v2 = freeTyVarsTy t2
+                        acc1 = if all (\v -> elemStr v acc) v1 then nubStr (acc ++ v2) else acc
+                    in if all (\v -> elemStr v acc1) v2 then nubStr (acc1 ++ v1) else acc1
+                  _ -> acc
+              else case smLookup cls classes of
+                Nothing -> acc
+                Just (ClassInfo _ _ fds _ _ _) ->
+                  let applyFd a (ls, rs) =
+                        let lvs = nubStr (concatMap (\i -> if i < length tys then freeTyVarsTy (nth tys i) else []) ls)
+                            rvs = nubStr (concatMap (\i -> if i < length tys then freeTyVarsTy (nth tys i) else []) rs)
+                        in if all (\v -> elemStr v a) lvs then nubStr (a ++ rvs) else a
+                  in foldl applyFd acc fds
+        in foldl addPred known preds
+      go k =
+        let k1 = step k
+        in if length k1 == length k then k else go k1
+  in go (nubStr seed0)
+
+checkSigAmbiguity :: TypeEnv -> StrMap ClassInfo -> Decl -> ()
+checkSigAmbiguity te classes (DSig loc _ ctx pty) =
+  let (_, fctx, body) = splitForallPType pty
+      ty = expandTy loc te (ptypeToTy body)
+      preds = contextPredsRaw te (ctx ++ fctx)
+      det = determinedVars classes preds (freeTyVarsTy ty)
+      checkP (IsIn _ tys) =
+        let fvs = nubStr (concatMap freeTyVarsTy tys)
+            checkV v = if elemStr v det then () else dieLoc loc (strAppend "ambiguous constraint variable: " v)
+        in map checkV fvs
+      _ = map checkP preds
+  in ()
+checkSigAmbiguity _ _ _ = ()
 
 buildClassEnv :: TypeEnv -> StrMap DataInfo -> [Decl] -> [DerivedInstance] -> ClassEnv
-buildClassEnv te datas ds derived =
+buildClassEnv te _ ds derived =
   let raw = foldl (collectClass te) smEmpty ds
       classes = foldl (closeClass raw []) smEmpty (smKeys raw)
-      addOwners m (cls, ClassInfo loc _ sigs _) =
+      allDecls = ds ++ map fst derived
+      _ = checkKinds te allDecls
+      _ = map (checkSigAmbiguity te classes) ds
+      addOwners m (cls, ClassInfo loc _ _ _ sigs _) =
         foldl (\acc nm -> if smMember nm acc then dieLoc loc (strAppend "duplicate method: " nm)
                           else smInsert nm cls acc) m (smKeys sigs)
       owners = foldl addOwners smEmpty (smToList classes)
-      instances = foldl (collectInstance te datas classes) smEmpty (ds ++ map fst derived)
-      fieldEntry (DInstance l _ q pt _, fields) =
-        (instanceName (showQName q) (expandTy l te (ptypeToTy pt)), fields)
+      instances = foldl (collectInstance te classes) smEmpty allDecls
+      fieldEntry (DInstance l _ q pts _, fields) =
+        (instanceName (showQName q) (map (\pt -> expandTy l te (ptypeToTy pt)) pts), fields)
       fieldEntry _ = die "internal error: invalid derived instance"
       env@(ClassEnv _ solved _) = inferDerivedContexts (smFromList (map fieldEntry derived)) (ClassEnv classes instances owners)
       missingSupers (cls, is) =
-        let ClassInfo _ supers _ _ = getClass noLoc cls classes
-            missing (InstanceInfo loc ty ctx _) =
-              map (\p -> (loc, p)) (concatMap (\s -> reducePred env loc ctx (IsIn s ty)) supers)
+        let ClassInfo _ params _ supers _ _ = getClass noLoc cls classes
+            missing (InstanceInfo loc tys ctx _) =
+              let sub = zip params tys
+              in map (\p -> (loc, p)) (concatMap (\s -> reducePred env loc ctx (substPred sub s)) supers)
         in concatMap missing is
   in case concatMap missingSupers (smToList solved) of
        [] -> env
@@ -126,7 +411,6 @@ buildClassEnv te datas ds derived =
 
 -- Start derived instances with empty contexts. Each round propagates field
 -- requirements through manual and derived heads, including mutual recursion.
--- Only constraints on a head variable survive reduction, a finite set.
 inferDerivedContexts :: StrMap [Ty] -> ClassEnv -> ClassEnv
 inferDerivedContexts fields env@(ClassEnv classes instances owners) =
   let add acc p = if any (\q -> impliesPred env q p) acc then acc
@@ -135,8 +419,9 @@ inferDerivedContexts fields env@(ClassEnv classes instances owners) =
         case smLookup (instanceName cls hd) fields of
           Nothing -> (False, i)
           Just fs ->
-            let ClassInfo _ supers _ _ = getClass loc cls classes
-                needs = map (IsIn cls) fs ++ map (\s -> IsIn s hd) supers
+            let ClassInfo _ params _ supers _ _ = getClass loc cls classes
+                sub = zip params hd
+                needs = map (\f -> IsIn cls [f]) fs ++ map (substPred sub) supers
                 wanted = concatMap (reducePred env loc ctx) needs
             in (not (null wanted), InstanceInfo loc hd (foldl add ctx wanted) defs)
       group (cls, is) =
@@ -155,6 +440,10 @@ matchHead (TVar v) ty sub =
 matchHead (TCon c ps) (TCon d ts) sub =
   if strEq c d then matchHeads ps ts sub else Nothing
 matchHead (TFun p q) (TFun a b) sub = matchHeads [p, q] [a, b] sub
+matchHead (TApp p q) ty sub =
+  case splitTApp ty of
+    Just (a, b) -> matchHeads [p, q] [a, b] sub
+    Nothing     -> Nothing
 matchHead _ _ _ = Nothing
 
 matchHeads :: [Ty] -> [Ty] -> [(Str, Ty)] -> Maybe [(Str, Ty)]
@@ -165,73 +454,200 @@ matchHeads (p:ps) (t:ts) sub =
     Nothing   -> Nothing
 matchHeads _ _ _ = Nothing
 
-findInstance :: ClassEnv -> SLoc -> Pred -> (InstanceInfo, [(Str, Ty)])
-findInstance (ClassEnv _ instances _) loc pred@(IsIn cls ty) =
-  let search [] = dieLoc loc (strAppend "no instance for " (showPred pred))
+findInstanceMaybe :: ClassEnv -> Pred -> Maybe (InstanceInfo, [(Str, Ty)])
+findInstanceMaybe (ClassEnv _ instances _) (IsIn cls tys) =
+  let search [] = Nothing
       search (i@(InstanceInfo _ hd _ _) : rest) =
-        case matchHead hd ty [] of
-          Just sub -> (i, sub)
+        case matchHeads hd tys [] of
+          Just sub -> Just (i, sub)
           Nothing  -> search rest
-  in case smLookup cls instances of { Just is -> search is; Nothing -> search [] }
+  in case smLookup cls instances of { Just is -> search is; Nothing -> Nothing }
+
+findInstance :: ClassEnv -> SLoc -> Pred -> (InstanceInfo, [(Str, Ty)])
+findInstance env loc pred =
+  case findInstanceMaybe env pred of
+    Just res -> res
+    Nothing  -> dieLoc loc (strAppend "no instance for " (showPred pred))
 
 impliesPred :: ClassEnv -> Pred -> Pred -> Bool
-impliesPred (ClassEnv classes _ _) (IsIn given a) (IsIn wanted b) =
-  tyEq a b && (strEq given wanted ||
-    (case getClass noLoc given classes of { ClassInfo _ supers _ _ -> elemStr wanted supers }))
+impliesPred (ClassEnv classes _ _) g@(IsIn given gTys) wanted@(IsIn wCls wTys) =
+  if strEq wCls "~" then
+    case wTys of
+      [a, b] -> tyEq a b || predEq g wanted
+      _      -> predEq g wanted
+  else if predEq g wanted then True
+  else if strEq given "~" then False
+  else
+    case getClass noLoc given classes of
+      ClassInfo _ params _ supers _ _ ->
+        let sub = zip params gTys
+        in any (\sp -> predEq (substPred sub sp) wanted) supers
 
--- Reduce structured predicates using instances and keep variable predicates
--- for generalization. Metas are checked before ordinary zonking defaults them.
+-- Non-failing check whether a ground predicate is satisfied by instances in ClassEnv.
+hasGroundInstance :: ClassEnv -> Pred -> Bool
+hasGroundInstance env = go 0
+  where
+    go depth p@(IsIn cls tys) =
+      if depth > 40 then False
+      else if strEq cls "~" then
+        case tys of
+          [a, b] -> tyEq a b
+          _      -> False
+      else
+        case findInstanceMaybe env p of
+          Just (InstanceInfo _ _ ctx _, sub) ->
+            all (\q -> go (depth + 1) (substPred sub q)) ctx
+          Nothing -> False
+
+-- Reduce structured predicates using instances and keep variable-headed predicates
+-- for generalization. Bounded depth guards flexible instances against loops.
 reducePred :: ClassEnv -> SLoc -> [Pred] -> Pred -> [Pred]
-reducePred env loc givens p@(IsIn _ ty) =
-  if any (\g -> impliesPred env g p) givens then []
-  else case ty of
-         TVar _  -> [p]
-         TMeta _ -> [p]
-         _ -> let (InstanceInfo _ _ ctx _, sub) = findInstance env loc p
-              in concatMap (\q -> reducePred env loc givens (substPred sub q)) ctx
+reducePred env loc givens = go 0
+  where
+    go depth p@(IsIn cls tys) =
+      if depth > 50 then dieLoc loc (strAppend "context reduction stack overflow for " (showPred p))
+      else if strEq cls "~" then
+        case tys of
+          [a, b] ->
+            if tyEq a b || any (\g -> impliesPred env g p) givens then []
+            else if null (freeTyVarsTy a) && null (freeTyVarsTy b) && null (freeMetasTy a) && null (freeMetasTy b)
+            then dieLoc loc (strConcat ["type equality failed: ", showTy a, " ~ ", showTy b])
+            else [p]
+          _ -> dieLoc loc "invalid type equality predicate"
+      else if any (\g -> impliesPred env g p) givens then []
+      else if all tyHeadIsVar tys then [p]
+      else
+        case findInstanceMaybe env p of
+          Just (InstanceInfo _ _ ctx _, sub) ->
+            concatMap (\q -> go (depth + 1) (substPred sub q)) ctx
+          Nothing ->
+            if any tyHeadIsVar tys then [p]
+            else dieLoc loc (strAppend "no instance for " (showPred p))
+
+-- Improve meta variables via equality predicates (~) and functional dependencies.
+improveWanted :: ClassEnv -> [Pred] -> Subst -> [(SLoc, Pred)] -> Subst
+improveWanted (ClassEnv classes instances _) givens sub0 wanted =
+  let unifyOrDie loc t1 t2 s =
+        case unify t1 t2 s of
+          Right s1 -> s1
+          Left msg -> dieLoc loc (strAppend "type inference failed: " msg)
+      unifyLists _ [] [] s = s
+      unifyLists loc (a:as) (b:bs) s = unifyLists loc as bs (unifyOrDie loc a b s)
+      unifyLists _ _ _ s = s
+      improveOne s (loc, IsIn cls tys0) =
+        let tys = map (applySubst s) tys0
+        in if strEq cls "~" then
+             case tys of
+               [a, b] -> unifyOrDie loc a b s
+               _      -> s
+           else case smLookup cls classes of
+             Nothing -> s
+             Just (ClassInfo _ _ fds _ _ _) ->
+               let instList = case smLookup cls instances of { Just is -> is; Nothing -> [] }
+                   stepInstEq stA (InstanceInfo _ hd ictx _) =
+                     let eqPs = filter (\(IsIn c _) -> strEq c "~") ictx
+                     in if null eqPs then stA
+                        else case matchHeads hd (map (applySubst stA) tys) [] of
+                               Nothing -> stA
+                               Just msub ->
+                                 foldl (\stB (IsIn _ etys) ->
+                                   case etys of
+                                     [e1, e2] -> unifyOrDie loc (substTy msub e1) (substTy msub e2) stB
+                                     _        -> stB) stA eqPs
+                   sEq = foldl stepInstEq s instList
+               in if null fds then sEq
+                  else
+                    let matchingGivens = filter (\(IsIn gc _) -> strEq gc cls) givens
+                        applyFd st (ls, rs) =
+                          let wLhs = map (\i -> applySubst st (nth tys i)) ls
+                              wRhs = map (\i -> applySubst st (nth tys i)) rs
+                              stepGiven stA (IsIn _ gtys) =
+                                let gLhs = map (\i -> nth gtys i) ls
+                                    gRhs = map (\i -> nth gtys i) rs
+                                in if tyListEq wLhs gLhs then unifyLists loc wRhs gRhs stA else stA
+                              st1 = foldl stepGiven st matchingGivens
+                              wLhs1 = map (\i -> applySubst st1 (nth tys i)) ls
+                              wRhs1 = map (\i -> applySubst st1 (nth tys i)) rs
+                              stepInst stA (InstanceInfo _ hd _ _) =
+                                let iLhs = map (\i -> nth hd i) ls
+                                    iRhs = map (\i -> nth hd i) rs
+                                in case matchHeads iLhs wLhs1 [] of
+                                     Nothing -> stA
+                                     Just msub ->
+                                       let rhsVs = nubStr (concatMap freeTyVarsTy iRhs)
+                                       in if all (\v -> case lookupStr v msub of { Just _ -> True; Nothing -> False }) rhsVs
+                                          then unifyLists loc wRhs1 (map (substTy msub) iRhs) stA
+                                          else stA
+                          in foldl stepInst st1 instList
+                    in foldl applyFd sEq fds
+      loop k s =
+        if k > 30 then s
+        else
+          let s1 = foldl improveOne s wanted
+          in if imSize s1 == imSize s then s1 else loop (k + 1) s1
+  in loop 0 sub0
 
 defaultName :: Str -> Str
 defaultName nm = strAppend nm "$default"
 
-instanceName :: Str -> Ty -> Str
-instanceName nm hd = strConcat [nm, "$inst$", showTy hd]
+instanceName :: Str -> [Ty] -> Str
+instanceName nm hd = strConcat [nm, "$inst$", strJoin "_" (map showTy hd)]
+
+extractEqSubst :: [Pred] -> [(Str, Ty)]
+extractEqSubst ps =
+  let step acc (IsIn cls [a, b]) | strEq cls "~" =
+        case (a, b) of
+          (TVar v, t) -> (v, t) : acc
+          (t, TVar v) -> (v, t) : acc
+          _           -> acc
+      step acc _ = acc
+  in foldl step [] ps
 
 -- Instance variables and method-only variables have independent scopes.
-instanceScheme :: Ty -> [Pred] -> Scheme -> Scheme
-instanceScheme hd ctx (Scheme (v:vs) (_:ps) ty) =
-  let extra = map (strAppend "$method$") vs
-      sub = (v, hd) : zip vs (map TVar extra)
-  in Scheme (freeTyVarsTy hd ++ extra) (ctx ++ map (substPred sub) ps) (substTy sub ty)
-instanceScheme _ _ _ = die "internal error: invalid method scheme"
+instanceScheme :: Int -> [Ty] -> [Pred] -> Scheme -> Scheme
+instanceScheme k hd ctx (Scheme allVs (_:ps) ty) =
+  let (cParams, vs) = splitAt k allVs
+      extra = map (strAppend "$method$") vs
+      sub = zip cParams hd ++ zip vs (map TVar extra)
+      hdVars = nubStr (concatMap freeTyVarsTy hd)
+      eqSub = extractEqSubst ctx
+      ty1 = substTy eqSub (substTy sub ty)
+      ps1 = map (substPred eqSub) (ctx ++ map (substPred sub) ps)
+  in Scheme (hdVars ++ extra) ps1 ty1
+instanceScheme _ _ _ _ = die "internal error: invalid method scheme"
 
 -- Public methods only contribute signatures. Implementations and defaults
 -- enter ordinary SCC inference under private names and have no entry roots.
 classBindings :: ClassEnv -> [(Str, Scheme, [Decl])]
 classBindings (ClassEnv classes instances _) =
-  let methods (ClassInfo _ _ sigs defaults) =
+  let methods (ClassInfo _ _ _ _ sigs defaults) =
         let binding (nm, sig) = (nm, sig, []) :
               (case smLookup nm defaults of { Just ds -> [(defaultName nm, sig, ds)]; Nothing -> [] })
         in concatMap binding (smToList sigs)
       implementations (cls, is) =
-        let ClassInfo _ _ sigs _ = getClass noLoc cls classes
+        let ClassInfo _ params _ _ sigs _ = getClass noLoc cls classes
+            k = length params
             impl (InstanceInfo loc hd ctx defs) =
               let binding (nm, ds) =
                     case smLookup nm sigs of
-                      Just sig -> (instanceName nm hd, instanceScheme hd ctx sig, ds)
+                      Just sig -> (instanceName nm hd, instanceScheme k hd ctx sig, ds)
                       Nothing  -> dieLoc loc (strAppend "unknown method: " nm)
               in map binding (smToList defs)
         in concatMap impl is
   in concatMap methods (smVals classes) ++ concatMap implementations (smToList instances)
 
 resolveMethod :: ClassEnv -> SLoc -> Str -> [Ty] -> (Str, [Ty])
-resolveMethod env@(ClassEnv _ _ owners) loc nm ts =
+resolveMethod env@(ClassEnv classes _ owners) loc nm ts =
   case smLookup nm owners of
     Nothing -> (nm, ts)
     Just cls ->
-      case ts of
-        ty : rest ->
-          let (InstanceInfo _ hd _ defs, sub) = findInstance env loc (IsIn cls ty)
-          in if smMember nm defs
-             then (instanceName nm hd, map (\v -> substTy sub (TVar v)) (freeTyVarsTy hd) ++ rest)
-             else (defaultName nm, ts)
-        [] -> dieLoc loc (strAppend "missing class type argument for " nm)
+      let ClassInfo _ params _ _ _ _ = getClass loc cls classes
+          k = length params
+      in if length ts < k then dieLoc loc (strAppend "missing class type argument for " nm)
+         else
+           let (hdArgs, rest) = splitAt k ts
+               (InstanceInfo _ hd _ defs, sub) = findInstance env loc (IsIn cls hdArgs)
+               hdVars = nubStr (concatMap freeTyVarsTy hd)
+           in if smMember nm defs
+              then (instanceName nm hd, map (\v -> substTy sub (TVar v)) hdVars ++ rest)
+              else (defaultName nm, ts)

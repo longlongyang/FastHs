@@ -28,10 +28,10 @@ Stage responsibilities:
 
 1. **Lexer & Layout (`Fhs.Lexer`, `Fhs.Layout`)** retain the spelling of decimal fractions and exponents until their precision is known, distinguish character codes from numeric literals, and apply Haskell 2010 indentation layout.
 2. **Parser (`Fhs.Syntax`, `Fhs.Parser`)** reads class and instance declarations and qualified signatures. It keeps operator chains flat for fixity resolution.
-3. **Loader & Renamer (`Fhs.Loader`, `Fhs.Rename`)**: topologically loads modules, injects `FastPrelude`, resolves expression/pattern operator precedence via shunting-yard, and distinguishes local vs. canonical qualified global names.
+3. **Loader & Renamer (`Fhs.Loader`, `Fhs.Rename`)**: topologically loads modules, injects `FastPrelude`, enforces module export/import/`hiding` lists and `module N` re-exports, resolves top-level and local expression/pattern operator precedence via shunting-yard, checks pattern variable linearity, and distinguishes local vs. canonical qualified global names.
 4. **Desugaring (`Fhs.Desugar`)**:
-   - `Fhs.Derive` expands a renamed `deriving` clause into ordinary instance methods. Derived methods can share a single constructor-tag function.
-   - Lowers `do`, operator sections, guards, lists, and tuples into Core AST;
+   - `Fhs.Derive` expands a renamed `deriving` clause into ordinary instance methods (including record and infix `Show` formatting). Derived methods can share a single constructor-tag function.
+   - Generates record field selector functions and lowers records (construction, polymorphic updates, patterns), pattern guards, list comprehensions (via `foldl`/`snoc`), `do`, operator sections, lists, string patterns, concrete local type signatures, and tuples into Core AST;
    - Computes Kosaraju SCCs (`stronglyConnCompInt`) to mark recursive boxed `data` types and split local `let`/`where` bindings (rejecting recursive non-function values);
    - Implements sequential pattern-match compilation with **join-point sharing**: when a row has > 1 failure points and the fall-through exceeds 40 AST nodes, emits `let $fail = \($u :: ()) -> tail`, reducing multi-row nested pattern compilation from exponential to linear while keeping small fall-throughs inline so simple self-tail-recursive loops remain `SLoop`s.
 5. **Type inference (`Fhs.Types`, `Fhs.Classes`, `Fhs.Infer`)** checks each method implementation against its instance signature. It reduces class constraints through the instance and superclass declarations before generalizing each group of top-level bindings. Local bindings remain monomorphic.

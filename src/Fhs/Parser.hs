@@ -39,19 +39,90 @@ expectRBrack :: [Token] -> [Token]
 expectRBrack (Token _ TkRBrack : ts) = ts
 expectRBrack ts                      = parseErr ts "expected ']'"
 
-skipBalancedParens :: [Token] -> [Token]
-skipBalancedParens (Token _ TkLParen : ts) =
-  let go _ [] = die "unterminated '('"
-      go d (Token _ TkLParen : rest) = go (d + 1) rest
-      go d (Token _ TkRParen : rest) = if d == 1 then rest else go (d - 1) rest
-      go d (_ : rest)                = go d rest
-  in go 1 ts
-skipBalancedParens ts = ts
-
 parseModName :: [Token] -> (Str, [Token])
 parseModName (Token _ (TkCon c) : ts)    = (c, ts)
 parseModName (Token _ (TkQCon m c) : ts) = (qualName m c, ts)
 parseModName ts                          = parseErr ts "expected module name"
+
+parseSubItem :: [Token] -> (Str, [Token])
+parseSubItem (Token _ (TkVar v) : r) = (v, r)
+parseSubItem (Token _ (TkCon c) : r) = (c, r)
+parseSubItem (Token _ TkLParen : Token _ (TkSym s) : Token _ TkRParen : r) = (s, r)
+parseSubItem (Token _ TkLParen : Token _ (TkConSym s) : Token _ TkRParen : r) = (s, r)
+parseSubItem ts = parseErr ts "expected constructor, field, or method name"
+
+parseSubItems :: [Token] -> [Str] -> ([Str], [Token])
+parseSubItems (Token _ TkRParen : r) acc = (reverse acc, r)
+parseSubItems ts acc =
+  let (nm, ts1) = parseSubItem ts
+      acc1 = nm : acc
+  in case ts1 of
+       (Token _ TkComma : Token _ TkRParen : r) -> (reverse acc1, r)
+       (Token _ TkComma : r)                    -> parseSubItems r acc1
+       (Token _ TkRParen : r)                   -> (reverse acc1, r)
+       _ -> parseErr ts1 "expected ',' or ')' in member list"
+
+parseSubSpec :: [Token] -> (SubSpec, [Token])
+parseSubSpec (Token _ TkLParen : Token _ TkDotDot : Token _ TkRParen : r) = (SubAll, r)
+parseSubSpec (Token _ TkLParen : Token _ TkRParen : r)                    = (SubSome [], r)
+parseSubSpec (Token _ TkLParen : r) =
+  let (nms, r1) = parseSubItems r []
+  in (SubSome nms, r1)
+parseSubSpec ts = (SubNone, ts)
+
+parseExportItem :: [Token] -> (ExportSpec, [Token])
+parseExportItem (Token loc TkModule : r) =
+  let (m, r1) = parseModName r
+  in (EModExp loc m, r1)
+parseExportItem (Token loc (TkVar v) : r) =
+  (EVarExp loc (QName Nothing v), r)
+parseExportItem (Token loc (TkQVar m v) : r) =
+  (EVarExp loc (QName (Just m) v), r)
+parseExportItem (Token loc TkLParen : Token _ (TkSym s) : Token _ TkRParen : r) =
+  (EVarExp loc (QName Nothing s), r)
+parseExportItem (Token loc TkLParen : Token _ (TkQSym m s) : Token _ TkRParen : r) =
+  (EVarExp loc (QName (Just m) s), r)
+parseExportItem (Token loc (TkCon c) : r) =
+  let (sub, r1) = parseSubSpec r
+  in (ETypeExp loc (QName Nothing c) sub, r1)
+parseExportItem (Token loc (TkQCon m c) : r) =
+  let (sub, r1) = parseSubSpec r
+  in (ETypeExp loc (QName (Just m) c) sub, r1)
+parseExportItem ts = parseErr ts "expected export item"
+
+parseExportItems :: [Token] -> [ExportSpec] -> ([ExportSpec], [Token])
+parseExportItems (Token _ TkRParen : r) acc = (reverse acc, r)
+parseExportItems ts acc =
+  let (e, ts1) = parseExportItem ts
+      acc1 = e : acc
+  in case ts1 of
+       (Token _ TkComma : Token _ TkRParen : r) -> (reverse acc1, r)
+       (Token _ TkComma : r)                    -> parseExportItems r acc1
+       (Token _ TkRParen : r)                   -> (reverse acc1, r)
+       _ -> parseErr ts1 "expected ',' or ')' in export list"
+
+parseImportItem :: [Token] -> (ImportSpec, [Token])
+parseImportItem (Token loc (TkVar v) : r) =
+  (IVarImp loc v, r)
+parseImportItem (Token loc TkLParen : Token _ (TkSym s) : Token _ TkRParen : r) =
+  (IVarImp loc s, r)
+parseImportItem (Token loc (TkCon c) : r) =
+  let (sub, r1) = parseSubSpec r
+  in (ITypeImp loc c sub, r1)
+parseImportItem (Token loc TkLParen : Token _ (TkConSym s) : Token _ TkRParen : r) =
+  (ITypeImp loc s SubNone, r)
+parseImportItem ts = parseErr ts "expected import item"
+
+parseImportItems :: [Token] -> [ImportSpec] -> ([ImportSpec], [Token])
+parseImportItems (Token _ TkRParen : r) acc = (reverse acc, r)
+parseImportItems ts acc =
+  let (i, ts1) = parseImportItem ts
+      acc1 = i : acc
+  in case ts1 of
+       (Token _ TkComma : Token _ TkRParen : r) -> (reverse acc1, r)
+       (Token _ TkComma : r)                    -> parseImportItems r acc1
+       (Token _ TkRParen : r)                   -> (reverse acc1, r)
+       _ -> parseErr ts1 "expected ',' or ')' in import list"
 
 -- =========================================================================
 -- Module and Imports
@@ -63,17 +134,19 @@ parseModule ts =
   in case ts of
        (Token l TkModule : rest) ->
          let (mname, rest1) = parseModName rest
-             rest2 = case rest1 of
-                       (Token _ TkLParen : _) -> skipBalancedParens rest1
-                       _                      -> rest1
+             (exps, rest2) = case rest1 of
+                               (Token _ TkLParen : r) ->
+                                 let (es, r1) = parseExportItems r []
+                                 in (Just es, r1)
+                               _ -> (Nothing, rest1)
              rest3 = case rest2 of
                        (Token _ TkWhere : r) -> r
                        _                     -> parseErr rest2 "expected 'where' in module header"
              (imps, decls, rest4) = parseModuleBody rest3
-         in checkEOF rest4 (Module l mname imps decls)
+         in checkEOF rest4 (Module l mname exps imps decls)
        _ ->
          let (imps, decls, rest1) = parseModuleBody ts
-         in checkEOF rest1 (Module loc0 "Main" imps decls)
+         in checkEOF rest1 (Module loc0 "Main" Nothing imps decls)
 
 checkEOF :: [Token] -> Module -> Module
 checkEOF (Token _ TkEOF : _) m = m
@@ -115,12 +188,15 @@ parseImport loc ts =
         case ts3 of
           (Token _ (TkVar s) : r) -> if strEq s "hiding" then (True, r) else (False, ts3)
           _                       -> (False, ts3)
-      (isEmptyList, ts5) =
+      (impList, ts5) =
         case ts4 of
-          (Token _ TkLParen : Token _ TkRParen : r) -> (True, r)
-          (Token _ TkLParen : _)                    -> (False, skipBalancedParens ts4)
-          _                                         -> (False, ts4)
-  in (ImportDecl loc isQual mname alias isHiding isEmptyList, ts5)
+          (Token _ TkLParen : r) ->
+            let (items, r1) = parseImportItems r []
+            in (if isHiding then ImpHiding items else ImpOnly items, r1)
+          _ ->
+            if isHiding then parseErr ts4 "expected '(' after 'hiding'"
+            else (ImpAll, ts4)
+  in (ImportDecl loc isQual mname alias impList, ts5)
 
 -- =========================================================================
 -- Declarations
@@ -148,8 +224,8 @@ parseDecl ts =
   case ts of
     (Token loc TkClass    : r) -> parseClassOrInstance True loc r
     (Token loc TkInstance : r) -> parseClassOrInstance False loc r
-    (Token loc TkForeign  : _) -> dieLoc loc "foreign declarations are not supported"
-    (Token loc TkDefault  : _) -> dieLoc loc "default declarations are not supported"
+    (Token loc TkForeign  : r) -> parseForeignDecl loc r
+    (Token loc TkDefault  : r) -> parseDefaultDecl loc r
     (Token loc TkInfix    : r) -> parseFixityDecl loc AssocNone r
     (Token loc TkInfixl   : r) -> parseFixityDecl loc AssocLeft r
     (Token loc TkInfixr   : r) -> parseFixityDecl loc AssocRight r
@@ -158,20 +234,46 @@ parseDecl ts =
     (Token loc TkNewtype  : r) -> parseNewtypeDecl loc r
     _                          -> parseValOrSigDecl ts
 
+peelPTypeApp :: PType -> [PType] -> (PType, [PType])
+peelPTypeApp (PTApp _ f a) acc = peelPTypeApp f (a : acc)
+peelPTypeApp h             acc = (h, acc)
+
+parseFunDeps :: [Token] -> [([Str], [Str])] -> ([([Str], [Str])], [Token])
+parseFunDeps ts acc =
+  let (ls, ts1) = parseTyVars ts []
+      ts2 = case ts1 of
+              (Token _ TkRArrow : r) -> r
+              _                      -> parseErr ts1 "expected '->' in functional dependency"
+      (rs, ts3) = parseTyVars ts2 []
+      acc1 = (ls, rs) : acc
+  in case ts3 of
+       (Token _ TkComma : r) -> parseFunDeps r acc1
+       _                     -> (reverse acc1, ts3)
+
 parseClassOrInstance :: Bool -> SLoc -> [Token] -> (Decl, [Token])
 parseClassOrInstance isClass loc ts =
-  let (ctx, hd, rest) = parseQualifiedType ts
+  let (ctx, hd, rest0) = parseQualifiedType ts
+      (fds, rest) =
+        if isClass then
+          case rest0 of
+            (Token _ TkPipe : r) -> parseFunDeps r []
+            _                    -> ([], rest0)
+        else ([], rest0)
       (members, end) = case rest of
                          (Token _ TkWhere : r) -> parseDeclBlock r
                          _                     -> ([], rest)
-  in case hd of
-       PTApp _ (PTCon _ cls) arg ->
-         if isClass then
-           case (cls, arg) of
-             (QName Nothing nm, PTVar _ v) -> (DClass loc ctx nm v members, end)
-             _ -> dieLoc loc "expected class C a with a single type parameter"
-         else (DInstance loc ctx cls arg members, end)
-       _ -> dieLoc loc "expected a single-parameter class or instance head"
+  in case peelPTypeApp hd [] of
+       (PTCon _ cls, args) ->
+         if null args then dieLoc loc "expected at least one type argument in class or instance head"
+         else if isClass then
+           case cls of
+             QName Nothing nm ->
+               let getVar (PTVar _ v) = v
+                   getVar t = dieLoc (ptypeLoc t) "class parameters must be type variables"
+               in (DClass loc ctx nm (map getVar args) fds members, end)
+             _ -> dieLoc loc "class name cannot be qualified in declaration"
+         else (DInstance loc ctx cls args members, end)
+       _ -> dieLoc loc "expected a class or instance head"
 
 parseFixityDecl :: SLoc -> Assoc -> [Token] -> (Decl, [Token])
 parseFixityDecl loc assoc ts =
@@ -213,16 +315,103 @@ parseTypeDecl loc (Token _ (TkCon nm) : r) =
        _ -> parseErr r1 "expected '=' in type synonym declaration"
 parseTypeDecl _ ts = parseErr ts "expected type constructor name after 'type'"
 
+parseForeignEntity :: Str -> Str -> Str
+parseForeignEntity ent defName =
+  let trim s =
+        let n = strLen s
+            goL i = if i < n && (strAt s i == ' ' || strAt s i == '\t') then goL (i + 1) else i
+            goR i = if i > 0 && (strAt s (i - 1) == ' ' || strAt s (i - 1) == '\t') then goR (i - 1) else i
+            a = goL 0
+            b = goR n
+        in if a >= b then "" else strSlice s a (b - a)
+      t = trim ent
+  in if strNull t then defName
+     else if strEq t "dynamic" || strEq t "wrapper" then t
+     else
+       -- Strip optional "static" and/or "header.h" prefix, keeping final token (possibly "&sym")
+       let sp = strLastIndexOf ' ' t
+       in if sp >= 0 then
+            let tailTok = trim (strDrop (sp + 1) t)
+            in if strNull tailTok then defName
+               else if strEq tailTok "&" then strAppend "&" defName
+               else tailTok
+          else if strEq t "&" then strAppend "&" defName
+          else t
+
+parseForeignDecl :: SLoc -> [Token] -> (Decl, [Token])
+parseForeignDecl loc ts =
+  case ts of
+    (Token _ TkImport : Token _ (TkVar conv) : r0) ->
+      let r1 = case r0 of
+                 (Token _ (TkVar s) : rr) | strEq s "safe" || strEq s "unsafe" -> rr
+                 _ -> r0
+          (entRaw, r2) =
+            case r1 of
+              (Token _ (TkStr s) : rr) -> (s, rr)
+              _                        -> ("", r1)
+      in case tryParseVarName r2 of
+           Just (_, nm, Token _ TkDColon : r3) ->
+             let (pty, r4) = parseType r3
+                 ent = parseForeignEntity entRaw nm
+             in (DForeignImport loc conv ent nm pty, r4)
+           _ -> parseErr r2 "expected 'name :: Type' in foreign import declaration"
+    (Token _ (TkVar kw) : Token _ (TkVar conv) : r0) | strEq kw "export" ->
+      let (cnameRaw, r1) =
+            case r0 of
+              (Token _ (TkStr s) : rr) -> (s, rr)
+              _                        -> ("", r0)
+      in case tryParseVarName r1 of
+           Just (_, nm, Token _ TkDColon : r2) ->
+             let (pty, r3) = parseType r2
+                 cname = if strNull cnameRaw then nm else cnameRaw
+             in (DForeignExport loc conv cname nm pty, r3)
+           _ -> parseErr r1 "expected 'name :: Type' in foreign export declaration"
+    _ -> parseErr ts "expected 'import' or 'export' after 'foreign'"
+
+parseDefaultDecl :: SLoc -> [Token] -> (Decl, [Token])
+parseDefaultDecl loc (Token _ TkLParen : Token _ TkRParen : r) = (DDefault loc [], r)
+parseDefaultDecl loc (Token _ TkLParen : r) =
+  let go ts acc =
+        let (t, r1) = parseType ts
+            acc1 = t : acc
+        in case r1 of
+             (Token _ TkComma : r2)  -> go r2 acc1
+             (Token _ TkRParen : r2) -> (DDefault loc (reverse acc1), r2)
+             _                       -> parseErr r1 "expected ',' or ')' in default declaration"
+  in go r []
+parseDefaultDecl _ ts = parseErr ts "expected '(' after 'default'"
+
+parseOptDataContext :: [Token] -> ([PConstraint], [Token])
+parseOptDataContext ts0 =
+  if hasTopDArrow ts0 then
+    if isParenContext ts0 then
+      case ts0 of
+        (Token _ TkLParen : r) ->
+          let (cs, r1) = parseConstraintList r []
+          in case r1 of
+               (Token _ TkDArrow : r2) -> (cs, r2)
+               _                       -> parseErr r1 "expected '=>' after datatype context"
+        _ -> ([], ts0)
+    else
+      let (c, r1) = parseOneConstraint ts0
+      in case r1 of
+           (Token _ TkDArrow : r2) -> ([c], r2)
+           _                       -> parseErr r1 "expected '=>' after datatype context"
+  else ([], ts0)
+
 parseDataDecl :: SLoc -> [Token] -> (Decl, [Token])
-parseDataDecl loc (Token _ (TkCon nm) : r) =
-  let (vs, r1) = parseTyVars r []
-      (cons, r2) =
-        case r1 of
-          (Token _ TkEq : rEq) -> parseConDecls rEq []
-          _                    -> ([], r1)
-      (ds, r3) = parseOptDeriving r2
-  in (DData loc nm vs cons ds, r3)
-parseDataDecl _ ts = parseErr ts "expected type constructor name after 'data'"
+parseDataDecl loc ts0 =
+  let (dctx, ts1) = parseOptDataContext ts0
+  in case ts1 of
+       (Token _ (TkCon nm) : r) ->
+         let (vs, r1) = parseTyVars r []
+             (cons, r2) =
+               case r1 of
+                 (Token _ TkEq : rEq) -> parseConDecls rEq []
+                 _                    -> ([], r1)
+             (ds, r3) = parseOptDeriving r2
+         in (DData loc dctx nm vs cons ds, r3)
+       _ -> parseErr ts1 "expected type constructor name after 'data'"
 
 parseConDecls :: [Token] -> [ConDecl] -> ([ConDecl], [Token])
 parseConDecls ts acc =
@@ -232,14 +421,95 @@ parseConDecls ts acc =
        (Token _ TkPipe : r) -> parseConDecls r acc1
        _                    -> (reverse acc1, ts1)
 
-parseConDecl :: [Token] -> (ConDecl, [Token])
-parseConDecl (Token loc (TkCon nm) : r) =
+parseFieldNames :: [Token] -> [Str] -> ([Str], [Token])
+parseFieldNames (Token _ (TkVar v) : r) acc =
   case r of
-    (Token l TkLBrace : _) -> dieLoc l "record syntax is not supported"
-    _ ->
-      let (fields, r1) = parseConFields r []
-      in (ConDecl loc nm fields, r1)
-parseConDecl ts = parseErr ts "expected data constructor name"
+    (Token _ TkComma : r1) -> parseFieldNames r1 (v : acc)
+    _                      -> (reverse (v : acc), r)
+parseFieldNames (Token _ TkLParen : Token _ (TkSym s) : Token _ TkRParen : r) acc =
+  case r of
+    (Token _ TkComma : r1) -> parseFieldNames r1 (s : acc)
+    _                      -> (reverse (s : acc), r)
+parseFieldNames ts _ = parseErr ts "expected record field name"
+
+parseFieldDecls :: [Token] -> [(Maybe Str, PType)] -> [Str] -> ([(Maybe Str, PType)], [Token])
+parseFieldDecls (Token _ TkRBrace : r) acc _ = (reverse acc, r)
+parseFieldDecls ts acc seen =
+  let loc = peekLoc ts
+      (nms, ts1) = parseFieldNames ts []
+      ts2 = case ts1 of
+              (Token _ TkDColon : r) -> r
+              _                      -> parseErr ts1 "expected '::' in record field declaration"
+      ts3 = case ts2 of
+              (Token _ (TkSym s) : r) -> if strEq s "!" then r else ts2
+              _                       -> ts2
+      (fty, ts4) = parseType ts3
+      addField (a, s) nm =
+        if elemStr nm s then dieLoc loc (strAppend "duplicate field in constructor: " nm)
+        else ((Just nm, fty) : a, nm : s)
+      (acc1, seen1) = foldl addField (acc, seen) nms
+  in case ts4 of
+       (Token _ TkComma : Token _ TkRBrace : r) -> (reverse acc1, r)
+       (Token _ TkComma : r)                    -> parseFieldDecls r acc1 seen1
+       (Token _ TkRBrace : r)                   -> (reverse acc1, r)
+       _ -> parseErr ts4 "expected ',' or '}' in record field declaration"
+
+hasInfixConOp :: [Token] -> Bool
+hasInfixConOp ts0 =
+  let go _ [] = False
+      go d (Token _ k : r) =
+        if d == 0 then
+          case k of
+            TkConSym _ -> True
+            TkBacktick ->
+              case r of
+                (Token _ (TkCon _) : Token _ TkBacktick : _) -> True
+                _ -> False
+            TkPipe     -> False
+            TkDeriving -> False
+            TkSemi     -> False
+            TkRBrace   -> False
+            TkLBrace   -> False
+            TkEOF      -> False
+            TkLParen   -> go 1 r
+            TkLBrack   -> go 1 r
+            _          -> go 0 r
+        else
+          case k of
+            TkLParen -> go (d + 1) r
+            TkLBrack -> go (d + 1) r
+            TkRParen -> go (d - 1) r
+            TkRBrack -> go (d - 1) r
+            TkEOF    -> False
+            _        -> go d r
+  in go 0 ts0
+
+stripBang :: [Token] -> [Token]
+stripBang ts@(Token _ (TkSym s) : r) = if strEq s "!" then r else ts
+stripBang ts = ts
+
+parseConDecl :: [Token] -> (ConDecl, [Token])
+parseConDecl ts =
+  if hasInfixConOp ts then
+    let (lhsTy, r1) = parseTypeApp (stripBang ts)
+        (oloc, op, r2) =
+          case r1 of
+            (Token l (TkConSym s) : rr) -> (l, s, rr)
+            (Token l TkBacktick : Token _ (TkCon c) : Token _ TkBacktick : rr) -> (l, c, rr)
+            _ -> parseErr r1 "expected infix constructor operator"
+        (rhsTy, r3) = parseTypeApp (stripBang r2)
+    in (ConDecl oloc op [(Nothing, lhsTy), (Nothing, rhsTy)] False True, r3)
+  else
+    case ts of
+      (Token loc (TkCon nm) : r) ->
+        case r of
+          (Token _ TkLBrace : r1) ->
+            let (fields, r2) = parseFieldDecls r1 [] []
+            in (ConDecl loc nm fields True False, r2)
+          _ ->
+            let (fields, r1) = parseConFields r []
+            in (ConDecl loc nm (map (\t -> (Nothing, t)) fields) False False, r1)
+      _ -> parseErr ts "expected data constructor name"
 
 parseConFields :: [Token] -> [PType] -> ([PType], [Token])
 parseConFields ts acc =
@@ -252,21 +522,29 @@ parseConFields ts acc =
      else (reverse acc, ts)
 
 parseNewtypeDecl :: SLoc -> [Token] -> (Decl, [Token])
-parseNewtypeDecl loc (Token _ (TkCon nm) : r) =
-  let (vs, r1) = parseTyVars r []
-  in case r1 of
-       (Token _ TkEq : Token cloc (TkCon cnm) : r2) ->
-         case r2 of
-           (Token l TkLBrace : _) -> dieLoc l "record syntax is not supported"
-           _ ->
-             let r2' = case r2 of
-                         (Token _ (TkSym s) : rr) -> if strEq s "!" then rr else r2
-                         _                        -> r2
-                 (fty, r3) = parseTypeAtom r2'
-                 (ds, r4) = parseOptDeriving r3
-             in (DNewtype loc nm vs (ConDecl cloc cnm [fty]) ds, r4)
-       _ -> parseErr r1 "expected '= Con Type' in newtype declaration"
-parseNewtypeDecl _ ts = parseErr ts "expected type constructor name after 'newtype'"
+parseNewtypeDecl loc ts0 =
+  let (dctx, ts1) = parseOptDataContext ts0
+  in case ts1 of
+       (Token _ (TkCon nm) : r) ->
+         let (vs, r1) = parseTyVars r []
+         in case r1 of
+              (Token _ TkEq : Token cloc (TkCon cnm) : r2) ->
+                case r2 of
+                  (Token _ TkLBrace : r2b) ->
+                    let (fields, r3) = parseFieldDecls r2b [] []
+                        (ds, r4) = parseOptDeriving r3
+                    in if length fields /= 1
+                       then dieLoc cloc "newtype must have exactly one field"
+                       else (DNewtype loc dctx nm vs (ConDecl cloc cnm fields True False) ds, r4)
+                  _ ->
+                    let r2' = case r2 of
+                                (Token _ (TkSym s) : rr) -> if strEq s "!" then rr else r2
+                                _                        -> r2
+                        (fty, r3) = parseTypeAtom r2'
+                        (ds, r4) = parseOptDeriving r3
+                    in (DNewtype loc dctx nm vs (ConDecl cloc cnm [(Nothing, fty)] False False) ds, r4)
+              _ -> parseErr r1 "expected '= Con Type' in newtype declaration"
+       _ -> parseErr ts1 "expected type constructor name after 'newtype'"
 
 parseOptDeriving :: [Token] -> (Deriving, [Token])
 parseOptDeriving (Token _ TkDeriving : ts) =
@@ -439,10 +717,67 @@ parseGuardedRhss isEq (Token loc TkPipe : r) acc =
   in parseGuardedRhss isEq r3 (GuardedRhs loc gs body : acc)
 parseGuardedRhss _ ts acc = (reverse acc, ts)
 
-parseGuardConds :: [Token] -> [Expr] -> ([Expr], [Token])
+isQualBind :: [Token] -> Bool
+isQualBind ts =
+  let go _ [] = False
+      go d (Token _ k : r) =
+        if d == 0 then
+          case k of
+            TkLArrow    -> True
+            TkComma     -> False
+            TkEq        -> False
+            TkRArrow    -> False
+            TkPipe      -> False
+            TkRBrack    -> False
+            TkSemi      -> False
+            TkRBrace    -> False
+            TkEOF       -> False
+            TkDo        -> False
+            TkCase      -> False
+            TkIf        -> False
+            TkLet       -> False
+            TkBackslash -> False
+            TkOf        -> False
+            TkLParen    -> go 1 r
+            TkLBrack    -> go 1 r
+            TkLBrace    -> go 1 r
+            _           -> go 0 r
+        else
+          case k of
+            TkLParen -> go (d + 1) r
+            TkLBrack -> go (d + 1) r
+            TkLBrace -> go (d + 1) r
+            TkRParen -> go (d - 1) r
+            TkRBrack -> go (d - 1) r
+            TkRBrace -> go (d - 1) r
+            TkEOF    -> False
+            _        -> go d r
+  in go 0 ts
+
+parseQualStmt :: [Token] -> (Stmt, [Token])
+parseQualStmt (Token loc TkLet : r) =
+  let (ds, r1) = parseDeclBlock r
+  in case r1 of
+       (Token _ TkIn : r2) ->
+         let (body, r3) = parseExpr r2
+         in (SExpr loc (ELet loc ds body), r3)
+       _ -> (SLet loc ds, r1)
+parseQualStmt ts =
+  let loc = peekLoc ts
+  in if isQualBind ts
+     then let (p, ts1) = parsePat ts
+              ts2 = case ts1 of
+                      (Token _ TkLArrow : r) -> r
+                      _                      -> parseErr ts1 "expected '<-' in pattern guard or generator"
+              (e, ts3) = parseExpr ts2
+          in (SBind loc p e, ts3)
+     else let (e, ts1) = parseExpr ts
+          in (SExpr loc e, ts1)
+
+parseGuardConds :: [Token] -> [Stmt] -> ([Stmt], [Token])
 parseGuardConds ts acc =
-  let (e, ts1) = parseExpr ts
-      acc1 = e : acc
+  let (st, ts1) = parseQualStmt ts
+      acc1 = st : acc
   in case ts1 of
        (Token _ TkComma : r) -> parseGuardConds r acc1
        _                     -> (reverse acc1, ts1)
@@ -459,28 +794,169 @@ canStartTypeAtom (Token _ TkLParen     : _) = True
 canStartTypeAtom (Token _ TkLBrack     : _) = True
 canStartTypeAtom _                          = False
 
+stripForallPrefix :: [Token] -> Maybe (SLoc, [Str], [Token])
+stripForallPrefix (Token loc (TkVar v) : r) | strEq v "forall" =
+  let go (Token _ (TkVar x) : rs) acc = go rs (x : acc)
+      go (Token _ (TkSym s) : rs) acc =
+        if strEq s "." then Just (loc, reverse acc, rs) else Nothing
+      go _ _ = Nothing
+  in go r []
+stripForallPrefix _ = Nothing
+
+hasTopDArrow :: [Token] -> Bool
+hasTopDArrow ts0 =
+  let go _ [] = False
+      go d (Token _ k : r) =
+        if d == 0 then
+          case k of
+            TkDArrow -> True
+            TkWhere  -> False
+            TkEq     -> False
+            TkPipe   -> False
+            TkSemi   -> False
+            TkRBrace -> False
+            TkRParen -> False
+            TkRBrack -> False
+            TkComma  -> False
+            TkEOF    -> False
+            TkLParen -> go 1 r
+            TkLBrack -> go 1 r
+            TkLBrace -> go 1 r
+            _        -> go 0 r
+        else
+          case k of
+            TkLParen -> go (d + 1) r
+            TkLBrack -> go (d + 1) r
+            TkLBrace -> go (d + 1) r
+            TkRParen -> go (d - 1) r
+            TkRBrack -> go (d - 1) r
+            TkRBrace -> go (d - 1) r
+            TkEOF    -> False
+            _        -> go d r
+  in go 0 ts0
+
+isParenQualType :: [Token] -> Bool
+isParenQualType (Token _ TkLParen : r0) =
+  let go _ _ [] = False
+      go d seenArr (Token _ k : r) =
+        if d == 1 then
+          case k of
+            TkDArrow -> go 1 True r
+            TkRParen ->
+              if not seenArr then False
+              else case r of { (Token _ TkRArrow : _) -> False; _ -> True }
+            TkLParen -> go 2 seenArr r
+            TkLBrack -> go 2 seenArr r
+            TkLBrace -> go 2 seenArr r
+            TkEOF    -> False
+            _        -> go 1 seenArr r
+        else
+          case k of
+            TkLParen -> go (d + 1) seenArr r
+            TkLBrack -> go (d + 1) seenArr r
+            TkLBrace -> go (d + 1) seenArr r
+            TkRParen -> go (d - 1) seenArr r
+            TkRBrack -> go (d - 1) seenArr r
+            TkRBrace -> go (d - 1) seenArr r
+            TkEOF    -> False
+            _        -> go d seenArr r
+  in go 1 False r0
+isParenQualType _ = False
+
+isParenContext :: [Token] -> Bool
+isParenContext (Token _ TkLParen : r0) =
+  let go _ [] = False
+      go d (Token _ k : r) =
+        if d == 1 then
+          case k of
+            TkRParen -> case r of { (Token _ TkDArrow : _) -> True; _ -> False }
+            TkLParen -> go 2 r
+            TkLBrack -> go 2 r
+            TkLBrace -> go 2 r
+            TkEOF    -> False
+            _        -> go 1 r
+        else
+          case k of
+            TkLParen -> go (d + 1) r
+            TkLBrack -> go (d + 1) r
+            TkLBrace -> go (d + 1) r
+            TkRParen -> go (d - 1) r
+            TkRBrack -> go (d - 1) r
+            TkRBrace -> go (d - 1) r
+            TkEOF    -> False
+            _        -> go d r
+  in go 1 r0
+isParenContext _ = False
+
+parseOneConstraint :: [Token] -> (PConstraint, [Token])
+parseOneConstraint ts =
+  let (t1, r1) = parseType ts
+  in case r1 of
+       (Token loc TkTilde : r2) ->
+         let (t2, r3) = parseType r2
+         in (PConstraint loc (QName Nothing "~") [t1, t2], r3)
+       _ ->
+         case peelPTypeApp t1 [] of
+           (PTCon l cls, args) ->
+             if null args then dieLoc l "expected at least one type argument in constraint"
+             else (PConstraint l cls args, r1)
+           _ -> dieLoc (ptypeLoc t1) "expected a class constraint"
+
+parseConstraintList :: [Token] -> [PConstraint] -> ([PConstraint], [Token])
+parseConstraintList (Token _ TkRParen : r) acc = (reverse acc, r)
+parseConstraintList ts acc =
+  let (c, r1) = parseOneConstraint ts
+      acc1 = c : acc
+  in case r1 of
+       (Token _ TkComma : r2)  -> parseConstraintList r2 acc1
+       (Token _ TkRParen : r2) -> (reverse acc1, r2)
+       _                       -> parseErr r1 "expected ',' or ')' in constraint list"
+
 parseQualifiedType :: [Token] -> ([PConstraint], PType, [Token])
-parseQualifiedType ts =
-  let (ty, rest) = parseType ts
-      constraint (PTApp l (PTCon _ cls) (PTVar _ v)) = PConstraint l cls v
-      constraint t = dieLoc (ptypeLoc t) "expected a constraint of the form C a"
-  in case rest of
-       (Token _ TkDArrow : r) ->
-         let ctx = case ty of
-                     PTTuple _ items -> map constraint items
-                     _               -> [constraint ty]
-             (body, end) = parseType r
-         in (ctx, body, end)
-       _ -> ([], ty, rest)
+parseQualifiedType ts0 =
+  case stripForallPrefix ts0 of
+    Just (_, _, r) -> parseQualifiedType r
+    Nothing ->
+      if isParenQualType ts0 && not (hasTopDArrow ts0) then
+        case ts0 of
+          (Token _ TkLParen : r) ->
+            let (ctx, body, r1) = parseQualifiedType r
+            in (ctx, body, expectRParen r1)
+          _ -> parseErr ts0 "expected '('"
+      else if hasTopDArrow ts0 then
+        let (ctx1, rAfter) =
+              if isParenContext ts0 then
+                case ts0 of
+                  (Token _ TkLParen : r) ->
+                    let (cs, r1) = parseConstraintList r []
+                    in case r1 of
+                         (Token _ TkDArrow : r2) -> (cs, r2)
+                         _                       -> parseErr r1 "expected '=>' after constraint context"
+                  _ -> parseErr ts0 "expected '('"
+              else
+                let (c, r1) = parseOneConstraint ts0
+                in case r1 of
+                     (Token _ TkDArrow : r2) -> ([c], r2)
+                     _                       -> parseErr r1 "expected '=>' after constraint"
+            (ctx2, body, end) = parseQualifiedType rAfter
+        in (ctx1 ++ ctx2, body, end)
+      else
+        let (ty, rest) = parseType ts0
+        in ([], ty, rest)
 
 parseType :: [Token] -> (PType, [Token])
 parseType ts =
-  let (t1, ts1) = parseTypeApp ts
-  in case ts1 of
-       (Token loc TkRArrow : r) ->
-         let (t2, ts2) = parseType r
-         in (PTFun loc t1 t2, ts2)
-       _ -> (t1, ts1)
+  case stripForallPrefix ts of
+    Just (loc, vs, r) ->
+      let (ctx, body, r1) = parseQualifiedType r
+      in (PTForall loc vs ctx body, r1)
+    Nothing ->
+      let (t1, ts1) = parseTypeApp ts
+      in case ts1 of
+           (Token loc TkRArrow : r) ->
+             let (t2, ts2) = parseType r
+             in (PTFun loc t1 t2, ts2)
+           _ -> (t1, ts1)
 
 parseTypeApp :: [Token] -> (PType, [Token])
 parseTypeApp ts =
@@ -496,6 +972,7 @@ parseTypeAppRest acc ts =
   else (acc, ts)
 
 parseTypeAtom :: [Token] -> (PType, [Token])
+parseTypeAtom (Token loc TkUnderscore : r) = (PTWild loc, r)
 parseTypeAtom (Token loc (TkVar v) : r)    = (PTVar loc v, r)
 parseTypeAtom (Token loc (TkCon c) : r)    = (PTCon loc (QName Nothing c), r)
 parseTypeAtom (Token loc (TkQCon m c) : r) = (PTCon loc (QName (Just m) c), r)
@@ -541,6 +1018,7 @@ canStartAPat :: [Token] -> Bool
 canStartAPat (Token _ TkUnderscore : _) = True
 canStartAPat (Token _ (TkVar _)    : _) = True
 canStartAPat (Token _ (TkInt _)    : _) = True
+canStartAPat (Token _ (TkBigInt _) : _) = True
 canStartAPat (Token _ (TkFloat _)  : _) = True
 canStartAPat (Token _ (TkChar _)   : _) = True
 canStartAPat (Token _ (TkStr _)    : _) = True
@@ -549,6 +1027,7 @@ canStartAPat (Token _ (TkQCon _ _) : _) = True
 canStartAPat (Token _ TkLParen     : _) = True
 canStartAPat (Token _ TkLBrack     : _) = True
 canStartAPat (Token _ TkTilde      : _) = True
+canStartAPat (Token _ (TkSym s)    : _) = strEq s "!"
 canStartAPat _                          = False
 
 tryParseConOp :: [Token] -> Maybe (SLoc, QName, [Token])
@@ -576,21 +1055,60 @@ parsePatOps ts acc =
       in parsePatOps r1 ((oloc, qop, p) : acc)
     Nothing -> (reverse acc, ts)
 
+parseRecFieldName :: [Token] -> (SLoc, QName, [Token])
+parseRecFieldName (Token loc (TkVar v) : r)    = (loc, QName Nothing v, r)
+parseRecFieldName (Token loc (TkQVar m v) : r) = (loc, QName (Just m) v, r)
+parseRecFieldName (Token loc TkLParen : Token _ (TkSym s) : Token _ TkRParen : r) = (loc, QName Nothing s, r)
+parseRecFieldName (Token loc TkLParen : Token _ (TkQSym m s) : Token _ TkRParen : r) = (loc, QName (Just m) s, r)
+parseRecFieldName ts = parseErr ts "expected record field name"
+
+parseRecPatFields :: [Token] -> [(SLoc, QName, Pat)] -> ([(SLoc, QName, Pat)], Bool, [Token])
+parseRecPatFields (Token _ TkRBrace : r) acc = (reverse acc, False, r)
+parseRecPatFields (Token _ TkDotDot : Token _ TkRBrace : r) acc = (reverse acc, True, r)
+parseRecPatFields (Token _ TkDotDot : Token _ TkComma : Token _ TkRBrace : r) acc = (reverse acc, True, r)
+parseRecPatFields ts acc =
+  let (floc, qf, ts1) = parseRecFieldName ts
+      (p, ts3) =
+        case ts1 of
+          (Token _ TkEq : r) -> parsePat r
+          (Token _ TkComma : _) -> (PVar floc (qnameBase qf), ts1)
+          (Token _ TkRBrace : _) -> (PVar floc (qnameBase qf), ts1)
+          _ -> parseErr ts1 "expected '=', ',', or '}' in record pattern"
+      acc1 = (floc, qf, p) : acc
+  in case ts3 of
+       (Token _ TkComma : Token _ TkRBrace : r) -> (reverse acc1, False, r)
+       (Token _ TkComma : r)                    -> parseRecPatFields r acc1
+       (Token _ TkRBrace : r)                   -> (reverse acc1, False, r)
+       _ -> parseErr ts3 "expected ',' or '}' in record pattern"
+
 parseConPat :: [Token] -> (Pat, [Token])
+parseConPat (Token loc TkLParen : Token _ (TkConSym c) : Token _ TkRParen : r) =
+  let (args, r1) = parseConPatArgs r []
+  in (PCon loc (QName Nothing c) args, r1)
+parseConPat (Token loc TkLParen : Token _ (TkQConSym m c) : Token _ TkRParen : r) =
+  let (args, r1) = parseConPatArgs r []
+  in (PCon loc (QName (Just m) c) args, r1)
 parseConPat (Token loc (TkCon c) : r) =
   case r of
-    (Token l TkLBrace : _) -> dieLoc l "record syntax is not supported"
+    (Token _ TkLBrace : r1) ->
+      let (fs, wc, r2) = parseRecPatFields r1 []
+      in (PRec loc (QName Nothing c) fs wc, r2)
     _ ->
       let (args, r1) = parseConPatArgs r []
       in (PCon loc (QName Nothing c) args, r1)
 parseConPat (Token loc (TkQCon m c) : r) =
   case r of
-    (Token l TkLBrace : _) -> dieLoc l "record syntax is not supported"
+    (Token _ TkLBrace : r1) ->
+      let (fs, wc, r2) = parseRecPatFields r1 []
+      in (PRec loc (QName (Just m) c) fs wc, r2)
     _ ->
       let (args, r1) = parseConPatArgs r []
       in (PCon loc (QName (Just m) c) args, r1)
 parseConPat (Token loc (TkSym s) : Token _ (TkInt n) : r) =
   if strEq s "-" then (PInt loc (negate n), r)
+  else parseErr (Token loc (TkSym s) : r) "unexpected symbol in pattern"
+parseConPat (Token loc (TkSym s) : Token _ (TkBigInt num) : r) =
+  if strEq s "-" then (PBigInt loc (strAppend "-" num), r)
   else parseErr (Token loc (TkSym s) : r) "unexpected symbol in pattern"
 parseConPat (Token loc (TkSym s) : Token _ (TkFloat num) : r) =
   if strEq s "-" then (PFloat loc (strAppend "-" num), r) else dieLoc loc "expected '-' in numeric pattern"
@@ -610,23 +1128,31 @@ parseAPat (Token loc (TkVar v) : Token _ TkAt : r) =
   in (PAs loc v p, r1)
 parseAPat (Token loc (TkVar v) : r) = (PVar loc v, r)
 parseAPat (Token loc (TkInt n) : r) = (PInt loc n, r)
+parseAPat (Token loc (TkBigInt s) : r) = (PBigInt loc s, r)
 parseAPat (Token loc (TkFloat s) : r) = (PFloat loc s, r)
 parseAPat (Token loc (TkChar n) : r) = (PChar loc n, r)
-parseAPat (Token loc (TkStr _) : _) = dieLoc loc "string literal patterns are not supported"
+parseAPat (Token loc (TkStr s) : r) = (PStr loc s, r)
 parseAPat (Token loc (TkCon c) : r) =
   case r of
-    (Token l TkLBrace : _) -> dieLoc l "record syntax is not supported"
-    _                      -> (PCon loc (QName Nothing c) [], r)
+    (Token _ TkLBrace : r1) ->
+      let (fs, wc, r2) = parseRecPatFields r1 []
+      in (PRec loc (QName Nothing c) fs wc, r2)
+    _ -> (PCon loc (QName Nothing c) [], r)
 parseAPat (Token loc (TkQCon m c) : r) =
   case r of
-    (Token l TkLBrace : _) -> dieLoc l "record syntax is not supported"
-    _                      -> (PCon loc (QName (Just m) c) [], r)
-parseAPat (Token loc TkTilde : _) = dieLoc loc "irrefutable patterns (~) are not supported"
+    (Token _ TkLBrace : r1) ->
+      let (fs, wc, r2) = parseRecPatFields r1 []
+      in (PRec loc (QName (Just m) c) fs wc, r2)
+    _ -> (PCon loc (QName (Just m) c) [], r)
+parseAPat (Token _ TkTilde : r) = parseAPat r
+parseAPat (Token _ (TkSym s) : r) | strEq s "!" = parseAPat r
 parseAPat (Token loc TkLBrack : Token _ TkRBrack : r) = (PList loc [], r)
 parseAPat (Token loc TkLBrack : r) =
   let (ps, r1) = parsePatList r []
   in (PList loc ps, expectRBrack r1)
 parseAPat (Token loc TkLParen : Token _ TkRParen : r) = (PTuple loc [], r)
+parseAPat (Token loc TkLParen : Token _ (TkConSym c) : Token _ TkRParen : r) = (PCon loc (QName Nothing c) [], r)
+parseAPat (Token loc TkLParen : Token _ (TkQConSym m c) : Token _ TkRParen : r) = (PCon loc (QName (Just m) c) [], r)
 parseAPat (Token loc TkLParen : r) =
   let (p1, r1) = parsePat r
   in case r1 of
@@ -658,6 +1184,7 @@ canStartAExpr (Token _ (TkQVar _ _) : _) = True
 canStartAExpr (Token _ (TkCon _)    : _) = True
 canStartAExpr (Token _ (TkQCon _ _) : _) = True
 canStartAExpr (Token _ (TkInt _)    : _) = True
+canStartAExpr (Token _ (TkBigInt _) : _) = True
 canStartAExpr (Token _ (TkFloat _)  : _) = True
 canStartAExpr (Token _ (TkChar _)   : _) = True
 canStartAExpr (Token _ (TkStr _)    : _) = True
@@ -718,6 +1245,11 @@ parseInfixOps ts acc =
     Nothing -> (reverse acc, ts)
 
 parsePrefixExpr :: [Token] -> (Expr, [Token])
+parsePrefixExpr (Token loc TkBackslash : Token cloc TkCase : r) =
+  let r1 = skipSemis (expectLBrace r)
+      (alts, r2) = parseAlts r1 []
+      r3 = expectRBrace r2
+  in (ELam loc [PVar loc "$lcase"] (ECase cloc (EVar cloc (QName Nothing "$lcase")) alts), r3)
 parsePrefixExpr (Token loc TkBackslash : r) =
   let (ps, r1) = parseLamPats r []
       r2 = case r1 of
@@ -733,16 +1265,21 @@ parsePrefixExpr (Token loc TkLet : r) =
       (body, r3) = parseExpr r2
   in (ELet loc ds body, r3)
 parsePrefixExpr (Token loc TkIf : r) =
-  let (c, r1) = parseExpr r
-      r2 = case r1 of
-             (Token _ TkThen : rr) -> rr
-             _                     -> parseErr r1 "expected 'then' in if expression"
-      (t, r3) = parseExpr r2
-      r4 = case r3 of
-             (Token _ TkElse : rr) -> rr
-             _                     -> parseErr r3 "expected 'else' in if expression"
-      (f, r5) = parseExpr r4
-  in (EIf loc c t f, r5)
+  case r of
+    (Token _ TkPipe : _) ->
+      let (grhss, r1) = parseGuardedRhss False r []
+      in (EMultiIf loc grhss, r1)
+    _ ->
+      let (c, r1) = parseExpr r
+          r2 = case r1 of
+                 (Token _ TkThen : rr) -> rr
+                 _                     -> parseErr r1 "expected 'then' in if expression"
+          (t, r3) = parseExpr r2
+          r4 = case r3 of
+                 (Token _ TkElse : rr) -> rr
+                 _                     -> parseErr r3 "expected 'else' in if expression"
+          (f, r5) = parseExpr r4
+      in (EIf loc c t f, r5)
 parsePrefixExpr (Token loc TkCase : r) =
   let (scrut, r1) = parseExpr r
       r2 = case r1 of
@@ -854,34 +1391,66 @@ parseAppExpr ts =
   in parseAppRest e0 ts1
 
 parseAppRest :: Expr -> [Token] -> (Expr, [Token])
+parseAppRest acc (Token loc TkAt : r) =
+  let (ty, r1) = parseTypeAtom r
+  in parseAppRest (ETypeApp loc acc ty) r1
 parseAppRest acc ts =
-  case ts of
-    (Token l TkLBrace : _) -> dieLoc l "record syntax is not supported"
-    _ ->
-      if canStartAExpr ts
-      then let loc = peekLoc ts
-               (arg, ts1) = parseAExpr ts
-           in parseAppRest (EApp loc acc arg) ts1
-      else (acc, ts)
+  if canStartAExpr ts
+  then let loc = peekLoc ts
+           (arg, ts1) = parseAExpr ts
+       in parseAppRest (EApp loc acc arg) ts1
+  else (acc, ts)
+
+parseRecExprFields :: [Token] -> [(SLoc, QName, Expr)] -> ([(SLoc, QName, Expr)], Bool, [Token])
+parseRecExprFields (Token _ TkRBrace : r) acc = (reverse acc, False, r)
+parseRecExprFields (Token _ TkDotDot : Token _ TkRBrace : r) acc = (reverse acc, True, r)
+parseRecExprFields (Token _ TkDotDot : Token _ TkComma : Token _ TkRBrace : r) acc = (reverse acc, True, r)
+parseRecExprFields ts acc =
+  let (floc, qf, ts1) = parseRecFieldName ts
+      (e, ts3) =
+        case ts1 of
+          (Token _ TkEq : r) -> parseExpr r
+          (Token _ TkComma : _) -> (EVar floc (QName Nothing (qnameBase qf)), ts1)
+          (Token _ TkRBrace : _) -> (EVar floc (QName Nothing (qnameBase qf)), ts1)
+          _ -> parseErr ts1 "expected '=', ',', or '}' in record binding"
+      acc1 = (floc, qf, e) : acc
+  in case ts3 of
+       (Token _ TkComma : Token _ TkRBrace : r) -> (reverse acc1, False, r)
+       (Token _ TkComma : r)                    -> parseRecExprFields r acc1
+       (Token _ TkRBrace : r)                   -> (reverse acc1, False, r)
+       _ -> parseErr ts3 "expected ',' or '}' in record binding"
+
+parseRecSuffix :: Expr -> [Token] -> (Expr, [Token])
+parseRecSuffix e0 (Token l TkLBrace : r) =
+  let (binds, wc, r1) = parseRecExprFields r []
+  in case e0 of
+       ECon cloc q -> parseRecSuffix (ERecCon cloc q binds wc) r1
+       _ ->
+         if wc then dieLoc l "record wildcard (..) is not allowed in record update"
+         else if null binds then dieLoc l "empty record update is not allowed"
+         else parseRecSuffix (ERecUpd l e0 binds) r1
+parseRecSuffix e0 ts = (e0, ts)
 
 parseAExpr :: [Token] -> (Expr, [Token])
-parseAExpr (Token loc (TkVar v) : r)       = checkNoRec (EVar loc (QName Nothing v)) r
-parseAExpr (Token loc (TkQVar m v) : r)    = checkNoRec (EVar loc (QName (Just m) v)) r
-parseAExpr (Token loc (TkCon c) : r)       = checkNoRec (ECon loc (QName Nothing c)) r
-parseAExpr (Token loc (TkQCon m c) : r)    = checkNoRec (ECon loc (QName (Just m) c)) r
-parseAExpr (Token loc (TkInt n) : r)       = (EInt loc n, r)
-parseAExpr (Token loc (TkFloat s) : r)     = (EFloat loc s, r)
-parseAExpr (Token loc (TkChar n) : r)      = (EChar loc n, r)
-parseAExpr (Token loc (TkStr s) : r)       = (EStr loc s, r)
-parseAExpr (Token loc TkPrimitive : Token _ (TkStr p) : r) = (EPrim loc p, r)
-parseAExpr (Token loc TkPrimitive : ts)    = parseErr ts "expected string literal after '_primitive'"
-parseAExpr (Token loc TkLParen : r)        = parseParenExpr loc r
-parseAExpr (Token loc TkLBrack : r)        = parseBracketExpr loc r
-parseAExpr ts                              = parseErr ts "expected expression"
+parseAExpr ts =
+  let (e0, r) = parseAExprBase ts
+  in parseRecSuffix e0 r
 
-checkNoRec :: Expr -> [Token] -> (Expr, [Token])
-checkNoRec _ (Token l TkLBrace : _) = dieLoc l "record syntax is not supported"
-checkNoRec e ts                     = (e, ts)
+parseAExprBase :: [Token] -> (Expr, [Token])
+parseAExprBase (Token loc (TkVar v) : r)       = (EVar loc (QName Nothing v), r)
+parseAExprBase (Token loc (TkQVar m v) : r)    = (EVar loc (QName (Just m) v), r)
+parseAExprBase (Token loc (TkCon c) : r)       = (ECon loc (QName Nothing c), r)
+parseAExprBase (Token loc (TkQCon m c) : r)    = (ECon loc (QName (Just m) c), r)
+parseAExprBase (Token loc (TkInt n) : r)       = (EInt loc n, r)
+parseAExprBase (Token loc (TkBigInt s) : r)    = (EBigInt loc s, r)
+parseAExprBase (Token loc (TkFloat s) : r)     = (EFloat loc s, r)
+parseAExprBase (Token loc (TkChar n) : r)      = (EChar loc n, r)
+parseAExprBase (Token loc (TkStr s) : r)       = (EStr loc s, r)
+parseAExprBase (Token loc TkPrimitive : Token _ (TkStr p) : r) = (EPrim loc p, r)
+parseAExprBase (Token loc TkPrimitive : ts)    = parseErr ts "expected string literal after '_primitive'"
+parseAExprBase (Token loc TkLParen : r)        = parseParenExpr loc r
+parseAExprBase (Token loc TkLBrack : r)        = parseBracketExpr loc r
+parseAExprBase ts                              = parseErr ts "expected expression"
 
 isOpSymName :: QName -> Bool
 isOpSymName (QName _ s) = not (isConName s)
@@ -890,11 +1459,41 @@ isMinusTok :: [Token] -> Bool
 isMinusTok (Token _ (TkSym s) : _) = strEq s "-"
 isMinusTok _                       = False
 
+parseTupleSlots :: [Token] -> [Maybe Expr] -> ([Maybe Expr], [Token])
+parseTupleSlots (Token _ TkRParen : r) acc = (reverse (Nothing : acc), r)
+parseTupleSlots (Token _ TkComma : r) acc = parseTupleSlots r (Nothing : acc)
+parseTupleSlots ts acc =
+  let (e, ts1) = parseExpr ts
+      acc1 = Just e : acc
+  in case ts1 of
+       (Token _ TkComma : r)  -> parseTupleSlots r acc1
+       (Token _ TkRParen : r) -> (reverse acc1, r)
+       _                      -> parseErr ts1 "expected ',' or ')' in tuple"
+
+buildTupleOrSection :: SLoc -> [Maybe Expr] -> Expr
+buildTupleOrSection loc slots =
+  let isJustSlot (Just _) = True
+      isJustSlot Nothing  = False
+      allEmpty   = all (\s -> not (isJustSlot s)) slots
+      allPresent = all isJustSlot slots
+  in if allEmpty then
+       ECon loc (QName Nothing (tupleConName (length slots)))
+     else if allPresent then
+       ETuple loc (map (\s -> case s of { Just e -> e; Nothing -> die "unreachable" }) slots)
+     else
+       let build [] _ pats es = (reverse pats, reverse es)
+           build (Just e : rs) k pats es = build rs k pats (e : es)
+           build (Nothing : rs) k pats es =
+             let v = strAppend "$ts_" (showInt k)
+             in build rs (k + 1) (PVar loc v : pats) (EVar loc (QName Nothing v) : es)
+           (pats, es) = build slots 0 [] []
+       in ELam loc pats (ETuple loc es)
+
 parseParenExpr :: SLoc -> [Token] -> (Expr, [Token])
 parseParenExpr loc (Token _ TkRParen : r) = (ETuple loc [], r)
-parseParenExpr loc r@(Token _ TkComma : _) =
-  let (k, r1) = countCommas r 0
-  in (ECon loc (QName Nothing (tupleConName (k + 1))), expectRParen r1)
+parseParenExpr loc (Token _ TkComma : r) =
+  let (slots, r1) = parseTupleSlots r [Nothing]
+  in (buildTupleOrSection loc slots, r1)
 parseParenExpr loc r =
   case tryParseInfixOp r of
     Just (oloc, qop, Token _ TkRParen : rEnd) ->
@@ -918,8 +1517,8 @@ parseParenInner loc r =
   in case r1 of
        (Token _ TkRParen : r2) -> (EParen loc e1, r2)
        (Token _ TkComma : r2) ->
-         let (es, r3) = parseExprList r2 [e1]
-         in (ETuple loc es, expectRParen r3)
+         let (slots, r3) = parseTupleSlots r2 [Just e1]
+         in (buildTupleOrSection loc slots, r3)
        _ ->
          case tryParseInfixOp r1 of
            Just (_, qop, Token _ TkRParen : r2) -> (ESectL loc e1 qop, r2)
@@ -941,13 +1540,23 @@ parseRangeStart ts@(Token loc (TkQSym name op) : r) =
   else parseExpr ts
 parseRangeStart ts = parseExpr ts
 
+parseQualStmts :: [Token] -> [Stmt] -> ([Stmt], [Token])
+parseQualStmts ts acc =
+  let (st, ts1) = parseQualStmt ts
+      acc1 = st : acc
+  in case ts1 of
+       (Token _ TkComma : r) -> parseQualStmts r acc1
+       _                     -> (reverse acc1, ts1)
+
 parseBracketExpr :: SLoc -> [Token] -> (Expr, [Token])
 parseBracketExpr loc (Token _ TkRBrack : r) = (EList loc [], r)
 parseBracketExpr loc r =
   let (e1, r1) = parseRangeStart r
   in case r1 of
        (Token _ TkRBrack : r2) -> (EList loc [e1], r2)
-       (Token l TkPipe : _)    -> dieLoc l "list comprehensions are not supported"
+       (Token _ TkPipe : r2) ->
+         let (quals, r3) = parseQualStmts r2 []
+         in (EListComp loc e1 quals, expectRBrack r3)
        (Token _ TkDotDot : Token l TkRBrack : _) ->
          dieLoc l "infinite list ranges are not supported"
        (Token _ TkDotDot : r2) ->

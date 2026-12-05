@@ -8,11 +8,11 @@
 
 FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型、可静态特化的高阶函数与捕获局部变量的 lambda。所有闭包都在编译期消除，动态对象由显式 LIFO 区域（`withRegion`）管理，在 `-O0` 下也会执行完整的静态安全检查（MirCheck R1–R10）。
 
-用 `class` 声明单参数类型类，用 `instance` 为具体类型实现方法。编译器只为从 `main` 可达的方法生成特化代码。[类型类示例](docs/LANGUAGE.zh-CN.md#单参数类型类)
+用 `class` 与 `instance` 声明单参数与多参数类型类，支持函数依赖（`| a -> b`）、类型等式约束（`a ~ b`）、高阶类型（HKT）与 Kind 推导/检查、灵活上下文与灵活实例、Rank-2 CPS `newtype`、内置 CPP 预处理（`-D`）、以及完整的 `Semigroup`/`Monoid`/`Functor`/`Applicative`/`Alternative`/`Monad`/`MonadFail`/`MonadPlus`/`Foldable`/`Traversable` 层次。现已可直接编译真实上游 Hackage 库 `dlist-1.0`、`filepath-1.4.2.2`、`transformers-0.6.1.1` 与 `parsec-3.1.18.0`。[类型类与高阶类型](docs/LANGUAGE.zh-CN.md#类型类高阶类型与-monad)
 
-`data` 和 `newtype` 可以用 `deriving (Eq, Ord, Show)` 自动生成结构比较和显示实例。枚举类型还可以派生 `Enum` 和 `Bounded`，直接使用 `[Red..Blue]` 这样的区间。[自动派生实例](docs/LANGUAGE.zh-CN.md#自动派生实例)
+`data` 和 `newtype` 可以用 `deriving (Eq, Ord, Show, Read, Enum, Bounded)` 自动派生结构化实例。所有 `newtype` 均为统一的标称类型且运行时零开销。[自动派生实例](docs/LANGUAGE.zh-CN.md#自动派生实例)
 
-`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算。像 `printFloat (1.25e-2 * 2)` 这样的表达式会按目标精度编译成原生浮点指令。[浮点数与数值推导](docs/LANGUAGE.zh-CN.md#浮点数与数值推导)
+`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算，提供完整的 `Num`/`Real`/`Integral`/`Fractional`/`RealFrac` 以及零 `libm` 依赖的纯 IEEE-754 `Floating` 数学函数。`lib/` 下同时提供 `Data.Maybe`、`Data.Either`、`Data.List`、`Data.Char`、`Data.Bits`、`Data.Int`、`Data.Word`、`Data.Integer`、`Data.Ratio`、`Data.Void`、`Control.Monad`、`System.Environment`、`System.Exit` 与 `System.IO` 等 Haskell 2010 标准库模块。[浮点数与数值层次](docs/LANGUAGE.zh-CN.md#浮点数与数值推导)
 
 ## 快速开始
 
@@ -105,8 +105,9 @@ $env:FASTHS_DIR = $PWD.Path
 
 ## 已知限制
 
-- 记录语法（record）、列表推导式与无限列表区间会在编译期报错。
+- 无限列表区间与 `foreign`/`default` 声明会在编译期报错（与严格求值、有限区域语义保持一致）；为兼容上游库源码，`~p` 模式按严格模式解析。
 - 局部 `let`/`where` 绑定保持单态（不支持局部多态，需提升到顶层）；递归局部绑定仅限函数。
+- 传入 `-Wall` 可开启编译期模式完备性与冗余分支警告。
 - 深层嵌套模式匹配的回退调用会消耗原生栈。Linux 的构建与测试会提高栈限制，macOS 和 Windows 链接的可执行文件预留 256 MiB 主线程栈。
 
 ## 许可证与致谢

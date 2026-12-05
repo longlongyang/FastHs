@@ -26,9 +26,12 @@ ccAllowRet (CheckCtx _ _ a) = a
 
 isMirAllocPrim :: Str -> Bool
 isMirAllocPrim p =
-  strEq p "fast.listSnoc" || strEq p "fast.listReverse" ||
+  strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listAppend" || strEq p "fast.listConcatN" || strEq p "fast.listConcat" || strEq p "fast.listAlloc" ||
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
-  strEq p "fast.readFile"  || strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
+  strEq p "fast.strToChars" || strEq p "fast.strFromChars" ||
+  strEq p "fast.readFile" || strEq p "fast.hGetLine" || strEq p "fast.hGetContents" ||
+  strEq p "fast.allocaBytes" ||
+  strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
 
 failInFun :: Str -> Str -> Either Str a
 failInFun fnName msg =
@@ -40,7 +43,7 @@ mtyListEq (x:xs) (y:ys) = mtyEq x y && mtyListEq xs ys
 mtyListEq _      _      = False
 
 checkMirProgram :: Int -> MProg -> Either Str ()
-checkMirProgram maxFrame (MProg layouts funs mainFn) =
+checkMirProgram maxFrame (MProg layouts funs mainFn _) =
   let funMap = smFromList (map (\f -> (mfName f, f)) funs)
   in case checkLayouts layouts (zipIdx layouts) of
        Left err -> Left err
@@ -171,6 +174,7 @@ checkOperand fnName layouts env (OVar v) =
               if not (mtyEq (mvTy v0) (mvTy v)) || not (storageEq (mvSt v0) (mvSt v))
               then failInFun fnName (strConcat ["variable '", mvName v, "' used with inconsistent type/storage"])
               else Right ()
+checkOperand fnName layouts _ (OStrList t _) = checkValidMTy fnName layouts t
 checkOperand _ _ _ _ = Right ()
 
 checkOperands :: Str -> [Layout] -> StrMap MVar -> [Operand] -> Either Str ()
@@ -445,18 +449,59 @@ checkRhs fnName layouts funMap ctx dst rhs =
 
 checkPrimRhs :: Str -> [Layout] -> MVar -> Str -> [MTy] -> Either Str ()
 checkPrimRhs fnName layouts dst p argTys =
-  if strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listSpan" || strEq p "fast.packedAt" then
-    let valid = case argTys of
-                  [MInt, t@(MList i), x] ->
-                    strEq p "fast.listSnoc" && mtyEq (mvTy dst) t &&
-                    (case listElement (nth layouts i) of { Just et -> mtyEq et x; Nothing -> False })
-                  [MList i, MInt] ->
-                    strEq p "fast.packedAt" &&
-                    (case listElement (nth layouts i) of { Just et -> mtyEq et (mvTy dst); Nothing -> False })
-                  [t@(MList _)] ->
-                    (strEq p "fast.listReverse" && mtyEq (mvTy dst) t) ||
-                    (strEq p "fast.listSpan" && mtyEq (mvTy dst) MInt)
-                  _ -> False
+  if strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listSpan" || strEq p "fast.packedAt" ||
+     strEq p "fast.listAppend" || strEq p "fast.listConcatN" || strEq p "fast.listConcat" || strEq p "fast.listSlice" || strEq p "fast.listAlloc" || strEq p "fast.listPoke" ||
+     strEq p "fast.strToChars" || strEq p "fast.strFromChars" then
+    let listElem i = listElement (nth layouts i)
+        valid =
+          if strEq p "fast.listSnoc" then
+            case argTys of
+              [MInt, t@(MList i), x] -> mtyEq (mvTy dst) t && (case listElem i of { Just et -> mtyEq et x; Nothing -> False })
+              _ -> False
+          else if strEq p "fast.listConcatN" then
+            case mvTy dst of
+              t@(MList _) -> not (null argTys) && all (\at -> mtyEq at t) argTys
+              _ -> False
+          else if strEq p "fast.listConcat" then
+            case argTys of
+              [MList i] -> case listElem i of { Just t@(MList _) -> mtyEq (mvTy dst) t; _ -> False }
+              _ -> False
+          else if strEq p "fast.listPoke" then
+            case argTys of
+              [t@(MList i), MInt, x] -> mtyEq (mvTy dst) t && (case listElem i of { Just et -> mtyEq et x; Nothing -> False })
+              _ -> False
+          else if strEq p "fast.listSlice" then
+            case argTys of
+              [t@(MList _), MInt, MInt] -> mtyEq (mvTy dst) t
+              _ -> False
+          else if strEq p "fast.listAppend" then
+            case argTys of
+              [t@(MList _), t2@(MList _)] -> mtyEq t t2 && mtyEq (mvTy dst) t
+              _ -> False
+          else if strEq p "fast.listAlloc" then
+            case argTys of
+              [MInt] -> case mvTy dst of { MList _ -> True; _ -> False }
+              _ -> False
+          else if strEq p "fast.packedAt" then
+            case argTys of
+              [MList i, MInt] -> case listElem i of { Just et -> mtyEq et (mvTy dst); Nothing -> False }
+              _ -> False
+          else if strEq p "fast.listReverse" then
+            case argTys of
+              [t@(MList _)] -> mtyEq (mvTy dst) t
+              _ -> False
+          else if strEq p "fast.listSpan" then
+            case argTys of
+              [MList _] -> mtyEq (mvTy dst) MInt
+              _ -> False
+          else if strEq p "fast.strToChars" then
+            case argTys of
+              [MStr] -> case mvTy dst of { MList i -> case listElem i of { Just MInt -> True; _ -> False }; _ -> False }
+              _ -> False
+          else
+            case argTys of
+              [MList i] -> mtyEq (mvTy dst) MStr && (case listElem i of { Just MInt -> True; _ -> False })
+              _ -> False
     in if valid then Right () else failInFun fnName (strAppend p " type mismatch")
   else if strEq p "fast.newRef" then
     case argTys of
@@ -479,6 +524,26 @@ checkPrimRhs fnName layouts dst p argTys =
         else if not (isRegionFree layouts et) then failInFun fnName "Ref contents must be region-free"
         else Right ()
       _ -> failInFun fnName "fast.writeRef type mismatch"
+  else if strEq p "fast.ioZero" || strEq p "fast.zeroVal" then
+    case argTys of
+      [MUnit] -> Right ()
+      _ -> failInFun fnName (strAppend p " type mismatch")
+  else if strEq p "fast.refToAddr" then
+    case argTys of
+      [MRef et] ->
+        if not (mtyEq (mvTy dst) MInt) then failInFun fnName "fast.refToAddr destination type mismatch"
+        else if not (isRegionFree layouts et) then failInFun fnName "Ref contents must be region-free"
+        else Right ()
+      _ -> failInFun fnName "fast.refToAddr type mismatch"
+  else if strEq p "fast.addrToRef" then
+    case argTys of
+      [MInt] ->
+        case mvTy dst of
+          MRef et | isRegionFree layouts et -> Right ()
+          _ -> failInFun fnName "fast.addrToRef destination type mismatch"
+      _ -> failInFun fnName "fast.addrToRef type mismatch"
+  else if strStartsWith "ffi.call:" p || strStartsWith "ffi.dyn:" p || strStartsWith "ffi.addr:" p then
+    checkFfiPrim fnName p dst argTys
   else if any (\t -> not (isScalarMTy t)) argTys then
     failInFun fnName (strConcat ["aggregate reference cannot be passed to primitive '", p, "'"])
   else
@@ -489,15 +554,64 @@ checkPrimRhs fnName layouts dst p argTys =
         then failInFun fnName (strConcat ["primitive '", p, "' type mismatch"])
         else Right ()
 
+ffiDescMTy :: Str -> Maybe MTy
+ffiDescMTy d =
+  if strEq d "f32" then Just (MFloat F32)
+  else if strEq d "f64" then Just (MFloat F64)
+  else if strEq d "bool" then Just MBool
+  else if strEq d "void" then Just MUnit
+  else if strEq d "i8s" || strEq d "i8u" || strEq d "i16s" || strEq d "i16u" ||
+          strEq d "i32s" || strEq d "i32u" || strEq d "i64" || strEq d "ptr" then Just MInt
+  else Nothing
+
+splitSepChar :: Char -> Str -> [Str]
+splitSepChar sep s =
+  let n = strLen s
+      go i start acc =
+        if i >= n then reverse (strSlice s start (n - start) : acc)
+        else if strAt s i == sep then go (i + 1) (i + 1) (strSlice s start (i - start) : acc)
+        else go (i + 1) start acc
+  in if n == 0 then [] else go 0 0 []
+
+checkFfiPrim :: Str -> Str -> MVar -> [MTy] -> Either Str ()
+checkFfiPrim fnName p dst argTys =
+  if strStartsWith "ffi.addr:" p then
+    if null argTys && mtyEq (mvTy dst) MInt then Right ()
+    else failInFun fnName (strAppend p " type mismatch")
+  else if strStartsWith "ffi.call:" p then
+    case splitSepChar ':' (strDrop 9 p) of
+      [_, retD, argsD] ->
+        let argDs = if strNull argsD then [] else splitSepChar ',' argsD
+            checkOne (d, t) = case ffiDescMTy d of { Just et -> mtyEq et t; Nothing -> False }
+        in case ffiDescMTy retD of
+             Just rt | length argDs == length argTys && all checkOne (zip argDs argTys) && mtyEq (mvTy dst) rt -> Right ()
+             _ -> failInFun fnName (strAppend p " type mismatch")
+      _ -> failInFun fnName (strAppend "malformed FFI primitive: " p)
+  else
+    case splitSepChar ':' (strDrop 8 p) of
+      [retD, argsD] ->
+        let argDs = "ptr" : (if strNull argsD then [] else splitSepChar ',' argsD)
+            checkOne (d, t) = case ffiDescMTy d of { Just et -> mtyEq et t; Nothing -> False }
+        in case ffiDescMTy retD of
+             Just rt | length argDs == length argTys && all checkOne (zip argDs argTys) && mtyEq (mvTy dst) rt -> Right ()
+             _ -> failInFun fnName (strAppend p " type mismatch")
+      _ -> failInFun fnName (strAppend "malformed FFI dynamic primitive: " p)
+
 primSig :: Str -> Maybe ([MTy], MTy)
 primSig p =
   if strEq p "+" || strEq p "-" || strEq p "*" || strEq p "quot" || strEq p "rem" ||
      strEq p "fast.andI" || strEq p "fast.orI" || strEq p "fast.xorI" ||
-     strEq p "fast.shlI" || strEq p "fast.shrI"
+     strEq p "fast.shlI" || strEq p "fast.shrI" || strEq p "fast.ashrI" ||
+     strEq p "fast.uquot" || strEq p "fast.urem"
   then Just ([MInt, MInt], MInt)
-  else if strEq p "neg" then Just ([MInt], MInt)
-  else if strEq p "==" || strEq p "/=" || strEq p "<" || strEq p "<=" || strEq p ">" || strEq p ">="
+  else if strEq p "neg" || strEq p "fast.intIdentity" then Just ([MInt], MInt)
+  else if strEq p "==" || strEq p "/=" || strEq p "<" || strEq p "<=" || strEq p ">" || strEq p ">=" ||
+          strEq p "fast.ult" || strEq p "fast.ule" || strEq p "fast.ugt" || strEq p "fast.uge"
   then Just ([MInt, MInt], MBool)
+  else if strEq p "fast.f64.toBits"   then Just ([MFloat F64], MInt)
+  else if strEq p "fast.f64.fromBits" then Just ([MInt], MFloat F64)
+  else if strEq p "fast.f32.toBits"   then Just ([MFloat F32], MInt)
+  else if strEq p "fast.f32.fromBits" then Just ([MInt], MFloat F32)
   else if strEq p "fast.strLen"     then Just ([MStr], MInt)
   else if strEq p "fast.strAt"      then Just ([MStr, MInt], MInt)
   else if strEq p "fast.strSlice"   then Just ([MStr, MInt, MInt], MStr)
@@ -515,7 +629,28 @@ primSig p =
   else if strEq p "fast.putChar"    then Just ([MInt, MInt, MUnit], MUnit)
   else if strEq p "fast.flush"      then Just ([MUnit], MUnit)
   else if strEq p "fast.openOut"    then Just ([MStr, MUnit], MInt)
-  else if strEq p "fast.close"      then Just ([MInt, MUnit], MUnit)
+  else if strEq p "fast.openMode"   then Just ([MStr, MInt, MUnit], MInt)
+  else if strEq p "fast.close" || strEq p "fast.hFlush" || strEq p "fast.setErrno" then Just ([MInt, MUnit], MUnit)
+  else if strEq p "fast.hGetChar" || strEq p "fast.hLookAhead" || strEq p "fast.hTell" ||
+          strEq p "fast.hFileSize" || strEq p "fast.hGetBuf" || strEq p "fast.allocaBytes" ||
+          strEq p "fast.cstrLen" ||
+          strEq p "fast.peekI8" || strEq p "fast.peekI16" || strEq p "fast.peekI32" || strEq p "fast.peekI64" ||
+          strEq p "fast.peekU8" || strEq p "fast.peekU16" || strEq p "fast.peekU32" then Just ([MInt, MUnit], MInt)
+  else if strEq p "fast.peekF32"    then Just ([MInt, MUnit], MFloat F32)
+  else if strEq p "fast.peekF64"    then Just ([MInt, MUnit], MFloat F64)
+  else if strEq p "fast.pokeI8" || strEq p "fast.pokeI16" || strEq p "fast.pokeI32" || strEq p "fast.pokeI64" then Just ([MInt, MInt, MUnit], MUnit)
+  else if strEq p "fast.pokeF32"    then Just ([MInt, MFloat F32, MUnit], MUnit)
+  else if strEq p "fast.pokeF64"    then Just ([MInt, MFloat F64, MUnit], MUnit)
+  else if strEq p "fast.copyMem" || strEq p "fast.moveMem" || strEq p "fast.fillMem" || strEq p "fast.hSetBuf" then Just ([MInt, MInt, MInt, MUnit], MUnit)
+  else if strEq p "fast.hSeek"      then Just ([MInt, MInt, MInt, MUnit], MInt)
+  else if strEq p "fast.hGetLine" || strEq p "fast.hGetContents" then Just ([MInt, MUnit], MStr)
+  else if strEq p "fast.hIsEOF" || strEq p "fast.hIsSeekable" || strEq p "fast.hIsOpen" ||
+          strEq p "fast.hIsReadable" || strEq p "fast.hIsWritable" then Just ([MInt, MUnit], MBool)
+  else if strEq p "fast.getErrno" || strEq p "fast.ioErrKind" || strEq p "fast.ioErrHandle" then Just ([MUnit], MInt)
+  else if strEq p "fast.ioTryEnter" || strEq p "fast.ioTryExit" || strEq p "fast.ioClearErr" then Just ([MUnit], MUnit)
+  else if strEq p "fast.ioHasErr"   then Just ([MUnit], MBool)
+  else if strEq p "fast.ioRaise"    then Just ([MInt, MInt, MStr, MStr, MStr, MUnit], MUnit)
+  else if strEq p "fast.ioErrLoc" || strEq p "fast.ioErrMsg" || strEq p "fast.ioErrFile" then Just ([MUnit], MStr)
   else if strEq p "fast.fileExists" then Just ([MStr, MUnit], MBool)
   else if strEq p "fast.readFile"   then Just ([MStr, MUnit], MStr)
   else if strEq p "fast.argCount" || strEq p "fast.hostPlatform" then Just ([MUnit], MInt)
@@ -555,27 +690,27 @@ selfTestMirCheck = do
       l0 = MVar "l0" (MBox 0) SReg
       l1 = MVar "l1" (MBox 0) SReg
 
-      progR2 = MProg [] [MFun "bad_r2" [p0] MInt False [SSet p0 (RAtom (OInt 1)), SReturn (OVar p0)]] "bad_r2"
-      progR3 = MProg [] [MFun "bad_r3" [] MInt False [SReturn (OVar u0)]] "bad_r3"
-      progR4 = MProg [] [MFun "bad_r4" [] MInt False [SSet x0 (RAtom (OInt 1))]] "bad_r4"
+      progR2 = MProg [] [MFun "bad_r2" [p0] MInt False [SSet p0 (RAtom (OInt 1)), SReturn (OVar p0)]] "bad_r2" []
+      progR3 = MProg [] [MFun "bad_r3" [] MInt False [SReturn (OVar u0)]] "bad_r3" []
+      progR4 = MProg [] [MFun "bad_r4" [] MInt False [SSet x0 (RAtom (OInt 1))]] "bad_r4" []
       idAgg  = MFun "idAgg" [pa] (MData 0) False [SReturn (OVar pa)]
       badR5  = MFun "bad_r5" [] (MData 0) False
                  [ SSet a0 (RCon 0 0 [OInt 1, OInt 2])
                  , SSet a0 (RCall "idAgg" [OVar a0])
                  , SReturn (OVar a0)
                  ]
-      progR5 = MProg [pairLayout] [idAgg, badR5] "bad_r5"
+      progR5 = MProg [pairLayout] [idAgg, badR5] "bad_r5" []
       progR6 = MProg [pairLayout]
                  [MFun "bad_r6" [] (MData 0) False
                    [ SSet a0 (RCon 0 0 [OInt 1, OInt 2])
                    , SReturn (OVar a0)
-                   ]] "bad_r6"
+                   ]] "bad_r6" []
       progR8 = MProg [listLayout]
                  [MFun "bad_r8" [] (MBox 0) False
                    [ SSet l0 (RConstCell 0 0)
                    , SSet l1 (RAlloc 0 1 [OInt 1, OVar l0])
                    , SReturn (OVar l1)
-                   ]] "bad_r8"
+                   ]] "bad_r8" []
       progR9 = MProg [listLayout]
                  [MFun "bad_r9" [] (MBox 0) False
                    [ SRegion (OInt 1024) l1
@@ -583,7 +718,7 @@ selfTestMirCheck = do
                        , SSet l1 (RAlloc 0 1 [OInt 1, OVar l0])
                        ]
                    , SReturn (OVar l1)
-                   ]] "bad_r9"
+                   ]] "bad_r9" []
 
       tests =
         [ ("R2 write-to-param",     checkMirProgram 65536 progR2, "cannot write to parameter")

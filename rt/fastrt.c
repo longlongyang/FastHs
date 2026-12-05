@@ -27,7 +27,7 @@ extern char **environ;
 #endif
 
 #define MAX_REGION_DEPTH 256
-#define MAX_FD_SLOTS     16
+#define MAX_FD_SLOTS     64
 #define FD_BUF_SIZE      8192
 #define IN_BUF_SIZE      4096
 #define PATH_BUF_SIZE    4096
@@ -48,6 +48,11 @@ typedef struct {
 typedef struct {
     int used;
     int fd;
+    int mode;
+    int buf_mode;
+    int buf_size;
+    int unget_ch;
+    int eof_flag;
     size_t pos;
     char buf[FD_BUF_SIZE];
 } FdSlot;
@@ -59,6 +64,8 @@ static unsigned char fast_pool[FAST_POOL_SIZE];
 #endif
 static FastRegion reg_stack[MAX_REGION_DEPTH];
 int64_t fast_rt_region_depth = 0;
+unsigned char *fast_rt_cur_ptr = 0;
+unsigned char *fast_rt_cur_end = 0;
 
 static FdSlot fd_slots[MAX_FD_SLOTS];
 
@@ -85,8 +92,14 @@ static size_t cstr_len(const char *s) {
     return n;
 }
 
+typedef struct __attribute__((packed)) { uint64_t v; } FastU64U;
+
 static void copy_bytes(char *dst, const char *src, size_t n) {
-    for (size_t i = 0; i < n; i++) {
+    size_t i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        ((FastU64U *)(dst + i))->v = ((const FastU64U *)(src + i))->v;
+    }
+    for (; i < n; i++) {
         dst[i] = src[i];
     }
 }
@@ -146,6 +159,11 @@ static FdSlot *find_or_alloc_slot(int fd) {
     if (free_idx >= 0) {
         fd_slots[free_idx].used = 1;
         fd_slots[free_idx].fd = fd;
+        fd_slots[free_idx].mode = (fd == 0) ? 0 : 1;
+        fd_slots[free_idx].buf_mode = (fd == 2) ? 0 : 2;
+        fd_slots[free_idx].buf_size = 0;
+        fd_slots[free_idx].unget_ch = -1;
+        fd_slots[free_idx].eof_flag = 0;
         fd_slots[free_idx].pos = 0;
         return &fd_slots[free_idx];
     }
@@ -195,15 +213,49 @@ void fast_rt_init(int32_t argc, char **argv) {
     g_argc = argc;
     g_argv = argv;
     fast_rt_region_depth = 0;
+    fast_rt_cur_ptr = 0;
+    fast_rt_cur_end = 0;
     for (int i = 0; i < MAX_FD_SLOTS; i++) {
         fd_slots[i].used = 0;
         fd_slots[i].fd = -1;
+        fd_slots[i].mode = 0;
+        fd_slots[i].buf_mode = 2;
+        fd_slots[i].buf_size = 0;
+        fd_slots[i].unget_ch = -1;
+        fd_slots[i].eof_flag = 0;
         fd_slots[i].pos = 0;
     }
-    fd_slots[0].used = 1;
-    fd_slots[0].fd = 1;
-    fd_slots[1].used = 1;
-    fd_slots[1].fd = 2;
+    fd_slots[0].used = 1; fd_slots[0].fd = 0; fd_slots[0].mode = 0; fd_slots[0].buf_mode = 1;
+    fd_slots[1].used = 1; fd_slots[1].fd = 1; fd_slots[1].mode = 1; fd_slots[1].buf_mode = 1;
+    fd_slots[2].used = 1; fd_slots[2].fd = 2; fd_slots[2].mode = 1; fd_slots[2].buf_mode = 0;
+}
+
+static void sync_region_ptrs(void) {
+    if (fast_rt_region_depth <= 0) {
+        fast_rt_cur_ptr = 0;
+        fast_rt_cur_end = 0;
+        return;
+    }
+#ifdef _WIN32
+    win_reserve_pool();
+#elif defined(__APPLE__) && FAST_POOL_SIZE >= 2147483648ULL
+    if (!fast_pool) {
+        void *base = mmap(0, FAST_POOL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (base == MAP_FAILED) fast_rt_panic("cannot reserve region pool");
+        fast_pool = base;
+    }
+#endif
+    FastRegion *r = &reg_stack[fast_rt_region_depth - 1];
+    size_t aligned = (r->pos + 7u) & ~(size_t)7u;
+    if (aligned > r->limit) aligned = r->limit;
+    fast_rt_cur_ptr = fast_pool + aligned;
+#ifdef _WIN32
+    size_t avail = r->limit < win_committed ? r->limit : win_committed;
+    if (avail < aligned) avail = aligned;
+    fast_rt_cur_end = fast_pool + avail;
+#else
+    fast_rt_cur_end = fast_pool + r->limit;
+#endif
 }
 
 /* Regions and bump allocator */
@@ -214,8 +266,15 @@ void fast_rt_region_enter(int64_t cap) {
     if (fast_rt_region_depth >= MAX_REGION_DEPTH) {
         fast_rt_panic("region nesting depth exceeded");
     }
-    size_t parent_pos = (fast_rt_region_depth == 0) ? 0 : reg_stack[fast_rt_region_depth - 1].pos;
-    size_t parent_lim = (fast_rt_region_depth == 0) ? (size_t)FAST_POOL_SIZE : reg_stack[fast_rt_region_depth - 1].limit;
+    size_t parent_pos = 0;
+    size_t parent_lim = (size_t)FAST_POOL_SIZE;
+    if (fast_rt_region_depth > 0) {
+        FastRegion *pr = &reg_stack[fast_rt_region_depth - 1];
+        size_t cur_pos = (size_t)(fast_rt_cur_ptr - fast_pool);
+        if (cur_pos > pr->pos) pr->pos = cur_pos;
+        parent_pos = pr->pos;
+        parent_lim = pr->limit;
+    }
     size_t start = (parent_pos + 7u) & ~(size_t)7u;
     if (start > parent_lim || (uint64_t)cap > (uint64_t)(parent_lim - start)) {
         fast_rt_panic("region capacity exceeded");
@@ -224,6 +283,7 @@ void fast_rt_region_enter(int64_t cap) {
     reg_stack[fast_rt_region_depth].pos = start;
     reg_stack[fast_rt_region_depth].limit = start + (size_t)cap;
     fast_rt_region_depth++;
+    sync_region_ptrs();
 }
 
 void fast_rt_region_exit(void) {
@@ -231,6 +291,7 @@ void fast_rt_region_exit(void) {
         fast_rt_panic("region stack underflow");
     }
     fast_rt_region_depth--;
+    sync_region_ptrs();
 }
 
 void *fast_rt_alloc(int64_t size) {
@@ -241,6 +302,8 @@ void *fast_rt_alloc(int64_t size) {
         fast_rt_panic("negative allocation size");
     }
     FastRegion *r = &reg_stack[fast_rt_region_depth - 1];
+    size_t cur_pos = (size_t)(fast_rt_cur_ptr - fast_pool);
+    if (cur_pos > r->pos) r->pos = cur_pos;
     size_t aligned = (r->pos + 7u) & ~(size_t)7u;
     size_t req = (size == 0) ? 8u : (size_t)size;
     if (aligned > r->limit || req > r->limit - aligned) {
@@ -248,15 +311,17 @@ void *fast_rt_alloc(int64_t size) {
     }
 #ifdef _WIN32
     win_commit_pool(aligned + req);
-#elif defined(__APPLE__) && FAST_POOL_SIZE >= 2147483648ULL
-    if (!fast_pool) {
-        void *base = mmap(0, FAST_POOL_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (base == MAP_FAILED) fast_rt_panic("cannot reserve region pool");
-        fast_pool = base;
-    }
 #endif
     void *ptr = (void *)(fast_pool + aligned);
     r->pos = aligned + req;
+    size_t next_aligned = (r->pos + 7u) & ~(size_t)7u;
+    if (next_aligned > r->limit) next_aligned = r->limit;
+    fast_rt_cur_ptr = fast_pool + next_aligned;
+#ifdef _WIN32
+    size_t avail = r->limit < win_committed ? r->limit : win_committed;
+    if (avail < next_aligned) avail = next_aligned;
+    fast_rt_cur_end = fast_pool + avail;
+#endif
     return ptr;
 }
 
@@ -280,8 +345,12 @@ static void fd_write_buf(int fd, const char *p, size_t n) {
     }
     copy_bytes(s->buf + s->pos, p, n);
     s->pos += n;
-    if (fd == 2) {
+    if (fd == 2 || s->buf_mode == 0) {
         flush_slot(s);
+    } else if (s->buf_mode == 1) {
+        for (size_t i = 0; i < n; i++) {
+            if (p[i] == '\n') { flush_slot(s); break; }
+        }
     }
 }
 
@@ -320,8 +389,34 @@ void fast_rt_put_str(int64_t fd, const char *p, int64_t len) {
 }
 
 void fast_rt_put_char(int64_t fd, int64_t c) {
-    char ch = (char)(c & 0xFF);
-    fd_write_buf((int)fd, &ch, 1);
+    uint64_t u = (uint64_t)c;
+    if (__builtin_expect(u < 0x80u, 1)) {
+        char ch = (char)u;
+        fd_write_buf((int)fd, &ch, 1);
+        return;
+    }
+    char buf[4];
+    size_t n = 0;
+    if (u < 0x800u) {
+        buf[0] = (char)(0xC0u | (u >> 6));
+        buf[1] = (char)(0x80u | (u & 0x3Fu));
+        n = 2;
+    } else if (u < 0x10000u) {
+        buf[0] = (char)(0xE0u | (u >> 12));
+        buf[1] = (char)(0x80u | ((u >> 6) & 0x3Fu));
+        buf[2] = (char)(0x80u | (u & 0x3Fu));
+        n = 3;
+    } else if (u <= 0x10FFFFu) {
+        buf[0] = (char)(0xF0u | (u >> 18));
+        buf[1] = (char)(0x80u | ((u >> 12) & 0x3Fu));
+        buf[2] = (char)(0x80u | ((u >> 6) & 0x3Fu));
+        buf[3] = (char)(0x80u | (u & 0x3Fu));
+        n = 4;
+    } else {
+        buf[0] = (char)0xEF; buf[1] = (char)0xBF; buf[2] = (char)0xBD;
+        n = 3;
+    }
+    fd_write_buf((int)fd, buf, n);
 }
 
 void fast_rt_put_int(int64_t fd, int64_t x) {
@@ -403,7 +498,15 @@ static const PathChar *copy_path(const char *p, int64_t len) {
 
 #define os_open_out(p) open((p), O_WRONLY | O_CREAT | O_TRUNC, 0644)
 #define os_open_in(p)  open((p), O_RDONLY)
+static int os_open_mode(const PathChar *p, int mode) {
+    if (mode == 0) return open(p, O_RDONLY);
+    if (mode == 1) return open(p, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (mode == 2) return open(p, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    return open(p, O_RDWR | O_CREAT, 0644);
+}
 #endif
+
+#include "io.inc"
 
 int64_t fast_rt_open_out(const char *p, int64_t len) {
     const PathChar *path = copy_path(p, len);
@@ -492,15 +595,32 @@ void fast_rt_str_slice(FastStr *out, const char *p, int64_t len, int64_t off, in
 
 int8_t fast_rt_str_eq(const char *p1, int64_t l1, const char *p2, int64_t l2) {
     if (l1 != l2) return 0;
-    for (int64_t i = 0; i < l1; i++) {
+    if (p1 == p2) return 1;
+    size_t n = (size_t)l1, i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        if (((const FastU64U *)(p1 + i))->v != ((const FastU64U *)(p2 + i))->v) return 0;
+    }
+    for (; i < n; i++) {
         if (p1[i] != p2[i]) return 0;
     }
     return 1;
 }
 
 int64_t fast_rt_str_cmp(const char *p1, int64_t l1, const char *p2, int64_t l2) {
-    int64_t n = (l1 < l2) ? l1 : l2;
-    for (int64_t i = 0; i < n; i++) {
+    if (p1 == p2) return (l1 < l2) ? -1 : (l1 > l2 ? 1 : 0);
+    size_t n = (size_t)((l1 < l2) ? l1 : l2), i = 0;
+    for (; i + 8u <= n; i += 8u) {
+        uint64_t a = ((const FastU64U *)(p1 + i))->v;
+        uint64_t b = ((const FastU64U *)(p2 + i))->v;
+        if (a != b) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+            return (__builtin_bswap64(a) < __builtin_bswap64(b)) ? -1 : 1;
+#else
+            break;
+#endif
+        }
+    }
+    for (; i < n; i++) {
         unsigned char a = (unsigned char)p1[i];
         unsigned char b = (unsigned char)p2[i];
         if (a != b) return (a < b) ? -1 : 1;

@@ -1,16 +1,19 @@
 module Fhs.Loader where
 import Fhs.Util
 import Fhs.StrMap
+import Fhs.CPP
 import Fhs.Lexer
 import Fhs.Layout
 import Fhs.Syntax
 import Fhs.Parser
 
-modNameToRelPath :: Str -> Str
-modNameToRelPath m =
+modNameToRelPaths :: Str -> (Str, Str)
+modNameToRelPaths m =
   let n = strLen m
       go i acc =
-        if i < 0 then strAppend (strFromChars acc) ".hs"
+        if i < 0 then
+          let base = strFromChars acc
+          in (strAppend base ".hs", strAppend base ".lhs")
         else let c = strAt m i
                  c' = if c == '.' then '/' else c
              in go (i - 1) (c' : acc)
@@ -18,51 +21,105 @@ modNameToRelPath m =
 
 findModFile :: [Str] -> Str -> IO (Maybe Str)
 findModFile dirs mname =
-  let rel = modNameToRelPath mname
+  let (relHs, relLhs) = modNameToRelPaths mname
       go []     = return Nothing
       go (d:ds) = do
-        let p = pathJoin d rel
-        ex <- fileExists p
-        if ex then return (Just p) else go ds
+        let pHs = pathJoin d relHs
+        exHs <- fileExists pHs
+        if exHs then return (Just pHs)
+        else do
+          let pLhs = pathJoin d relLhs
+          exLhs <- fileExists pLhs
+          if exLhs then return (Just pLhs) else go ds
   in go dirs
 
-parseFile :: Str -> IO Module
-parseFile path = do
-  src <- readFile path
+isBlankLine :: Str -> Bool
+isBlankLine s =
+  let n = strLen s
+      go i = if i >= n then True
+             else let c = strAt s i
+                  in if c == ' ' || c == '\t' || c == '\r' then go (i + 1) else False
+  in go 0
+
+stripCR :: Str -> Str
+stripCR s =
+  let n = strLen s
+  in if n > 0 && strAt s (n - 1) == '\r' then strSlice s 0 (n - 1) else s
+
+-- Haskell 2010 Ch. 10.4 Literate Haskell (.lhs) preprocessor.
+-- Supports both Bird-track ('>') and LaTeX (\begin{code}...\end{code}) styles,
+-- preserving exact line numbers and column offsets.
+unlitSource :: Str -> Str -> Str
+unlitSource path raw =
+  let ls = lines raw
+      -- prevKind: 0 = blank, 1 = narrative, 2 = bird code
+      go [] _ inLatex acc =
+        if inLatex then die (strAppend path ": unterminated \\begin{code} block")
+        else strJoin "\n" (reverse acc)
+      go (l0:rest) prevKind inLatex acc =
+        let l = stripCR l0
+        in if inLatex then
+             if strEq (trimSpaces l) "\\end{code}"
+             then go rest 0 False ("" : acc)
+             else go rest 0 True (l : acc)
+           else if strEq (trimSpaces l) "\\begin{code}" then
+             go rest 0 True ("" : acc)
+           else if strLen l > 0 && strAt l 0 == '>' then
+             if prevKind == 1
+             then die (strAppend path ": literate program line '>' must be separated from narrative by a blank line")
+             else let codeLine = strAppend " " (strDrop 1 l)
+                  in go rest 2 False (codeLine : acc)
+           else if isBlankLine l then
+             go rest 0 False ("" : acc)
+           else
+             if prevKind == 2
+             then die (strAppend path ": literate narrative line must be separated from '>' code by a blank line")
+             else go rest 1 False ("" : acc)
+      trimSpaces s =
+        let n = strLen s
+            skipL i = if i < n && (strAt s i == ' ' || strAt s i == '\t') then skipL (i + 1) else i
+            skipR i = if i > 0 && (strAt s (i - 1) == ' ' || strAt s (i - 1) == '\t') then skipR (i - 1) else i
+            a = skipL 0
+            b = skipR n
+        in if a >= b then "" else strSlice s a (b - a)
+  in go ls 0 False []
+
+parseFile :: StrMap Str -> Str -> IO Module
+parseFile cppDefs path = do
+  rawSrc0 <- readFile path
+  let rawSrc = if strEndsWith ".lhs" path then unlitSource path rawSrc0 else rawSrc0
+  src <- preprocessSource cppDefs path rawSrc
   let toks = applyLayout (lexSource path src)
   return (parseModule toks)
 
--- Validate imports and inject implicit FastPrelude unless `import qualified Prelude()`
-checkNoBadPrelude :: [ImportDecl] -> Bool
-checkNoBadPrelude [] = True
-checkNoBadPrelude (ImportDecl iloc isQual im _ _ isEmpty : rest) =
-  if strEq im "Prelude" && not (isQual && isEmpty)
-  then dieLoc iloc "FastHs has no standard Prelude; use FastPrelude"
-  else checkNoBadPrelude rest
+isEmptyImportList :: ImportList -> Bool
+isEmptyImportList (ImpOnly []) = True
+isEmptyImportList _            = False
 
+-- Inject implicit FastPrelude unless `import qualified Prelude()`,
+-- explicit `import Prelude ...`, or explicit `import FastPrelude ...`.
 normalizeImports :: Module -> Module
-normalizeImports (Module loc mname imps decls) =
-  if not (checkNoBadPrelude imps)
-  then Module loc mname imps decls
-  else
-    let hasEmptyPrelude =
-          any (\(ImportDecl _ isQual im _ _ isEmpty) -> strEq im "Prelude" && isQual && isEmpty) imps
-        hasFastPrelude =
-          any (\(ImportDecl _ _ im _ _ _) -> strEq im "FastPrelude") imps
-        -- Drop empty `import qualified Prelude()` after checking
-        keptImps = filter (\(ImportDecl _ _ im _ _ _) -> not (strEq im "Prelude")) imps
-        finalImps =
-          if strEq mname "FastPrelude" || hasEmptyPrelude || hasFastPrelude
-          then keptImps
-          else ImportDecl loc False "FastPrelude" Nothing False False : keptImps
-    in Module loc mname finalImps decls
+normalizeImports (Module loc mname exps imps decls) =
+  let hasEmptyPrelude =
+        any (\(ImportDecl _ isQual im _ il) -> strEq im "Prelude" && isQual && isEmptyImportList il) imps
+      hasStdPrelude =
+        any (\(ImportDecl _ isQual im _ il) -> strEq im "Prelude" && not (isQual && isEmptyImportList il)) imps
+      hasFastPrelude =
+        any (\(ImportDecl _ _ im _ _) -> strEq im "FastPrelude") imps
+      -- Drop empty `import qualified Prelude()` (no-prelude sentinel)
+      keptImps = filter (\(ImportDecl _ isQual im _ il) -> not (strEq im "Prelude" && isQual && isEmptyImportList il)) imps
+      finalImps =
+        if strEq mname "FastPrelude" || strEq mname "Prelude" || hasEmptyPrelude || hasStdPrelude || hasFastPrelude
+        then keptImps
+        else ImportDecl loc False "FastPrelude" Nothing ImpAll : keptImps
+  in Module loc mname exps finalImps decls
 
 -- Load root target (file path or module name) and all transitive imports in topological order
 -- (dependencies first, root module last).
-loadProgram :: [Str] -> Str -> Str -> IO (Str, [Module])
-loadProgram incDirs fastHsDir target = do
+loadProgram :: StrMap Str -> [Str] -> Str -> Str -> IO (Str, [Module])
+loadProgram cppDefs incDirs fastHsDir target = do
   isDirect <-
-    if strEndsWith ".hs" target then return True
+    if strEndsWith ".hs" target || strEndsWith ".lhs" target then return True
     else fileExists target
   let libDir = pathJoin fastHsDir "lib"
   (rootMod0, searchDirs) <-
@@ -70,7 +127,7 @@ loadProgram incDirs fastHsDir target = do
     then do
       ex <- fileExists target
       when (not ex) $ die (strAppend "file not found: " target)
-      m <- parseFile target
+      m <- parseFile cppDefs target
       let dirs = nubStr (incDirs ++ [takeDir target, libDir])
       return (m, dirs)
     else do
@@ -79,30 +136,29 @@ loadProgram incDirs fastHsDir target = do
       case mp of
         Nothing -> die (strAppend "module not found: " target)
         Just p  -> do
-          m <- parseFile p
+          m <- parseFile cppDefs p
           return (m, dirs)
-  let rootMod@(Module _ rootName _ _) = normalizeImports rootMod0
-  (_, order) <- loadDeps searchDirs (smInsert rootName () smEmpty) smEmpty [] rootMod
+  let rootMod@(Module _ rootName _ _ _) = normalizeImports rootMod0
+  (_, order) <- loadDeps cppDefs searchDirs (smInsert rootName () smEmpty) [] rootMod
   return (rootName, reverse order)
 
-loadDeps :: [Str] -> StrMap () -> StrMap () -> [Module] -> Module -> IO (StrMap (), [Module])
-loadDeps dirs visiting loaded order m@(Module _ mname imps _) = do
-  (loaded1, order1) <- loadImpList dirs visiting loaded order imps
-  return (smInsert mname () loaded1, m : order1)
+loadDeps :: StrMap Str -> [Str] -> StrMap () -> [Module] -> Module -> IO (StrMap (), [Module])
+loadDeps cppDefs dirs seen order m@(Module _ _ _ imps _) = do
+  (seen1, order1) <- loadImpList cppDefs dirs seen order imps
+  return (seen1, m : order1)
 
-loadImpList :: [Str] -> StrMap () -> StrMap () -> [Module] -> [ImportDecl] -> IO (StrMap (), [Module])
-loadImpList _ _ loaded order [] = return (loaded, order)
-loadImpList dirs visiting loaded order (ImportDecl iloc _ im _ _ _ : rest) =
-  if smMember im loaded then loadImpList dirs visiting loaded order rest
-  else if smMember im visiting then dieLoc iloc (strAppend "cyclic module import: " im)
+loadImpList :: StrMap Str -> [Str] -> StrMap () -> [Module] -> [ImportDecl] -> IO (StrMap (), [Module])
+loadImpList _ _ seen order [] = return (seen, order)
+loadImpList cppDefs dirs seen order (ImportDecl iloc _ im _ _ : rest) =
+  if smMember im seen then loadImpList cppDefs dirs seen order rest
   else do
     mp <- findModFile dirs im
     case mp of
       Nothing -> dieLoc iloc (strAppend "module not found: " im)
       Just p  -> do
-        m0 <- parseFile p
-        let m@(Module _ parsedName _ _) = normalizeImports m0
+        m0 <- parseFile cppDefs p
+        let m@(Module _ parsedName _ _ _) = normalizeImports m0
         when (not (strEq parsedName im)) $
           dieLoc iloc (strConcat ["module name mismatch: expected ", im, ", got ", parsedName])
-        (loaded1, order1) <- loadDeps dirs (smInsert im () visiting) loaded order m
-        loadImpList dirs visiting loaded1 order1 rest
+        (seen1, order1) <- loadDeps cppDefs dirs (smInsert im () seen) order m
+        loadImpList cppDefs dirs seen1 order1 rest

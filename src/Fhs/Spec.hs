@@ -19,6 +19,7 @@ data Atom
   | ABool Bool
   | AUnit
   | AStr Str
+  | AStrList MTy Str
 
 data FExp
   = FAtom Atom
@@ -53,17 +54,23 @@ ffInRegion (FFun _ _ _ ir _) = ir
 ffBody :: FFun -> FExp
 ffBody (FFun _ _ _ _ b) = b
 
--- FProg layouts funs mainName
-data FProg = FProg [Layout] [FFun] Str
+-- FExport cName hsFun retDesc argDescs isIO
+data FExport = FExport Str Str Str [Str] Bool
+
+-- FProg layouts funs mainName exports
+data FProg = FProg [Layout] [FFun] Str [FExport]
 
 fpLayouts :: FProg -> [Layout]
-fpLayouts (FProg ls _ _) = ls
+fpLayouts (FProg ls _ _ _) = ls
 
 fpFuns :: FProg -> [FFun]
-fpFuns (FProg _ fs _) = fs
+fpFuns (FProg _ fs _ _) = fs
 
 fpMain :: FProg -> Str
-fpMain (FProg _ _ m) = m
+fpMain (FProg _ _ m _) = m
+
+fpExports :: FProg -> [FExport]
+fpExports (FProg _ _ _ es) = es
 
 atomMTy :: Atom -> MTy
 atomMTy (AVar (_, t)) = t
@@ -71,7 +78,8 @@ atomMTy (AInt _)      = MInt
 atomMTy (AFloat w _)  = MFloat w
 atomMTy (ABool _)     = MBool
 atomMTy AUnit         = MUnit
-atomMTy (AStr _)      = MStr
+atomMTy (AStr _)       = MStr
+atomMTy (AStrList t _) = t
 
 -- =========================================================================
 -- Compile-time Values & Closures
@@ -80,6 +88,9 @@ atomMTy (AStr _)      = MStr
 data Val
   = VAtom Atom
   | VClo Clo
+  | VNullCon Str [Ty]
+  | VPolyLam Int SLoc [Str] Exp [Ty] [(Str, Val)]
+  | VPolyRec Int SLoc [Str] [([Str], Exp)] Int [Ty] [(Str, Val)]
 
 data Clo = Clo Head [Val]
 
@@ -103,6 +114,7 @@ data Head
   | HCon Str [Ty]
   | HPrim Str Ty SLoc
   | HLam LamGroup Int [Ty] [(Str, Val)]
+  | HPolyRec Int SLoc [Str] [([Str], Exp)] Int [Ty] [Ty] [(Str, Val)]
 
 -- Env vars outerTys inRegion
 data Env = Env [(Str, Val)] [Ty] Bool
@@ -171,23 +183,49 @@ isSupportedPrim p =
   strEq p "+" || strEq p "-" || strEq p "*" || strEq p "quot" || strEq p "rem" || strEq p "neg" ||
   strEq p "==" || strEq p "/=" || strEq p "<" || strEq p "<=" || strEq p ">" || strEq p ">=" ||
   strEq p "fast.andI" || strEq p "fast.orI" || strEq p "fast.xorI" || strEq p "fast.shlI" || strEq p "fast.shrI" ||
+  strEq p "fast.ashrI" || strEq p "fast.uquot" || strEq p "fast.urem" ||
+  strEq p "fast.ult" || strEq p "fast.ule" || strEq p "fast.ugt" || strEq p "fast.uge" ||
+  strEq p "fast.intIdentity" || strEq p "fast.strIdentity" ||
+  strEq p "fast.f64.toBits" || strEq p "fast.f64.fromBits" ||
+  strEq p "fast.f32.toBits" || strEq p "fast.f32.fromBits" ||
   strEq p "fast.strLen" || strEq p "fast.strAt" || strEq p "fast.strSlice" || strEq p "fast.strEq" || strEq p "fast.strCmp" ||
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" || strEq p "fast.strPoke" || strEq p "fast.strCopy" ||
+  strEq p "fast.strToChars" || strEq p "fast.strFromChars" ||
   strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listSpan" || strEq p "fast.packedAt" ||
+  strEq p "fast.listAppend" || strEq p "fast.listConcatN" || strEq p "fast.listConcat" || strEq p "fast.listSlice" || strEq p "fast.listAlloc" || strEq p "fast.listPoke" ||
   strEq p "fast.printInt" || strEq p "fast.readInt" ||
   strEq p "fast.putStr" || strEq p "fast.putInt" || strEq p "fast.putChar" || strEq p "fast.flush" ||
   strEq p "fast.openOut" || strEq p "fast.close" || strEq p "fast.fileExists" || strEq p "fast.readFile" ||
+  strEq p "fast.openMode" || strEq p "fast.hFlush" || strEq p "fast.hGetChar" || strEq p "fast.hLookAhead" ||
+  strEq p "fast.hGetLine" || strEq p "fast.hGetContents" || strEq p "fast.hIsEOF" ||
+  strEq p "fast.hSeek" || strEq p "fast.hTell" || strEq p "fast.hFileSize" ||
+  strEq p "fast.hIsSeekable" || strEq p "fast.hIsOpen" || strEq p "fast.hIsReadable" || strEq p "fast.hIsWritable" ||
+  strEq p "fast.hSetBuf" || strEq p "fast.hGetBuf" ||
+  strEq p "fast.getErrno" || strEq p "fast.setErrno" ||
+  strEq p "fast.ioTryEnter" || strEq p "fast.ioTryExit" || strEq p "fast.ioHasErr" || strEq p "fast.ioClearErr" ||
+  strEq p "fast.ioRaise" || strEq p "fast.ioErrKind" || strEq p "fast.ioErrHandle" ||
+  strEq p "fast.ioErrLoc" || strEq p "fast.ioErrMsg" || strEq p "fast.ioErrFile" || strEq p "fast.ioZero" ||
+  strEq p "fast.peekI8" || strEq p "fast.peekI16" || strEq p "fast.peekI32" || strEq p "fast.peekI64" ||
+  strEq p "fast.peekU8" || strEq p "fast.peekU16" || strEq p "fast.peekU32" ||
+  strEq p "fast.peekF32" || strEq p "fast.peekF64" ||
+  strEq p "fast.pokeI8" || strEq p "fast.pokeI16" || strEq p "fast.pokeI32" || strEq p "fast.pokeI64" ||
+  strEq p "fast.pokeF32" || strEq p "fast.pokeF64" ||
+  strEq p "fast.allocaBytes" || strEq p "fast.copyMem" || strEq p "fast.moveMem" || strEq p "fast.fillMem" || strEq p "fast.cstrLen" ||
   strEq p "fast.hostPlatform" || strEq p "fast.argCount" || strEq p "fast.argAt" || strEq p "fast.envHas" || strEq p "fast.envGet" ||
   strEq p "fast.procReset" || strEq p "fast.procArg" || strEq p "fast.procRun" ||
   strEq p "fast.exit" || strEq p "fast.panic" ||
   strEq p "fast.withRegion" || strEq p "fast.newRef" || strEq p "fast.readRef" || strEq p "fast.writeRef" ||
+  strEq p "fast.zeroVal" || strEq p "fast.refToAddr" || strEq p "fast.addrToRef" ||
   strEq p "fast.decimalBits" || (case floatPrim p of { Just _ -> True; Nothing -> False })
 
 isAllocPrim :: Str -> Bool
 isAllocPrim p =
-  strEq p "fast.listSnoc" || strEq p "fast.listReverse" ||
+  strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listAppend" || strEq p "fast.listConcatN" || strEq p "fast.listConcat" || strEq p "fast.listAlloc" ||
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
-  strEq p "fast.readFile"  || strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
+  strEq p "fast.strToChars" || strEq p "fast.strFromChars" ||
+  strEq p "fast.readFile" || strEq p "fast.hGetLine" || strEq p "fast.hGetContents" ||
+  strEq p "fast.allocaBytes" ||
+  strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
 
 maxInstancesPerHead :: Int
 maxInstancesPerHead = 5000
@@ -205,20 +243,99 @@ maxDataDepth = 30
 -- Entry Point
 -- =========================================================================
 
+ffiCType :: TypeEnv -> Bool -> Ty -> Maybe Str
+ffiCType te allowVoid ty =
+  case ty of
+    TCon nm [] ->
+      if strEq nm "Int" || strEq nm "Data.Int.Int64" || strEq nm "Data.Word.Word" || strEq nm "Data.Word.Word64" ||
+         strEq nm "Foreign.C.Types.CLong" || strEq nm "Foreign.C.Types.CULong" ||
+         strEq nm "Foreign.C.Types.CLLong" || strEq nm "Foreign.C.Types.CULLong" ||
+         strEq nm "Foreign.C.Types.CSize" || strEq nm "Foreign.C.Types.CPtrdiff" ||
+         strEq nm "Foreign.C.Types.CIntPtr" || strEq nm "Foreign.C.Types.CUIntPtr" ||
+         strEq nm "Foreign.C.Types.CIntMax" || strEq nm "Foreign.C.Types.CUIntMax" ||
+         strEq nm "Foreign.C.Types.CTime" || strEq nm "Foreign.C.Types.CClock" ||
+         strEq nm "Foreign.C.Types.CSUSeconds" ||
+         strEq nm "Foreign.Ptr.IntPtr" || strEq nm "Foreign.Ptr.WordPtr" then Just "i64"
+      else if strEq nm "Data.Int.Int8" || strEq nm "Foreign.C.Types.CSChar" || strEq nm "Foreign.C.Types.CChar" then Just "i8s"
+      else if strEq nm "Data.Word.Word8" || strEq nm "Foreign.C.Types.CUChar" || strEq nm "Foreign.C.Types.CBool" then Just "i8u"
+      else if strEq nm "Data.Int.Int16" || strEq nm "Foreign.C.Types.CShort" then Just "i16s"
+      else if strEq nm "Data.Word.Word16" || strEq nm "Foreign.C.Types.CUShort" then Just "i16u"
+      else if strEq nm "Data.Int.Int32" || strEq nm "Foreign.C.Types.CInt" ||
+              strEq nm "Foreign.C.Types.CWchar" || strEq nm "Foreign.C.Types.CSigAtomic" then Just "i32s"
+      else if strEq nm "Data.Word.Word32" || strEq nm "Foreign.C.Types.CUInt" ||
+              strEq nm "Foreign.C.Types.CUSeconds" || strEq nm "Char" then Just "i32u"
+      else if strEq nm "Float" || strEq nm "Foreign.C.Types.CFloat" then Just "f32"
+      else if strEq nm "Double" || strEq nm "Foreign.C.Types.CDouble" then Just "f64"
+      else if strEq nm "Bool" then Just "bool"
+      else if strEq nm "()" && allowVoid then Just "void"
+      else let u = unwrapRepTy te ty
+           in if tyEq u ty then Nothing else ffiCType te allowVoid u
+    TCon nm [_] ->
+      if strEq nm "Foreign.Ptr.Ptr" || strEq nm "Foreign.Ptr.FunPtr" || strEq nm "Foreign.StablePtr.StablePtr"
+      then Just "ptr"
+      else let u = unwrapRepTy te ty
+           in if tyEq u ty then Nothing else ffiCType te allowVoid u
+    _ ->
+      let u = unwrapRepTy te ty
+      in if tyEq u ty then Nothing else ffiCType te allowVoid u
+
+splitFfiType :: SLoc -> TypeEnv -> Ty -> ([Str], Str, Bool)
+splitFfiType loc te ty0 =
+  let peel (TFun a b) acc = peel b (a : acc)
+      peel r acc = (reverse acc, r)
+      (args, ret0) = peel ty0 []
+      (ret, isIO) =
+        case ret0 of
+          TCon nm [r] | strEq nm "FastPrelude.IO" -> (r, True)
+          _ -> (ret0, False)
+      convArg t =
+        case ffiCType te False t of
+          Just d  -> d
+          Nothing -> dieLoc loc (strAppend "unsupported FFI argument type: " (showTy t))
+      retDesc =
+        case ffiCType te True ret of
+          Just d  -> d
+          Nothing -> dieLoc loc (strAppend "unsupported FFI return type: " (showTy ret))
+  in (map convArg args, retDesc, isIO)
+
+ffiDummyVal :: Str -> Val
+ffiDummyVal d =
+  if strEq d "f32" then VAtom (AFloat F32 0)
+  else if strEq d "f64" then VAtom (AFloat F64 0)
+  else if strEq d "bool" then VAtom (ABool False)
+  else if strEq d "void" then VAtom AUnit
+  else VAtom (AInt 0)
+
+specExports :: [(SLoc, Str, Str, Ty)] -> SpecState -> ([FExport], SpecState)
+specExports [] st = ([], st)
+specExports ((loc, cname, qnm, ty) : rs) st =
+  let tbl = spTables st
+      te  = tblTypeEnv tbl
+      (argDescs, retDesc, isIO) = splitFfiType loc te ty
+      dummyArgs = map ffiDummyVal argDescs ++ (if isIO then [VAtom AUnit] else [])
+      (res, st1) = callInst False (HGlobal qnm []) dummyArgs st
+      fn = case res of
+             FCall f _ -> f
+             _         -> dieLoc loc (strAppend "foreign export failed to specialize: " qnm)
+      (rest, st2) = specExports rs st1
+  in (FExport cname fn retDesc argDescs isIO : rest, st2)
+
 specializeProgram :: CoreProg -> Str -> FProg
 specializeProgram cprog mainMod =
   let st0 = SpecState cprog [] smEmpty [] smEmpty smEmpty [] 0 0 (-1)
       (mainFn, st1) = specMain mainMod st0
-  in FProg (spLayouts st1) (reverse (spFuns st1)) mainFn
+      (exps, st2)   = specExports (tblForeignExports (cpTables cprog)) st1
+  in FProg (spLayouts st2) (reverse (spFuns st2)) mainFn exps
 
 specMain :: Str -> SpecState -> (Str, SpecState)
 specMain mainMod st =
   let tbl = spTables st
+      te  = tblTypeEnv tbl
       mainId = qualName mainMod "main"
   in case lookupSig tbl mainId of
        Nothing -> die (strConcat ["module ", mainMod, " does not define main"])
        Just (Scheme tvs _ sigTy) ->
-         if not (null tvs) || not (tyEq sigTy (TFun tyWorld tyUnit))
+         if not (null tvs) || not (tyEq (unwrapRepTy te sigTy) (TFun tyWorld tyUnit))
          then die (strAppend "main must have type IO (), got: " (showTy sigTy))
          else
            let (res, st1) = callInst False (HGlobal mainId []) [VAtom AUnit] st
@@ -244,6 +361,7 @@ mtyOf loc ty st =
   case ty of
     TCon c [] ->
       if strEq c tyConInt then (MInt, st)
+      else if strEq c tyConChar then (MInt, st)
       else if strEq c "Float" then (MFloat F32, st)
       else if strEq c "Double" then (MFloat F64, st)
       else if strEq c tyConBool then (MBool, st)
@@ -258,6 +376,8 @@ mtyOf loc ty st =
       mtyOfData loc ty d args st
     TFun _ _ ->
       dieLoc loc (strAppend "function value escapes into first-order context: " (showTy ty))
+    TApp _ _ ->
+      dieLoc loc (strAppend "internal error: unreduced higher-kinded type in mtyOf: " (showTy ty))
     TVar _ ->
       dieLoc loc (strAppend "internal error: unresolved type variable in mtyOf: " (showTy ty))
     TMeta _ ->
@@ -281,7 +401,7 @@ mtyOfData loc ty d args st =
        Just di ->
          let dloc = orLoc (diLoc di) loc
              cons = diCons di
-         in if null cons then dieLoc dloc (strAppend "unsupported primitive data type: " d)
+         in if null cons then (MUnit, st)
             else if not (diBoxed di) && isUnitLikeData tbl cons then (MUnit, st)
             else
               let box i = if strEq d tyConList then MList i else MBox i
@@ -296,7 +416,7 @@ mtyOfData loc ty d args st =
                          let SpecState cp ls lm ds memo hc fs nf nv ne = st
                              idx = length ls
                              placeholder = Layout key [] True
-                             st1 = SpecState cp (ls ++ [placeholder]) (smInsert key idx lm) (key : ds) memo hc fs nf nv ne
+                             st1 = SpecState cp (snoc ls placeholder) (smInsert key idx lm) (key : ds) memo hc fs nf nv ne
                              (conLayouts, st2) = buildConLayouts dloc args cons st1
                              SpecState cp2 ls2 lm2 ds2 memo2 hc2 fs2 nf2 nv2 ne2 = st2
                              st3 = SpecState cp2 (replaceAt idx (Layout key conLayouts True) ls2) lm2 (drop 1 ds2) memo2 hc2 fs2 nf2 nv2 ne2
@@ -311,7 +431,7 @@ mtyOfData loc ty d args st =
                              SpecState cp2 ls2 lm2 ds2 memo2 hc2 fs2 nf2 nv2 ne2 = st2
                              idx = length ls2
                              ly  = Layout key conLayouts False
-                             st3 = SpecState cp2 (ls2 ++ [ly]) (smInsert key idx lm2) (drop 1 ds2) memo2 hc2 fs2 nf2 nv2 ne2
+                             st3 = SpecState cp2 (snoc ls2 ly) (smInsert key idx lm2) (drop 1 ds2) memo2 hc2 fs2 nf2 nv2 ne2
                          in (MData idx, st3)
 
 isUnitLikeData :: Tables -> [Str] -> Bool
@@ -339,7 +459,7 @@ buildConLayout loc dargs c st =
              go []     s acc = (reverse acc, s)
              go (f:fs) s acc =
                let ft = substTy sub f
-               in if isFunTy ft
+               in if isRepFunTy (tblTypeEnv tbl) ft
                   then dieLoc loc (strConcat ["function value escapes into data: constructor '", c, "' has a field of function type ", showTy ft])
                   else let (mt, s1) = mtyOf loc ft s
                        in go fs s1 (mt : acc)
@@ -363,10 +483,13 @@ headType tbl h =
         Nothing -> die (strAppend "internal error: missing con " c)
     HPrim _ ty _ -> ty
     HLam lg j _ _ -> eTy (nth (lgLams lg) j)
+    HPolyRec _ _ _ defs j ts _ _ ->
+      let (tvs, lam) = nth defs j
+      in substTy (zip tvs ts) (eTy lam)
 
 headArity :: Tables -> Head -> Int
 headArity tbl h =
-  let (as, _) = tyArrows (headType tbl h)
+  let (as, _) = repArrows (tblTypeEnv tbl) (headType tbl h)
   in length as
 
 headLoc :: Head -> SLoc
@@ -374,6 +497,7 @@ headLoc (HGlobal _ _)   = noLoc
 headLoc (HCon _ _)      = noLoc
 headLoc (HPrim _ _ loc) = loc
 headLoc (HLam lg _ _ _) = lgLoc lg
+headLoc (HPolyRec _ loc _ _ _ _ _ _) = loc
 
 headDisplayName :: Head -> Str
 headDisplayName (HGlobal g _)   = g
@@ -382,12 +506,16 @@ headDisplayName (HPrim p _ _)   = p
 headDisplayName (HLam lg j _ _) =
   if j < length (lgNames lg) then nth (lgNames lg) j
   else strAppend "lambda#" (showInt (lgUid lg))
+headDisplayName (HPolyRec uid _ nms _ j _ _ _) =
+  if j < length nms then nth nms j
+  else strAppend "polyrec#" (showInt uid)
 
 headIdentityKey :: Head -> Str
 headIdentityKey (HGlobal g _)   = strAppend "G:" g
 headIdentityKey (HCon c _)      = strAppend "C:" c
 headIdentityKey (HPrim p _ _)   = strAppend "P:" p
 headIdentityKey (HLam lg j _ _) = strConcat ["L:", showInt (lgUid lg), ".", showInt j]
+headIdentityKey (HPolyRec uid _ _ _ j _ _ _) = strConcat ["PR:", showInt uid, ".", showInt j]
 
 headShortName :: Head -> Str
 headShortName (HGlobal g _)   = sanitizeId g
@@ -396,6 +524,156 @@ headShortName (HPrim p _ _)   = sanitizeId p
 headShortName (HLam lg j _ _) =
   if j < length (lgNames lg) then sanitizeId (nth (lgNames lg) j)
   else strAppend "lam" (sanitizeId (showInt (lgUid lg)))
+headShortName (HPolyRec uid _ nms _ j _ _ _) =
+  if j < length nms then sanitizeId (nth nms j)
+  else strAppend "polyrec" (showInt uid)
+
+dropRepArrows :: TypeEnv -> Int -> Ty -> Ty
+dropRepArrows te n ty =
+  if n <= 0 then ty
+  else case unwrapRepTy te ty of
+         TFun _ r -> dropRepArrows te (n - 1) r
+         t        -> t
+
+valTypeMaybe :: Tables -> Val -> Maybe Ty
+valTypeMaybe tbl v =
+  case v of
+    VAtom (AInt _)       -> Just tyInt
+    VAtom (ABool _)      -> Just tyBool
+    VAtom (AStr _)       -> Just tyStr
+    VAtom (AStrList _ _) -> Just (TCon tyConList [tyChar])
+    VAtom AUnit          -> Just tyUnit
+    VAtom (AFloat F32 _) -> Just (TCon "Float" [])
+    VAtom (AFloat F64 _) -> Just (TCon "Double" [])
+    VAtom (AVar _)       -> Nothing
+    VClo (Clo h args)    -> Just (dropRepArrows (tblTypeEnv tbl) (length args) (headType tbl h))
+    VNullCon c ts        ->
+      case lookupConInfo tbl c of
+        Just ci -> Just (TCon (ciType ci) ts)
+        Nothing -> Nothing
+    VPolyLam _ _ _ _ _ _       -> Nothing
+    VPolyRec _ _ _ _ _ _ _     -> Nothing
+
+matchRank2Ty :: TypeEnv -> Ty -> Ty -> [(Str, Ty)] -> Maybe [(Str, Ty)]
+matchRank2Ty te pt vt sub =
+  case pt of
+    TVar v ->
+      case vt of
+        TVar w ->
+          if strEq v w then Just sub
+          else case lookupStr v sub of
+                 Just prev -> if tyEq prev vt then Just sub else Nothing
+                 Nothing   -> Just ((v, vt) : sub)
+        _ ->
+          case lookupStr v sub of
+            Just prev -> if tyEq prev vt then Just sub else Nothing
+            Nothing   -> Just ((v, vt) : sub)
+    TFun p1 p2 ->
+      case vt of
+        TFun v1 v2 -> matchRank2Tys te [p1, p2] [v1, v2] sub
+        _          -> matchRank2Unwrap te pt vt sub
+    TCon c ps ->
+      case vt of
+        TCon d ts ->
+          if strEq c d && length ps == length ts
+          then matchRank2Tys te ps ts sub
+          else matchRank2Unwrap te pt vt sub
+        _ -> matchRank2Unwrap te pt vt sub
+    TApp p1 p2 ->
+      case splitTApp vt of
+        Just (v1, v2) -> matchRank2Tys te [p1, p2] [v1, v2] sub
+        Nothing       -> matchRank2Unwrap te pt vt sub
+    _ -> Nothing
+
+matchRank2Unwrap :: TypeEnv -> Ty -> Ty -> [(Str, Ty)] -> Maybe [(Str, Ty)]
+matchRank2Unwrap te pt vt sub =
+  let p' = unwrapRepTy te pt
+      v' = unwrapRepTy te vt
+  in if not (tyEq p' pt) || not (tyEq v' vt)
+     then matchRank2Ty te p' v' sub
+     else Nothing
+
+matchRank2Tys :: TypeEnv -> [Ty] -> [Ty] -> [(Str, Ty)] -> Maybe [(Str, Ty)]
+matchRank2Tys _  []     []     sub = Just sub
+matchRank2Tys te (p:ps) (v:vs) sub =
+  case matchRank2Ty te p v sub of
+    Just sub1 -> matchRank2Tys te ps vs sub1
+    Nothing   -> Nothing
+matchRank2Tys _  _      _      _   = Nothing
+
+inferRank2Sub :: Tables -> [Ty] -> [Val] -> [(Str, Ty)]
+inferRank2Sub tbl pts vs =
+  let te = tblTypeEnv tbl
+      step sub (pt, v) =
+        case valTypeMaybe tbl v of
+          Nothing -> sub
+          Just vt ->
+            case matchRank2Ty te pt vt sub of
+              Just sub1 -> sub1
+              Nothing   -> sub
+  in foldl step [] (zip pts vs)
+
+substValTys :: [(Str, Ty)] -> Val -> Val
+substValTys []  v = v
+substValTys _   v@(VAtom _) = v
+substValTys sub (VClo (Clo h args)) =
+  VClo (Clo (substHeadTys sub h) (map (substValTys sub) args))
+substValTys sub (VNullCon c ts) =
+  VNullCon c (map (substTy sub) ts)
+substValTys sub (VPolyLam uid lloc tvs rhs otys cap) =
+  let subR = filter (\(v, _) -> not (elemStr v tvs)) sub
+      rhs' = if null subR then rhs else substTysExp subR rhs
+      otys' = addUniqueTys (map (substTy sub) otys) (map snd sub)
+      cap' = map (\(nm, v) -> (nm, substValTys sub v)) cap
+  in VPolyLam uid lloc tvs rhs' otys' cap'
+substValTys sub (VPolyRec uid lloc nms defs j otys cap) =
+  let defs' = map (\(tvs, e) ->
+                     let subR = filter (\(v, _) -> not (elemStr v tvs)) sub
+                     in (tvs, if null subR then e else substTysExp subR e)) defs
+      otys' = addUniqueTys (map (substTy sub) otys) (map snd sub)
+      cap' = map (\(nm, v) -> (nm, substValTys sub v)) cap
+  in VPolyRec uid lloc nms defs' j otys' cap'
+
+dataHasFunField :: Tables -> Str -> [Ty] -> Bool
+dataHasFunField tbl d ts =
+  case lookupDataInfo tbl d of
+    Nothing -> False
+    Just di ->
+      let te = tblTypeEnv tbl
+          conHasFun c =
+            case lookupConInfo tbl c of
+              Nothing -> False
+              Just ci ->
+                let sub = zip (ciTyVars ci) ts
+                in any (\f -> isRepFunTy te (substTy sub f)) (ciFields ci)
+      in any conHasFun (diCons di)
+
+addUniqueTys :: [Ty] -> [Ty] -> [Ty]
+addUniqueTys xs []     = xs
+addUniqueTys xs (t:ts) =
+  if any (tyEq t) xs then addUniqueTys xs ts
+  else addUniqueTys (xs ++ [t]) ts
+
+substHeadTys :: [(Str, Ty)] -> Head -> Head
+substHeadTys []  h = h
+substHeadTys sub h =
+  case h of
+    HGlobal g ts   -> HGlobal g (map (substTy sub) ts)
+    HCon c ts      -> HCon c (map (substTy sub) ts)
+    HPrim p ty loc -> HPrim p (substTy sub ty) loc
+    HLam (LamGroup uid loc nms lams) j otys cap ->
+      let lams' = map (substTysExp sub) lams
+          otys' = addUniqueTys (map (substTy sub) otys) (map snd sub)
+          cap'  = map (\(nm, v) -> (nm, substValTys sub v)) cap
+      in HLam (LamGroup uid loc nms lams') j otys' cap'
+    HPolyRec uid loc nms defs j ts otys cap ->
+      let defs' = map (\(tvs, e) ->
+                         let subR = filter (\(v, _) -> not (elemStr v tvs)) sub
+                         in (tvs, if null subR then e else substTysExp subR e)) defs
+          ts'   = map (substTy sub) ts
+          otys' = addUniqueTys (map (substTy sub) otys) (map snd sub)
+          cap'  = map (\(nm, v) -> (nm, substValTys sub v)) cap
+      in HPolyRec uid loc nms defs' j ts' otys' cap'
 
 lookupEnv :: SLoc -> Str -> Env -> Val
 lookupEnv loc x env =
@@ -432,6 +710,15 @@ transApp env e0@(Exp ty loc node) vs st =
       tbl   = spTables st
   in case node of
        CVar x -> applyVal inReg loc (lookupEnv loc x env) vs st
+       CLocalInst x ts ->
+         case lookupEnv loc x env of
+           VPolyLam _ _ tvs rhs otys cap ->
+             let rhs' = substTysExp (zip tvs ts) rhs
+                 env' = Env cap (addUniqueTys otys ts) inReg
+             in transApp env' rhs' vs st
+           VPolyRec uid lloc nms defs j otys cap ->
+             applyClo inReg loc (Clo (HPolyRec uid lloc nms defs j ts otys cap) []) vs st
+           v -> applyVal inReg loc v vs st
        CGlobal g ts ->
          applyClo inReg loc (Clo (globalHead tbl loc g ts ty) []) vs st
        CCon c ts ->
@@ -456,6 +743,9 @@ transApp env e0@(Exp ty loc node) vs st =
        CLit n ->
          if null vs then (FAtom (AInt n), st)
          else dieLoc loc "internal error: Int literal applied to arguments"
+       CChar n ->
+         if null vs then (FAtom (AInt n), st)
+         else dieLoc loc "internal error: Char literal applied to arguments"
        CStr s ->
          if null vs then (FAtom (AStr s), st)
          else dieLoc loc "internal error: Str literal applied to arguments"
@@ -473,13 +763,31 @@ transApp env e0@(Exp ty loc node) vs st =
          let (v, binds, st1) = transVal env e st
              (res, st2)      = transApp (extendEnv x v env) b vs st1
          in (wrapFLets binds res, st2)
+       CLetPoly uid x tvs e b ->
+         let capVars = freeVarsExp e
+             cap     = map (\v -> (v, lookupEnv loc v env)) (nubStr capVars)
+             pv      = VPolyLam uid loc tvs e (envOuterTys env) cap
+         in transApp (extendEnv x pv env) b vs st
        CLetRec uid binds b ->
          let names = map fst binds
              lams  = map snd binds
+             _     = if all (\e -> isRepFunTy (tblTypeEnv tbl) (eTy e)) lams then ()
+                     else dieLoc loc "recursive value bindings are not supported"
              lg    = LamGroup uid loc names lams
              capVars = filter (\v -> not (elemStr v names)) (concatMap freeVarsExp lams)
              cap     = map (\v -> (v, lookupEnv loc v env)) (nubStr capVars)
              recBinds = map (\(j, nm) -> (nm, VClo (Clo (HLam lg j (envOuterTys env) cap) []))) (zipIdx names)
+             env' = Env (recBinds ++ envVars env) (envOuterTys env) inReg
+         in transApp env' b vs st
+       CLetRecPoly uid binds b ->
+         let names = map (\(nm, _, _) -> nm) binds
+             defs  = map (\(_, tvs, e) -> (tvs, e)) binds
+             lams  = map snd defs
+             _     = if all (\e -> isRepFunTy (tblTypeEnv tbl) (eTy e)) lams then ()
+                     else dieLoc loc "recursive value bindings are not supported"
+             capVars = filter (\v -> not (elemStr v names)) (concatMap freeVarsExp lams)
+             cap     = map (\v -> (v, lookupEnv loc v env)) (nubStr capVars)
+             recBinds = map (\(j, nm) -> (nm, VPolyRec uid loc names defs j (envOuterTys env) cap)) (zipIdx names)
              env' = Env (recBinds ++ envVars env) (envOuterTys env) inReg
          in transApp env' b vs st
        CIf c t e ->
@@ -489,7 +797,7 @@ transApp env e0@(Exp ty loc node) vs st =
                 let (ft, st2) = transApp env t vs st1
                     (fe, st3) = transApp env e vs st2
                 in (wrapFLets binds (FIf ac ft fe), st3)
-              VClo _ -> dieLoc loc "internal error: function value in if condition"
+              _ -> dieLoc loc "internal error: function value in if condition"
        CCase scrut scrutVar alts mdef ->
          let (sv, binds, st1) = transVal env scrut st
              envS = extendEnv scrutVar sv env
@@ -502,24 +810,314 @@ transApp env e0@(Exp ty loc node) vs st =
               Just (field, body) ->
                 let (res, st2) = transApp (extendEnv field sv envS) body vs st1
                 in (wrapFLets binds res, st2)
-              Nothing -> case sv of
-                VClo _ -> dieLoc loc "internal error: case on function value"
-                VAtom a ->
-                  let (scMTy, st2) = mtyOf (eLoc scrut) (eTy scrut) st1
-                      (res, st3) = transCaseScrut loc envS a scMTy alts mdef vs st2
-                  in (wrapFLets binds res, st3)
+              Nothing ->
+                if null alts then
+                  let (res, st2) = case mdef of
+                                     Just d  -> transApp envS d vs st1
+                                     Nothing -> (FTrap "pattern match failure", st1)
+                  in (wrapFLets binds res, st2)
+                else case sv of
+                  VNullCon conNm _ ->
+                    let findAlt [] = Nothing
+                        findAlt ((c, _, b) : rs) = if strEq c conNm then Just b else findAlt rs
+                        (res, st2) = case findAlt alts of
+                                       Just b -> transApp envS b vs st1
+                                       Nothing ->
+                                         case mdef of
+                                           Just d  -> transApp envS d vs st1
+                                           Nothing -> (FTrap "pattern match failure", st1)
+                    in (wrapFLets binds res, st2)
+                  VClo _ -> dieLoc loc "internal error: case on function value"
+                  VAtom a ->
+                    let (scMTy, st2) = mtyOf (eLoc scrut) (eTy scrut) st1
+                        (res, st3) = transCaseScrut loc envS a scMTy alts mdef vs st2
+                    in (wrapFLets binds res, st3)
        CTrap msg -> (FTrap msg, st)
        CAnn _ inner -> transApp env inner vs st
+       CAnnPoly _ _ _ inner -> transApp env inner vs st
+
+isNewtypeSelector :: Tables -> Str -> Bool
+isNewtypeSelector tbl g =
+  case smLookup g (tblFieldOwners tbl) of
+    Just (_, [c]) ->
+      case lookupConInfo tbl c of
+        Just ci -> ciNewtype ci
+        Nothing -> False
+    _ -> False
+
+isIdentityBody :: Tables -> Exp -> Bool
+isIdentityBody tbl (Exp _ _ (CLam _ _ [(p, _)] body0)) =
+  let strip (Exp _ _ (CAnn _ e)) = strip e
+      strip e = e
+      isVarOrLet target e =
+        case strip e of
+          Exp _ _ (CVar x) -> strEq x target
+          Exp _ _ (CLet v rhs b) ->
+            case strip rhs of
+              Exp _ _ (CVar x) | strEq x target -> isVarOrLet v b
+              _ -> False
+          _ -> False
+  in case strip body0 of
+       Exp _ _ (CCase sc _ [(c, [(f, _)], b)] _) ->
+         case strip sc of
+           Exp _ _ (CVar s) | strEq s p ->
+             case lookupConInfo tbl c of
+               Just ci -> ciNewtype ci && isVarOrLet f b
+               Nothing -> False
+           _ -> False
+       e -> isVarOrLet p e
+isIdentityBody _ _ = False
+
+isNewtypeUnwrapper :: SpecState -> Str -> Bool
+isNewtypeUnwrapper st g =
+  strEq g "FastPrelude.id" || isNewtypeSelector (spTables st) g ||
+  case smLookup g (cpGlobals (spCore st)) of
+    Just (_, e) -> isIdentityBody (spTables st) e
+    Nothing     -> False
+
+maskSignedBits :: Int -> Int -> Int
+maskSignedBits bits n =
+  let sh = 64 - bits
+  in ashrI (shlI n sh) sh
+
+canonicalScalarNumTy :: Ty -> Ty
+canonicalScalarNumTy t@(TCon nm []) =
+  if strEq nm "Foreign.C.Types.CChar" || strEq nm "Foreign.C.Types.CSChar" then TCon "Data.Int.Int8" []
+  else if strEq nm "Foreign.C.Types.CUChar" || strEq nm "Foreign.C.Types.CBool" then TCon "Data.Word.Word8" []
+  else if strEq nm "Foreign.C.Types.CShort" then TCon "Data.Int.Int16" []
+  else if strEq nm "Foreign.C.Types.CUShort" then TCon "Data.Word.Word16" []
+  else if strEq nm "Foreign.C.Types.CInt" || strEq nm "Foreign.C.Types.CWchar" || strEq nm "Foreign.C.Types.CSigAtomic" then TCon "Data.Int.Int32" []
+  else if strEq nm "Foreign.C.Types.CUInt" || strEq nm "Foreign.C.Types.CUSeconds" then TCon "Data.Word.Word32" []
+  else if strEq nm "Foreign.C.Types.CLong" || strEq nm "Foreign.C.Types.CPtrdiff" || strEq nm "Foreign.C.Types.CLLong" ||
+          strEq nm "Foreign.C.Types.CIntPtr" || strEq nm "Foreign.C.Types.CIntMax" || strEq nm "Foreign.C.Types.CClock" ||
+          strEq nm "Foreign.C.Types.CTime" || strEq nm "Foreign.C.Types.CSUSeconds" || strEq nm "Foreign.Ptr.IntPtr" then TCon "Data.Int.Int64" []
+  else if strEq nm "Foreign.C.Types.CULong" || strEq nm "Foreign.C.Types.CSize" || strEq nm "Foreign.C.Types.CULLong" ||
+          strEq nm "Foreign.C.Types.CUIntPtr" || strEq nm "Foreign.C.Types.CUIntMax" || strEq nm "Foreign.Ptr.WordPtr" then TCon "Data.Word.Word64" []
+  else if strEq nm "Foreign.C.Types.CFloat" then TCon "Float" []
+  else if strEq nm "Foreign.C.Types.CDouble" then TCon "Double" []
+  else t
+canonicalScalarNumTy t = t
+
+foldScalarIntLit :: Ty -> Int -> Maybe Atom
+foldScalarIntLit ty0 n =
+  case canonicalScalarNumTy ty0 of
+    TCon nm [] ->
+      if strEq nm "Int" || strEq nm "Data.Int.Int64" || strEq nm "Data.Word.Word64" || strEq nm "Data.Word.Word" then Just (AInt n)
+      else if strEq nm "Data.Int.Int8"  then Just (AInt (maskSignedBits 8 n))
+      else if strEq nm "Data.Int.Int16" then Just (AInt (maskSignedBits 16 n))
+      else if strEq nm "Data.Int.Int32" then Just (AInt (maskSignedBits 32 n))
+      else if strEq nm "Data.Word.Word8"  then Just (AInt (andI n 255))
+      else if strEq nm "Data.Word.Word16" then Just (AInt (andI n 65535))
+      else if strEq nm "Data.Word.Word32" then Just (AInt (andI n 4294967295))
+      else if strEq nm "Double" then
+        let bits = decimalBits 64 (showInt n)
+        in if bits == -1 then Nothing else Just (AFloat F64 bits)
+      else if strEq nm "Float" then
+        let bits = decimalBits 32 (showInt n)
+        in if bits == -1 then Nothing else Just (AFloat F32 bits)
+      else Nothing
+    _ -> Nothing
+
+foldScalarBigIntLit :: Ty -> Str -> Maybe Atom
+foldScalarBigIntLit ty0 s =
+  case canonicalScalarNumTy ty0 of
+    ty@(TCon nm []) ->
+      if strEq nm "Double" then
+        let bits = decimalBits 64 s
+        in if bits == -1 then Nothing else Just (AFloat F64 bits)
+      else if strEq nm "Float" then
+        let bits = decimalBits 32 s
+        in if bits == -1 then Nothing else Just (AFloat F32 bits)
+      else foldScalarIntLit ty (parseWrapInt64 s)
+    _ -> Nothing
+
+isSignedSmallIntTy :: Ty -> Bool
+isSignedSmallIntTy ty0 =
+  case canonicalScalarNumTy ty0 of
+    TCon nm [] ->
+      strEq nm "Int" || strEq nm "Data.Int.Int8" || strEq nm "Data.Int.Int16" ||
+      strEq nm "Data.Int.Int32" || strEq nm "Data.Int.Int64" ||
+      strEq nm "Data.Word.Word8" || strEq nm "Data.Word.Word16" || strEq nm "Data.Word.Word32"
+    _ -> False
+
+isFixedWordOrIntTy :: Ty -> Bool
+isFixedWordOrIntTy ty0 =
+  let t = canonicalScalarNumTy ty0
+  in case t of
+       TCon nm [] -> isSignedSmallIntTy t || strEq nm "Data.Word.Word64" || strEq nm "Data.Word.Word"
+       _ -> False
+
+convertIntAtomTo :: SLoc -> Atom -> Ty -> SpecState -> Maybe (FExp, SpecState)
+convertIntAtomTo _ a ty0 st =
+  case canonicalScalarNumTy ty0 of
+    TCon nm [] ->
+      if strEq nm "Int" || strEq nm "Data.Int.Int64" || strEq nm "Data.Word.Word64" || strEq nm "Data.Word.Word" then
+        Just (FAtom a, st)
+      else if strEq nm "Data.Word.Word8" then
+        Just (FPrim "fast.andI" [a, AInt 255], st)
+      else if strEq nm "Data.Word.Word16" then
+        Just (FPrim "fast.andI" [a, AInt 65535], st)
+      else if strEq nm "Data.Word.Word32" then
+        Just (FPrim "fast.andI" [a, AInt 4294967295], st)
+      else if strEq nm "Data.Int.Int8" then
+        let (v, st1) = freshFVar "se" MInt st
+        in Just (FLet v (FPrim "fast.shlI" [a, AInt 56]) (FPrim "fast.ashrI" [AVar v, AInt 56]), st1)
+      else if strEq nm "Data.Int.Int16" then
+        let (v, st1) = freshFVar "se" MInt st
+        in Just (FLet v (FPrim "fast.shlI" [a, AInt 48]) (FPrim "fast.ashrI" [AVar v, AInt 48]), st1)
+      else if strEq nm "Data.Int.Int32" then
+        let (v, st1) = freshFVar "se" MInt st
+        in Just (FLet v (FPrim "fast.shlI" [a, AInt 32]) (FPrim "fast.ashrI" [AVar v, AInt 32]), st1)
+      else if strEq nm "Double" then
+        Just (FPrim "fast.f64.fromInt" [a], st)
+      else if strEq nm "Float" then
+        Just (FPrim "fast.f32.fromInt" [a], st)
+      else Nothing
+    _ -> Nothing
+
+peelIntLitArg :: Exp -> Maybe (Either Int Str)
+peelIntLitArg e0 =
+  let strip (Exp _ _ (CAnn _ e)) = strip e
+      strip e = e
+  in case strip e0 of
+       Exp _ _ (CApp (Exp _ _ (CGlobal g1 _)) [arg1]) ->
+         if strEq g1 "FastPrelude.fromInt" then
+           case strip arg1 of
+             Exp _ _ (CLit n) -> Just (Left n)
+             _ -> Nothing
+         else if strEq g1 "FastPrelude.integerFromStr" then
+           case strip arg1 of
+             Exp _ _ (CStr s) -> Just (Right s)
+             _ -> Nothing
+         else if strEq g1 "FastPrelude.fromInteger" then
+           peelIntLitArg arg1
+         else Nothing
+       _ -> Nothing
+
+isTypeWitnessMethod :: Str -> Bool
+isTypeWitnessMethod g =
+  strEq g "Foreign.Storable.sizeOf" || strEq g "Foreign.Storable.alignment" ||
+  strEq g "Data.Bits.bitSize" || strEq g "Data.Bits.bitSizeMaybe" || strEq g "Data.Bits.isSigned" ||
+  strEq g "FastPrelude.floatRadix" || strEq g "FastPrelude.floatDigits" ||
+  strEq g "FastPrelude.floatRange" || strEq g "FastPrelude.isIEEE"
+
+isUndefinedExp :: Exp -> Bool
+isUndefinedExp (Exp _ _ (CAnn _ e)) = isUndefinedExp e
+isUndefinedExp (Exp _ _ (CGlobal g _)) = strEq g "FastPrelude.undefined"
+isUndefinedExp _ = False
 
 transCApp :: Env -> Ty -> SLoc -> Exp -> [Exp] -> [Val] -> SpecState -> (FExp, SpecState)
 transCApp env ty loc f args vs st =
   case eNode f of
-    CGlobal g _ ->
-      if strEq g "FastPrelude.$" then
+    CGlobal g gts ->
+      if isTypeWitnessMethod g && null vs then
+        case args of
+          [arg] | isUndefinedExp arg ->
+            let (mt, st1) = mtyOf loc (eTy arg) st
+                (v, st2)  = freshFVar "wit" mt st1
+                (res, st3) = transApp env f [VAtom (AVar v)] st2
+            in (FLet v (FPrim "fast.zeroVal" [AUnit]) res, st3)
+          _ ->
+            let (avs, binds, st1) = transArgs env args st
+                (res, st2)        = transApp env f (avs ++ vs) st1
+            in (wrapFLets binds res, st2)
+      else if strEq g "FastPrelude.fromInteger" && null vs then
+        case (gts, args) of
+          ([dstTy], [arg]) ->
+            case peelIntLitArg arg of
+              Just (Left n) ->
+                case foldScalarIntLit dstTy n of
+                  Just atom -> (FAtom atom, st)
+                  Nothing ->
+                    case dstTy of
+                      TCon nm [] | strEq nm "FastPrelude.Integer" -> transApp env arg [] st
+                      _ ->
+                        let (avs, binds, st1) = transArgs env args st
+                            (res, st2)        = transApp env f (avs ++ vs) st1
+                        in (wrapFLets binds res, st2)
+              Just (Right s) ->
+                case foldScalarBigIntLit dstTy s of
+                  Just atom -> (FAtom atom, st)
+                  Nothing ->
+                    case dstTy of
+                      TCon nm [] | strEq nm "FastPrelude.Integer" -> transApp env arg [] st
+                      _ ->
+                        let (avs, binds, st1) = transArgs env args st
+                            (res, st2)        = transApp env f (avs ++ vs) st1
+                        in (wrapFLets binds res, st2)
+              Nothing ->
+                let (avs, binds, st1) = transArgs env args st
+                    (res, st2)        = transApp env f (avs ++ vs) st1
+                in (wrapFLets binds res, st2)
+          _ ->
+            let (avs, binds, st1) = transArgs env args st
+                (res, st2)        = transApp env f (avs ++ vs) st1
+            in (wrapFLets binds res, st2)
+      else if strEq g "FastPrelude.fromIntegral" && null vs then
+        case (gts, args) of
+          ([srcTy, dstTy], [arg]) | isSignedSmallIntTy srcTy || (isFixedWordOrIntTy srcTy && isFixedWordOrIntTy dstTy) ->
+            let (v, binds, st1) = transVal env arg st
+                a = expectAtom loc "fromIntegral argument must be scalar" v
+            in case convertIntAtomTo loc a dstTy st1 of
+                 Just (res, st2) -> (wrapFLets binds res, st2)
+                 Nothing ->
+                   let (res, st2) = transApp env f [v] st1
+                   in (wrapFLets binds res, st2)
+          _ ->
+            let (avs, binds, st1) = transArgs env args st
+                (res, st2)        = transApp env f (avs ++ vs) st1
+            in (wrapFLets binds res, st2)
+      else if strEq g "FastPrelude.toInt" && null vs then
+        case (gts, args) of
+          ([srcTy], [arg]) | isFixedWordOrIntTy srcTy -> transApp env arg [] st
+          _ ->
+            let (avs, binds, st1) = transArgs env args st
+                (res, st2)        = transApp env f (avs ++ vs) st1
+            in (wrapFLets binds res, st2)
+      else if strEq g "FastPrelude.realToFrac" && null vs then
+        case (gts, args) of
+          ([srcTy0, dstTy0], [arg]) ->
+            case (canonicalScalarNumTy srcTy0, canonicalScalarNumTy dstTy0) of
+              (srcTy@(TCon sNm []), TCon dNm []) ->
+                if strEq sNm dNm && (strEq sNm "Double" || strEq sNm "Float") then
+                  transApp env arg [] st
+                else if strEq sNm "Float" && strEq dNm "Double" then
+                  let (v, binds, st1) = transVal env arg st
+                  in (wrapFLets binds (FPrim "fast.f64.convert" [expectAtom loc "realToFrac" v]), st1)
+                else if strEq sNm "Double" && strEq dNm "Float" then
+                  let (v, binds, st1) = transVal env arg st
+                  in (wrapFLets binds (FPrim "fast.f32.convert" [expectAtom loc "realToFrac" v]), st1)
+                else if isSignedSmallIntTy srcTy && (strEq dNm "Double" || strEq dNm "Float") then
+                  let (v, binds, st1) = transVal env arg st
+                      p = if strEq dNm "Double" then "fast.f64.fromInt" else "fast.f32.fromInt"
+                  in (wrapFLets binds (FPrim p [expectAtom loc "realToFrac" v]), st1)
+                else
+                  let (avs, binds, st1) = transArgs env args st
+                      (res, st2)        = transApp env f (avs ++ vs) st1
+                  in (wrapFLets binds res, st2)
+              _ ->
+                let (avs, binds, st1) = transArgs env args st
+                    (res, st2)        = transApp env f (avs ++ vs) st1
+                in (wrapFLets binds res, st2)
+          _ ->
+            let (avs, binds, st1) = transArgs env args st
+                (res, st2)        = transApp env f (avs ++ vs) st1
+            in (wrapFLets binds res, st2)
+      else if strEq g "FastPrelude.$" then
         case args of
           (f1 : restArgs) ->
             let (f0, as0) = flattenCApp f1
             in transApp env (Exp ty loc (CApp f0 (as0 ++ restArgs))) vs st
+          [] ->
+            let (avs, binds, st1) = transArgs env args st
+                (res, st2)        = transApp env f (avs ++ vs) st1
+            in (wrapFLets binds res, st2)
+      else if isNewtypeUnwrapper st g then
+        case args of
+          (e1 : restArgs) ->
+            let (avs, binds, st1) = transArgs env restArgs st
+                (res, st2)        = transApp env e1 (avs ++ vs) st1
+            in (wrapFLets binds res, st2)
           [] ->
             let (avs, binds, st1) = transArgs env args st
                 (res, st2)        = transApp env f (avs ++ vs) st1
@@ -529,7 +1127,8 @@ transCApp env ty loc f args vs st =
           [capExp, actExp] ->
             case vs of
               [wVal] ->
-                let retTy = case ty of { TFun _ r -> r; _ -> ty }
+                let te = tblTypeEnv (spTables st)
+                    retTy = case unwrapRepTy te ty of { TFun _ r -> r; _ -> ty }
                     (retMTy, st1) = mtyOf loc retTy st
                 in if not (isRegionFree (spLayouts st1) retMTy)
                    then dieLoc loc (strConcat ["value of type ", showTy retTy, " escapes region"])
@@ -552,7 +1151,7 @@ transCApp env ty loc f args vs st =
                  VAtom atomA ->
                    let (fb, st2) = transApp env b [] st1
                    in (wrapFLets binds (FIf atomA fb (FAtom (ABool False))), st2)
-                 VClo _ -> dieLoc loc "internal error: non-bool in &&"
+                 _ -> dieLoc loc "internal error: non-bool in &&"
           _ ->
             let (avs, binds, st1) = transArgs env args st
                 (res, st2)        = transApp env f (avs ++ vs) st1
@@ -565,15 +1164,71 @@ transCApp env ty loc f args vs st =
                  VAtom atomA ->
                    let (fb, st2) = transApp env b [] st1
                    in (wrapFLets binds (FIf atomA (FAtom (ABool True)) fb), st2)
-                 VClo _ -> dieLoc loc "internal error: non-bool in ||"
+                 _ -> dieLoc loc "internal error: non-bool in ||"
           _ ->
             let (avs, binds, st1) = transArgs env args st
                 (res, st2)        = transApp env f (avs ++ vs) st1
             in (wrapFLets binds res, st2)
+      else if null vs && (strEq g "FastPrelude.++" || strEq g "FastPrelude.primListAppend") then
+        let flattenApp e@(Exp _ _ nd) =
+              case nd of
+                CAnn _ inner -> flattenApp inner
+                CApp f0 [x, y] ->
+                  case eNode f0 of
+                    CGlobal g0 _ | strEq g0 "FastPrelude.++" || strEq g0 "FastPrelude.primListAppend" ->
+                      flattenApp x ++ flattenApp y
+                    _ -> [e]
+                _ -> [e]
+        in case args of
+             [a, b] ->
+               let parts = flattenApp a ++ flattenApp b
+               in if length parts >= 3 then
+                    if not (envInRegion env)
+                    then dieLoc loc "allocation outside of any region (wrap the computation in withRegion)"
+                    else
+                      let (pvs, binds, st1) = transArgs env parts st
+                          atoms = map (expectAtom loc "function value in list concat") pvs
+                      in (wrapFLets binds (FPrim "fast.listConcatN" atoms), st1)
+                  else
+                    let (avs, binds, st1) = transArgs env args st
+                        (res, st2)        = transApp env f (avs ++ vs) st1
+                    in (wrapFLets binds res, st2)
+             _ ->
+               let (avs, binds, st1) = transArgs env args st
+                   (res, st2)        = transApp env f (avs ++ vs) st1
+               in (wrapFLets binds res, st2)
       else
         let (avs, binds, st1) = transArgs env args st
             (res, st2)        = transApp env f (avs ++ vs) st1
         in (wrapFLets binds res, st2)
+    CCon c _ ->
+      case lookupConInfo (spTables st) c of
+        Just ci | ciNewtype ci ->
+          case args of
+            (e1 : restArgs) ->
+              let (avs, binds, st1) = transArgs env restArgs st
+                  allRest = avs ++ vs
+                  (e1', env') =
+                    if null (ciRank2Vars ci) then (e1, env)
+                    else
+                      let tbl = spTables st1
+                          (pTys, _) = repArrows (tblTypeEnv tbl) (eTy e1)
+                          rkSub = inferRank2Sub tbl pTys allRest
+                      in if null rkSub then (e1, env)
+                         else (substTysExp rkSub e1,
+                               Env (map (\(nm, v) -> (nm, substValTys rkSub v)) (envVars env))
+                                   (addUniqueTys (map (substTy rkSub) (envOuterTys env)) (map snd rkSub))
+                                   (envInRegion env))
+                  (res, st2) = transApp env' e1' allRest st1
+              in (wrapFLets binds res, st2)
+            [] ->
+              let (avs, binds, st1) = transArgs env args st
+                  (res, st2)        = transApp env f (avs ++ vs) st1
+              in (wrapFLets binds res, st2)
+        _ ->
+          let (avs, binds, st1) = transArgs env args st
+              (res, st2)        = transApp env f (avs ++ vs) st1
+          in (wrapFLets binds res, st2)
     _ ->
       let (avs, binds, st1) = transArgs env args st
           (res, st2)        = transApp env f (avs ++ vs) st1
@@ -642,7 +1297,28 @@ transCaseAlt envS conLayouts vs (conName, fbinds, body) st0 =
 
 transVal :: Env -> Exp -> SpecState -> (Val, [(FVar, FExp)], SpecState)
 transVal env e@(Exp ty loc node) st =
-  if not (isFunTy ty) then
+  let tbl = spTables st
+      isStaticNullCon c ts =
+        case lookupConInfo tbl c of
+          Just ci -> not (ciNewtype ci) && null (ciFields ci) && dataHasFunField tbl (ciType ci) ts
+          Nothing -> False
+  in case node of
+       CAnn _ inner -> transVal env inner st
+       CCon c ts | isStaticNullCon c ts -> (VNullCon c ts, [], st)
+       CVar x ->
+         case lookupEnv loc x env of
+           v@(VNullCon _ _) -> (v, [], st)
+           v ->
+             if not (isRepFunTy (tblTypeEnv tbl) ty) then
+               case v of
+                 VAtom a -> (VAtom a, [], st)
+                 _ -> transValNormal env e st
+             else (v, [], st)
+       _ -> transValNormal env e st
+
+transValNormal :: Env -> Exp -> SpecState -> (Val, [(FVar, FExp)], SpecState)
+transValNormal env e@(Exp ty loc node) st =
+  if not (isRepFunTy (tblTypeEnv (spTables st)) ty) then
     let (fe, st1) = transApp env e [] st
     in case fe of
          FAtom a -> (VAtom a, [], st1)
@@ -653,6 +1329,31 @@ transVal env e@(Exp ty loc node) st =
   else
     case node of
       CVar x -> (lookupEnv loc x env, [], st)
+      CLocalInst x ts ->
+        case lookupEnv loc x env of
+          VPolyLam _ _ tvs rhs otys cap ->
+            let rhs' = substTysExp (zip tvs ts) rhs
+                env' = Env cap (addUniqueTys otys ts) (envInRegion env)
+            in transVal env' rhs' st
+          VPolyRec uid lloc nms defs j otys cap ->
+            (VClo (Clo (HPolyRec uid lloc nms defs j ts otys cap) []), [], st)
+          v -> (v, [], st)
+      CLetPoly uid x tvs rhs body ->
+        let capVars = freeVarsExp rhs
+            cap     = map (\v -> (v, lookupEnv loc v env)) (nubStr capVars)
+            pv      = VPolyLam uid loc tvs rhs (envOuterTys env) cap
+        in transVal (extendEnv x pv env) body st
+      CLetRecPoly uid binds body ->
+        let names = map (\(nm, _, _) -> nm) binds
+            defs  = map (\(_, tvs, e1) -> (tvs, e1)) binds
+            lams  = map snd defs
+            _     = if all (\e1 -> isRepFunTy (tblTypeEnv (spTables st)) (eTy e1)) lams then ()
+                    else dieLoc loc "recursive value bindings are not supported"
+            capVars = filter (\v -> not (elemStr v names)) (concatMap freeVarsExp lams)
+            cap     = map (\v -> (v, lookupEnv loc v env)) (nubStr capVars)
+            recBinds = map (\(j, nm) -> (nm, VPolyRec uid loc names defs j (envOuterTys env) cap)) (zipIdx names)
+            env' = Env (recBinds ++ envVars env) (envOuterTys env) (envInRegion env)
+        in transVal env' body st
       CGlobal g ts ->
         (VClo (Clo (globalHead (spTables st) loc g ts ty) []), [], st)
       CCon c ts ->
@@ -666,6 +1367,11 @@ transVal env e@(Exp ty loc node) st =
                   let (f0, as0) = flattenCApp f1
                   in transVal env (Exp ty loc (CApp f0 (as0 ++ restArgs))) st
                 [] -> transValApp env loc f args st
+            else if isNewtypeUnwrapper st g then
+              case args of
+                [e1] -> transVal env e1 st
+                (e1 : restArgs) -> transValApp env loc e1 restArgs st
+                [] -> transValApp env loc f args st
             else if strEq g "FastPrelude.withRegion" && length args == 2 then
               etaExpandVal env e st
             else transValApp env loc f args st
@@ -675,6 +1381,7 @@ transVal env e@(Exp ty loc node) st =
             cap = map (\v -> (v, lookupEnv loc v env)) (nubStr (freeVarsExp e))
         in (VClo (Clo (HLam lg 0 (envOuterTys env) cap) []), [], st)
       CAnn _ inner -> transVal env inner st
+      CAnnPoly _ _ _ inner -> transVal env inner st
       _ -> etaExpandVal env e st
 
 transValApp :: Env -> SLoc -> Exp -> [Exp] -> SpecState -> (Val, [(FVar, FExp)], SpecState)
@@ -683,11 +1390,11 @@ transValApp env loc f args st =
       (vf,  bFun,  st2) = transVal env f st1
   in case vf of
        VClo (Clo h us) -> (VClo (Clo h (us ++ avs)), bArgs ++ bFun, st2)
-       VAtom _         -> dieLoc loc "internal error: applying non-function value"
+       _               -> dieLoc loc "internal error: applying non-function value"
 
 etaExpandVal :: Env -> Exp -> SpecState -> (Val, [(FVar, FExp)], SpecState)
 etaExpandVal env e@(Exp ty loc _) st =
-  let (paramTys, retTy) = tyArrows ty
+  let (paramTys, retTy) = repArrows (tblTypeEnv (spTables st)) ty
       (etaUid, st1) = freshEtaUid st
       params = map (\(idx, pt) -> (strConcat ["$eta_", showInt (negate etaUid), "_", showInt idx], pt)) (zipIdx paramTys)
       argExps = map (\(nm, pt) -> Exp pt loc (CVar nm)) params
@@ -710,13 +1417,19 @@ transArgs env args0 st0 =
 -- =========================================================================
 
 expectAtom :: SLoc -> Str -> Val -> Atom
-expectAtom _   _   (VAtom a) = a
-expectAtom loc msg (VClo _)  = dieLoc loc msg
+expectAtom _   _   (VAtom a)      = a
+expectAtom loc msg (VClo _)       = dieLoc loc msg
+expectAtom loc msg (VNullCon _ _) = dieLoc loc msg
+expectAtom loc msg (VPolyLam _ _ _ _ _ _) = dieLoc loc msg
+expectAtom loc msg (VPolyRec _ _ _ _ _ _ _) = dieLoc loc msg
 
 applyVal :: Bool -> SLoc -> Val -> [Val] -> SpecState -> (FExp, SpecState)
 applyVal _     _   (VAtom a) [] st = (FAtom a, st)
 applyVal _     loc (VAtom _) _  _  = dieLoc loc "internal error: atom applied to arguments"
 applyVal inReg loc (VClo c)  vs st = applyClo inReg loc c vs st
+applyVal _     loc (VNullCon c _) _ _ = dieLoc loc (strAppend "function value escapes into data: " c)
+applyVal _     loc (VPolyLam _ _ _ _ _ _) _ _ = dieLoc loc "internal error: uninstantiated polymorphic local value"
+applyVal _     loc (VPolyRec _ _ _ _ _ _ _) _ _ = dieLoc loc "internal error: uninstantiated polymorphic recursive local"
 
 applyClo :: Bool -> SLoc -> Clo -> [Val] -> SpecState -> (FExp, SpecState)
 applyClo inReg loc (Clo h us) vs st =
@@ -735,12 +1448,27 @@ callClo inReg loc h vs st =
   case h of
     HPrim p ty ploc ->
       let eloc = orLoc ploc loc
-      in if strEq p "fast.withRegion" then
+      in if strStartsWith "ffi.import:" p then
+           let ent = strDrop 11 p
+               te  = tblTypeEnv (spTables st)
+               (argDescs, retDesc, isIO) = splitFfiType eloc te ty
+               cVals = if isIO && not (null vs) then init vs else vs
+               cAtoms = map (expectAtom eloc "function value passed to foreign import") cVals
+           in if strStartsWith "&" ent then
+                (FPrim (strAppend "ffi.addr:" (strDrop 1 ent)) [], st)
+              else if strEq ent "dynamic" then
+                case argDescs of
+                  (fpDesc : callArgDescs) | strEq fpDesc "ptr" ->
+                    (FPrim (strConcat ["ffi.dyn:", retDesc, ":", strJoin "," callArgDescs]) cAtoms, st)
+                  _ -> dieLoc eloc "foreign import dynamic requires FunPtr as first argument"
+              else
+                (FPrim (strConcat ["ffi.call:", ent, ":", retDesc, ":", strJoin "," argDescs]) cAtoms, st)
+         else if strEq p "fast.withRegion" then
            case vs of
              [capV, actV, wV] ->
                let capA = expectAtom eloc "withRegion capacity must be an Int" capV
                    _    = expectAtom eloc "withRegion world token must be unit" wV
-                   (_, retTy) = tyArrows ty
+                   (_, retTy) = repArrows (tblTypeEnv (spTables st)) ty
                    (retMTy, st1) = mtyOf eloc retTy st
                in if not (isRegionFree (spLayouts st1) retMTy)
                   then dieLoc eloc (strConcat ["value of type ", showTy retTy, " escapes region"])
@@ -776,10 +1504,29 @@ callClo inReg loc h vs st =
                   then dieLoc eloc "Ref contents must be region-free"
                   else (FPrim "fast.writeRef" atoms, st)
                 _ -> dieLoc eloc "internal error: fast.writeRef arity mismatch"
-         else if strEq p "fast.intIdentity" then
+         else if strEq p "fast.ioZero" || strEq p "fast.zeroVal" then
+           (FPrim p [AUnit], st)
+         else if strEq p "fast.intIdentity" || strEq p "fast.strIdentity" then
            case vs of
              [VAtom a] -> (FAtom a, st)
-             _ -> dieLoc eloc "invalid fromInteger argument"
+             _ -> dieLoc eloc "invalid identity primitive argument"
+         else if strEq p "fast.strToChars" then
+           case vs of
+             [VAtom (AStr s)] ->
+               let (mt, st1) = mtyOf eloc (TCon tyConList [tyChar]) st
+               in if strNull s then (FConstCell mt 0, st1)
+                  else (FAtom (AStrList mt s), st1)
+             [VAtom a] ->
+               if not inReg then dieLoc eloc "allocation outside of any region (wrap the computation in withRegion)"
+               else (FPrim p [a], st)
+             _ -> dieLoc eloc "invalid strToChars argument"
+         else if strEq p "fast.strFromChars" then
+           case vs of
+             [VAtom (AStrList _ s)] -> (FAtom (AStr s), st)
+             [VAtom a] ->
+               if not inReg then dieLoc eloc "allocation outside of any region (wrap the computation in withRegion)"
+               else (FPrim p [a], st)
+             _ -> dieLoc eloc "invalid strFromChars argument"
          else if strEq p "fast.f32.parse" || strEq p "fast.f64.parse" then
            let w = if strEq p "fast.f32.parse" then F32 else F64
            in case vs of
@@ -804,7 +1551,16 @@ callClo inReg loc h vs st =
            Just ci ->
              if ciNewtype ci then
                case vs of
-                 (v0 : rest) -> applyVal inReg loc v0 rest st
+                 (v0 : rest) ->
+                   let v0' = if null (ciRank2Vars ci) then v0
+                             else
+                               case valTypeMaybe tbl v0 of
+                                 Nothing -> v0
+                                 Just vt0 ->
+                                   let (pTys, _) = repArrows (tblTypeEnv tbl) vt0
+                                       rkSub = inferRank2Sub tbl pTys rest
+                                   in substValTys rkSub v0
+                   in applyVal inReg loc v0' rest st
                  []          -> dieLoc loc "internal error: newtype constructor with 0 args"
              else
                let atoms = map (\(idx, v) ->
@@ -824,32 +1580,115 @@ callClo inReg loc h vs st =
 
     HGlobal _ _  -> callInst inReg h vs st
     HLam _ _ _ _ -> callInst inReg h vs st
+    HPolyRec _ _ _ _ _ _ _ _ -> callInst inReg h vs st
+
+isVCloVal :: Val -> Bool
+isVCloVal (VClo _) = True
+isVCloVal _        = False
+
+isTrivialWrapperBody :: Str -> Exp -> Bool
+isTrivialWrapperBody self e0 =
+  let strip (Exp _ _ (CAnn _ e)) = strip e
+      strip e = e
+      isNoDef Nothing = True
+      isNoDef (Just d) = case strip d of { Exp _ _ (CTrap _) -> True; _ -> False }
+      cost e =
+        case strip e of
+          Exp _ _ (CVar _)         -> 1
+          Exp _ _ (CGlobal g2 _)   -> if strEq g2 self then 999 else 1
+          Exp _ _ (CCon _ _)       -> 1
+          Exp _ _ (CLit _)         -> 1
+          Exp _ _ (CChar _)        -> 1
+          Exp _ _ (CStr _)         -> 1
+          Exp _ _ (CLam _ _ _ b)   -> 1 + cost b
+          Exp _ _ (CApp f as)      -> 1 + cost f + sum (map cost as)
+          Exp _ _ (CLet _ rhs b)   ->
+            case strip rhs of
+              Exp _ _ (CVar _) -> cost b
+              _                -> 1 + cost rhs + cost b
+          Exp _ _ (CCase sc _ [(_, _, b)] md) | isNoDef md -> 1 + cost sc + cost b
+          _                        -> 999
+  in cost e0 <= 24
+
+hasAnyGlobal :: Exp -> Bool
+hasAnyGlobal (Exp _ _ nd) =
+  case nd of
+    CGlobal _ _     -> True
+    CAnn _ e        -> hasAnyGlobal e
+    CLam _ _ _ b    -> hasAnyGlobal b
+    CApp f as       -> hasAnyGlobal f || any hasAnyGlobal as
+    CLet _ rhs b    -> hasAnyGlobal rhs || hasAnyGlobal b
+    CIf c t e       -> hasAnyGlobal c || hasAnyGlobal t || hasAnyGlobal e
+    CCase sc _ as d -> hasAnyGlobal sc || any (\(_, _, b) -> hasAnyGlobal b) as ||
+                       (case d of { Just e -> hasAnyGlobal e; Nothing -> False })
+    CLetRec _ bs b  -> any (\(_, e) -> hasAnyGlobal e) bs || hasAnyGlobal b
+    _               -> False
+
+canInlineHead :: SpecState -> Head -> [Val] -> Bool
+canInlineHead st (HGlobal g _) vs =
+  let isNewtypeFunWrap e0 =
+        let strip (Exp _ _ (CAnn _ e)) = strip e
+            strip e = e
+        in isRepFunTy (tblTypeEnv (spTables st)) (eTy e0) &&
+           (case strip e0 of
+              Exp _ _ (CApp (Exp _ _ (CCon c _)) _) ->
+                case lookupConInfo (spTables st) c of
+                  Just ci -> ciNewtype ci
+                  Nothing -> False
+              Exp _ _ (CLam _ _ _ b) -> isNewtypeFunWrap b
+              _ -> False)
+  in length (spDataStack st) < 16 &&
+     (case smLookup g (cpGlobals (spCore st)) of
+        Just (_, body0) ->
+          (not (hasAnyGlobal body0) || not (elemStr (strAppend "$inl:" g) (spDataStack st))) &&
+          (any isVCloVal vs || isNewtypeFunWrap body0) &&
+          isTrivialWrapperBody g body0
+        Nothing         -> False)
+canInlineHead st (HLam lg j _ _) _ =
+  null (lgNames lg) &&
+  length (spDataStack st) < 16 &&
+  isTrivialWrapperBody "" (nth (lgLams lg) j)
+canInlineHead _ _ _ = False
 
 callInst :: Bool -> Head -> [Val] -> SpecState -> (FExp, SpecState)
 callInst inReg h vs st =
-  let regPfx = if inReg then "R1|" else "R0|"
-      key    = strConcat [regPfx, keyHead h, "|", strConcat (map shapeVal vs)]
-  in case smLookup key (spMemo st) of
-       Just fnName ->
-         (FCall fnName (leavesHead h ++ concatMap leavesVal vs), st)
-       Nothing ->
-         if not (checkLimits st h vs) then die "unbounded specialization"
-         else
-           let SpecState cp ls lm ds memo hc fs n nv ne = st
-               fnName = strConcat ["fh", showInt n, "_", headShortName h]
-               hid = headIdentityKey h
-               oldCnt = case smLookup hid hc of { Just k -> k; Nothing -> 0 }
-               st1 = SpecState cp ls lm ds (smInsert key fnName memo) (smInsert hid (oldCnt + 1) hc) fs (n + 1) nv ne
-               (h', ps1, st2) = freshenHead h st1
-               (vs', pss, st3) = freshenVals vs st2
-               params = ps1 ++ pss
-               ht = headType (spTables st3) h'
-               (_, retTy) = tyArrows ht
-               (retMTy, st4) = mtyOf (headLoc h) retTy st3
-               (body, st5) = instBody inReg h' vs' st4
-               SpecState cpE lsE lmE dsE memoE hcE fsE nE nvE neE = st5
-               st6 = SpecState cpE lsE lmE dsE memoE hcE (FFun fnName params retMTy inReg body : fsE) nE nvE neE
-           in (FCall fnName (leavesHead h ++ concatMap leavesVal vs), st6)
+  let tbl = spTables st
+      ht0 = headType tbl h
+      (paramTys0, retTy0) = repArrows (tblTypeEnv tbl) ht0
+      rkSub = if null (freeTyVarsTy retTy0) then []
+              else inferRank2Sub tbl paramTys0 vs
+  in if canInlineHead st h vs then
+       let tag = case h of { HGlobal g _ -> strAppend "$inl:" g; _ -> "$inl:" }
+           SpecState cp ls lm ds memo hc fs n nv ne = st
+           stIn = SpecState cp ls lm (tag : ds) memo hc fs n nv ne
+           (body, stOut) = instBody inReg rkSub h vs stIn
+           SpecState cp2 ls2 lm2 ds2 memo2 hc2 fs2 n2 nv2 ne2 = stOut
+       in (body, SpecState cp2 ls2 lm2 (drop 1 ds2) memo2 hc2 fs2 n2 nv2 ne2)
+     else
+       let regPfx = if inReg then "R1|" else "R0|"
+           rkPfx  = if null rkSub then ""
+                    else strConcat ["<", strJoin "," (map (\(_, t) -> showTy t) rkSub), ">|"]
+           key    = strConcat [regPfx, rkPfx, keyHead h, "|", strConcat (map shapeVal vs)]
+       in case smLookup key (spMemo st) of
+            Just fnName ->
+              (FCall fnName (leavesHead h ++ concatMap leavesVal vs), st)
+            Nothing ->
+              if not (checkLimits st h vs) then die "unbounded specialization"
+              else
+                let SpecState cp ls lm ds memo hc fs n nv ne = st
+                    fnName = strConcat ["fh", showInt n, "_", headShortName h]
+                    hid = headIdentityKey h
+                    oldCnt = case smLookup hid hc of { Just k -> k; Nothing -> 0 }
+                    st1 = SpecState cp ls lm [] (smInsert key fnName memo) (smInsert hid (oldCnt + 1) hc) fs (n + 1) nv ne
+                    (h', ps1, st2) = freshenHead h st1
+                    (vs', pss, st3) = freshenVals vs st2
+                    params = ps1 ++ pss
+                    retTy1 = substTy rkSub retTy0
+                    (retMTy, st4) = mtyOf (headLoc h) retTy1 st3
+                    (body, st5) = instBody inReg rkSub h' vs' st4
+                    SpecState cpE lsE lmE _ memoE hcE fsE nE nvE neE = st5
+                    st6 = SpecState cpE lsE lmE ds memoE hcE (FFun fnName params retMTy inReg body : fsE) nE nvE neE
+                in (FCall fnName (leavesHead h ++ concatMap leavesVal vs), st6)
 
 checkLimits :: SpecState -> Head -> [Val] -> Bool
 checkLimits st h vs =
@@ -863,16 +1702,32 @@ checkLimits st h vs =
                                          "': function arguments or types grow on recursive calls"])
      else True
 
-instBody :: Bool -> Head -> [Val] -> SpecState -> (FExp, SpecState)
-instBody inReg (HGlobal g ts) vs st =
+instBody :: Bool -> [(Str, Ty)] -> Head -> [Val] -> SpecState -> (FExp, SpecState)
+instBody inReg rkSub (HGlobal g ts) vs st =
   let (Scheme tvs _ _, body0) = getGlobalCore (spCore st) g
-      body = substTysExp (zip tvs ts) body0
-  in transApp (Env [] ts inReg) body vs st
-instBody inReg (HLam lg j outerTys envFresh) vs st =
+      body1 = substTysExp (zip tvs ts) body0
+      body  = if null rkSub then body1 else substTysExp rkSub body1
+      otys  = if null rkSub then ts else addUniqueTys (map (substTy rkSub) ts) (map snd rkSub)
+  in transApp (Env [] otys inReg) body vs st
+instBody inReg rkSub (HLam lg j outerTys envFresh) vs st =
   let selfBinds = map (\(k, nm) -> (nm, VClo (Clo (HLam lg k outerTys envFresh) []))) (zipIdx (lgNames lg))
-      env = Env (selfBinds ++ envFresh) outerTys inReg
-  in transApp env (nth (lgLams lg) j) vs st
-instBody _ h _ _ =
+      lam0 = nth (lgLams lg) j
+      lam  = if null rkSub then lam0 else substTysExp rkSub lam0
+      otys = if null rkSub then outerTys else addUniqueTys (map (substTy rkSub) outerTys) (map snd rkSub)
+      cap  = if null rkSub then envFresh else map (\(nm, v) -> (nm, substValTys rkSub v)) envFresh
+      env  = Env (selfBinds ++ cap) otys inReg
+  in transApp env lam vs st
+instBody inReg rkSub (HPolyRec uid lloc nms defs j ts outerTys envFresh) vs st =
+  let (tvsJ, lam0) = nth defs j
+      lam1 = substTysExp (zip tvsJ ts) lam0
+      lam  = if null rkSub then lam1 else substTysExp rkSub lam1
+      otys0 = addUniqueTys outerTys ts
+      otys  = if null rkSub then otys0 else addUniqueTys (map (substTy rkSub) otys0) (map snd rkSub)
+      cap   = if null rkSub then envFresh else map (\(nm, v) -> (nm, substValTys rkSub v)) envFresh
+      selfBinds = map (\(k, nm) -> (nm, VPolyRec uid lloc nms defs k outerTys cap)) (zipIdx nms)
+      env   = Env (selfBinds ++ cap) otys inReg
+  in transApp env lam vs st
+instBody _ _ h _ _ =
   dieLoc (headLoc h) (strAppend "internal error: instBody on non-function head: " (headDisplayName h))
 
 -- =========================================================================
@@ -882,6 +1737,13 @@ instBody _ h _ _ =
 shapeVal :: Val -> Str
 shapeVal (VAtom a)           = strConcat ["a(", showMTy (atomMTy a), ");"]
 shapeVal (VClo (Clo h args)) = strConcat ["c(", keyHead h, "|", strConcat (map shapeVal args), ");"]
+shapeVal (VNullCon c ts)     = strConcat ["n(", c, "[", strJoin "," (map showTy ts), "]);"]
+shapeVal (VPolyLam uid _ _ _ otys cap) =
+  strConcat ["pl(", showInt uid, "[", strJoin "," (map showTy otys), "]{",
+             strConcat (map (\(i, v) -> strConcat [i, "=", shapeVal v]) cap), "});"]
+shapeVal (VPolyRec uid _ _ _ j otys cap) =
+  strConcat ["pr(", showInt uid, ".", showInt j, "[", strJoin "," (map showTy otys), "]{",
+             strConcat (map (\(i, v) -> strConcat [i, "=", shapeVal v]) cap), "});"]
 
 keyHead :: Head -> Str
 keyHead (HGlobal g ts) = strConcat ["G:", g, "[", strJoin "," (map showTy ts), "]"]
@@ -893,25 +1755,45 @@ keyHead (HLam lg j ts cap) =
             , strConcat (map (\(i, v) -> strConcat [i, "=", shapeVal v]) cap)
             , "}"
             ]
+keyHead (HPolyRec uid _ _ _ j ts otys cap) =
+  strConcat [ "PR:", showInt uid, ".", showInt j
+            , "[", strJoin "," (map showTy ts), "|", strJoin "," (map showTy otys), "]{"
+            , strConcat (map (\(i, v) -> strConcat [i, "=", shapeVal v]) cap)
+            , "}"
+            ]
 
 valDepth :: Val -> Int
 valDepth (VAtom _)           = 0
 valDepth (VClo (Clo h args)) = 1 + max (headDepth h) (foldl max 0 (map valDepth args))
+valDepth (VNullCon _ _)      = 0
+valDepth (VPolyLam _ _ _ _ _ cap) = 1 + foldl (\m (_, v) -> max m (valDepth v)) 0 cap
+valDepth (VPolyRec _ _ _ _ _ _ cap) = 1 + foldl (\m (_, v) -> max m (valDepth v)) 0 cap
 
 headDepth :: Head -> Int
 headDepth (HLam _ _ _ cap) = foldl (\m (_, v) -> max m (valDepth v)) 0 cap
+headDepth (HPolyRec _ _ _ _ _ _ _ cap) = foldl (\m (_, v) -> max m (valDepth v)) 0 cap
 headDepth _                = 0
 
 tyDepth :: Ty -> Int
 tyDepth (TCon _ ts) = 1 + foldl max 0 (map tyDepth ts)
 tyDepth (TFun a b)  = 1 + max (tyDepth a) (tyDepth b)
+tyDepth (TApp a b)  = 1 + max (tyDepth a) (tyDepth b)
 tyDepth _           = 1
 
 headTyDepth :: Head -> Int
 headTyDepth (HGlobal _ ts)  = foldl max 0 (map tyDepth ts)
 headTyDepth (HCon _ ts)     = foldl max 0 (map tyDepth ts)
 headTyDepth (HLam _ _ ts _) = foldl max 0 (map tyDepth ts)
+headTyDepth (HPolyRec _ _ _ _ _ ts otys _) = max (foldl max 0 (map tyDepth ts)) (foldl max 0 (map tyDepth otys))
 headTyDepth _               = 0
+
+freshenCap :: [(Str, Val)] -> SpecState -> ([(Str, Val)], [FVar], SpecState)
+freshenCap cap0 st0 =
+  let go []          st cAcc pAcc = (reverse cAcc, pAcc, st)
+      go ((i, v):rs) st cAcc pAcc =
+        let (v', ps, st1) = freshenVal v st
+        in go rs st1 ((i, v') : cAcc) (pAcc ++ ps)
+  in go cap0 st0 [] []
 
 freshenVal :: Val -> SpecState -> (Val, [FVar], SpecState)
 freshenVal (VAtom a) st =
@@ -921,6 +1803,13 @@ freshenVal (VClo (Clo h args)) st =
   let (h', ps1, st1)    = freshenHead h st
       (args', ps2, st2) = freshenVals args st1
   in (VClo (Clo h' args'), ps1 ++ ps2, st2)
+freshenVal v@(VNullCon _ _) st = (v, [], st)
+freshenVal (VPolyLam uid lloc tvs rhs otys cap) st =
+  let (cap', ps, st1) = freshenCap cap st
+  in (VPolyLam uid lloc tvs rhs otys cap', ps, st1)
+freshenVal (VPolyRec uid lloc nms defs j otys cap) st =
+  let (cap', ps, st1) = freshenCap cap st
+  in (VPolyRec uid lloc nms defs j otys cap', ps, st1)
 
 freshenVals :: [Val] -> SpecState -> ([Val], [FVar], SpecState)
 freshenVals vs0 st0 =
@@ -931,20 +1820,24 @@ freshenVals vs0 st0 =
   in go vs0 st0 [] []
 
 freshenHead :: Head -> SpecState -> (Head, [FVar], SpecState)
-freshenHead (HLam lg j ts cap) st0 =
-  let go []          st cAcc pAcc = (HLam lg j ts (reverse cAcc), pAcc, st)
-      go ((i, v):rs) st cAcc pAcc =
-        let (v', ps, st1) = freshenVal v st
-        in go rs st1 ((i, v') : cAcc) (pAcc ++ ps)
-  in go cap st0 [] []
+freshenHead (HLam lg j ts cap) st =
+  let (cap', ps, st1) = freshenCap cap st
+  in (HLam lg j ts cap', ps, st1)
+freshenHead (HPolyRec uid lloc nms defs j ts otys cap) st =
+  let (cap', ps, st1) = freshenCap cap st
+  in (HPolyRec uid lloc nms defs j ts otys cap', ps, st1)
 freshenHead h st = (h, [], st)
 
 leavesVal :: Val -> [Atom]
 leavesVal (VAtom a)           = [a]
 leavesVal (VClo (Clo h args)) = leavesHead h ++ concatMap leavesVal args
+leavesVal (VNullCon _ _)      = []
+leavesVal (VPolyLam _ _ _ _ _ cap) = concatMap (\(_, v) -> leavesVal v) cap
+leavesVal (VPolyRec _ _ _ _ _ _ cap) = concatMap (\(_, v) -> leavesVal v) cap
 
 leavesHead :: Head -> [Atom]
 leavesHead (HLam _ _ _ cap) = concatMap (\(_, v) -> leavesVal v) cap
+leavesHead (HPolyRec _ _ _ _ _ _ _ cap) = concatMap (\(_, v) -> leavesVal v) cap
 leavesHead _                = []
 
 -- =========================================================================
@@ -952,7 +1845,7 @@ leavesHead _                = []
 -- =========================================================================
 
 showFProg :: FProg -> Str
-showFProg (FProg layouts funs mainFn) =
+showFProg (FProg layouts funs mainFn _) =
   strConcat
     [ "=== Layouts ===\n"
     , strConcat (map (\(i, Layout nm cons boxed) ->
@@ -980,7 +1873,8 @@ showAtom (AInt k)      = showInt k
 showAtom (AFloat w k)  = strConcat [showMTy (MFloat w), " bits(", showInt k, ")"]
 showAtom (ABool b)     = if b then "true" else "false"
 showAtom AUnit         = "()"
-showAtom (AStr s)      = strConcat ["\"", s, "\""]
+showAtom (AStr s)       = strConcat ["\"", s, "\""]
+showAtom (AStrList _ s) = strConcat ["\"", s, "\"L"]
 
 indentStr :: Int -> Str
 indentStr n = strFromChars (replicate n ' ')

@@ -10,12 +10,12 @@ FastHs 是一门**严格求值（strict / call-by-value）、无通用堆分配�
 
 ### 基础类型与字面量
 
-- `Int`：64 位有符号整数（二补码），支持十进制与 `0x...` 十六进制字面量。除法 `quot`/`rem` 在除零或 `INT64_MIN `quot` (-1)` 时触发确定性运行时陷阱。
-- `Float` 和 `Double` 分别对应 IEEE 754 binary32 和 binary64，支持十进制小数与科学计数法。
+- `Int`：64 位有符号整数（二补码），支持十进制、`0b...` 二进制、`0o...` 八进制与 `0x...` 十六进制字面量（支持任意精度整数字面量直接用于 `Integer`，定宽/浮点/C 标量类型在编译期零分配折叠），以及可选的 `_` 数值下划线分隔（`1_000_000`、`0b1010_0101`）。除法 `quot`/`rem` 在除零或 `INT64_MIN `quot` (-1)` 时触发确定性运行时陷阱。定宽有符号整数（`Int8`..`Int64`）与无符号整数（`Word`、`Word8`..`Word64`）位于 `Data.Int` 与 `Data.Word`；基于区域分配的任意精度 `Integer` 与有理数 `Ratio`/`Rational` 位于 `FastPrelude`、`Data.Integer` 与 `Data.Ratio`。
+- `Float` 和 `Double` 分别对应 IEEE 754 binary32 和 binary64，支持十进制小数、下划线分隔与科学计数法。
 - `Bool`：`False`、`True`；`&&` 与 `||` 为短路求值。
-- `Char`：类型别名 `type Char = Int`，字符字面量 `'a'`、`'\n'`、`'\\'`、`'\x41'` 等在词法阶段直接映射为整数编码。
-- `Str`：不可变字节切片 `{ ptr, i64 }`，带边界检查；字符串字面量存放在只读常量段。
-- 单位与元组：`()` 以及任意元数 `(a, b, ...)`（非装箱栈/寄存器值类型）。
+- `Char`：独立内置 Unicode 标量字符类型（运行时与 64 位标量同表示，零装箱开销，内置 `Eq`/`Ord`/`Enum`/`Bounded`/`Show`/`Read` 与 `ord`/`chr`）；支持 UTF-8 源码、Unicode 标识符与操作符（`α`、`⊕`）、文学 Haskell `.lhs` 文件（同时支持 Bird-track `>` 与 LaTeX `\begin{code}`/`\end{code}` 语法）以及完整的 Haskell 2010 转义序列（`'a'`、`'\n'`、`'\\'`、`'\x41'`、`'\o101'`、`'\^A'`、`'\NUL'`..`'\DEL'` 与十进制转义）。
+- `Str`：不可变 UTF-8 字节切片 `{ ptr, i64 }`，带边界检查；字符串字面量存放在只读常量段。
+- 单位与元组：`()` 以及任意元数 `(a, b, ...)`（非装箱栈/寄存器值类型），支持元组节 `(1,)`、`(,2)`、`(1,,3)`。
 
 ### 浮点数与数值推导
 
@@ -29,19 +29,20 @@ main = do
   printFloat  ((16777216.0 + 1) - 16777216.0) -- 0.0
 ```
 
-- `Num` 提供 `+`、`-`、`*`、`negate`、`abs` 和 `fromInteger`，`Fractional` 提供 `/` 和 `fromDecimal`。顶层函数可以保留数值约束。需要具体类型时，未确定的分数运算或小数字面量默认用 `Double`，仅有整数运算时默认用 `Int`。用类型注解或 `printFloat` 等调用即可选定精度。
-- 带小数点或指数的字面量（如 `3.14`、`-0.0`、`1e5`、`2.5E-3`）直接舍入到目标精度，中点取偶。小数点两侧、指数标记及其可选正负号之后都必须有数字。纯整数字面量经 `fromInteger :: Int -> a` 转换，超过有符号 64 位范围的浮点常量可用小数点或指数表示。
+- 完整 Haskell 2010 数值类层次：`Num`（`+`、`-`、`*`、`negate`、`abs`、`signum`、`fromInteger :: Integer -> a`）、`Real`（`toRational`）、`Integral`（`quot`、`rem`、`div`、`mod`、`quotRem`、`divMod`、`toInteger`、`toInt`，以及 `fromIntegral`、`even`、`odd`、`gcd`、`lcm`、`^`、`^^`）、`Fractional`（`/`、`recip`、`fromRational`、`fromDecimal`）、`RealFrac`（`properFraction`、`truncate`、`floor`、`ceiling`、`round` 银行家舍入、`realToFrac`）、`Floating`（`pi`、原生 `@llvm.sqrt`，以及零 `libm` 依赖的纯 IEEE-754 `exp`/`log`/`sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`sinh`/`cosh`/`tanh`/`asinh`/`acosh`/`atanh`/`**`/`logBase`）以及 `RealFloat`（`floatRadix`、`floatDigits`、`floatRange`、`decodeFloat`、`encodeFloat`、`exponent`、`significand`、`scaleFloat`、`isNaN`、`isInfinite`、`isDenormalized`、`isNegativeZero`、`isIEEE`、`atan2`）。
+- 支持 Haskell 2010 模块级 `default (T1, ...)` 与 `default ()` 声明（省略时默认为 `(Int, Double)`）。顶层函数可以保留数值约束；定宽/浮点/C 标量类型上的整数字面量与 `fromIntegral`/`realToFrac` 均在编译期零分配折叠。
+- 带小数点或指数的字面量（如 `3.14`、`-0.0`、`1e5`、`2.5E-3`）直接舍入到目标精度，中点取偶。小数点两侧、指数标记及其可选正负号之后都必须有数字。任意精度整数字面量可直接构造 `Integer`，用于定宽或浮点类型时在编译期折叠为定宽回绕或浮点常量。
 - 浮点运算保留正负零，并支持次正规数、无穷和 NaN。与 NaN 比较时，`/=` 为真，`==` 和四个大小比较均为假。数值字面量模式使用 `==` 匹配。
 - `floatToDouble` 与 `doubleToFloat` 显式转换精度。`truncateFloat` 和 `truncateDouble` 向零截断为 `Int`，对非有限值或超出 `Int` 范围的值报错。
 - `readFloat`、`readDouble` 从标准输入按空白分隔读取数值。`printFloat`、`printDouble` 输出可按原精度读回的十进制文本并换行。`showFloat`、`showDouble` 返回 `Str`，需要在 `withRegion` 内调用。[完整示例](../tests/ok/float.hs)
 
-### 代数数据类型与递归装箱
+### 代数数据类型、记录语法与递归装箱
 
-- 支持 `data`、`newtype` 与 `type` 类型别名，支持参数多态。
+- 支持 `data`（含空数据声明 `data Void`、空 `case x of {}` 与 Haskell 2010 数据类型上下文 `data Eq a => EqBox a = EqBox a`）、`newtype`（含数据类型上下文）与 `type` 类型别名及参数多态与高阶类型多态（`data Compose f g a = Compose (f (g a))`），支持 **Haskell 2010 记录语法**（`data P = P { px, py :: Int }`、自动生成字段访问器、记录构造、支持类型变化的多态记录更新、记录模式、`NamedFieldPuns`、`RecordWildCards` `..`、`newtype` 记录与 `deriving (Show, Read)` 记录格式化/解析）以及**中缀数据构造子**（`Expr :+: Expr`、``a `Con` b``）。记录构造中遗漏字段会在编译期报错（与严格求值语义一致）。
 - 编译器通过对所有 `data` 声明的类型依赖图计算强连通分量（SCC）自动判断装箱性：
   - **非递归 ADT**（如 `Maybe a`、`Either a b`、`Ordering`、元组）：采用栈/寄存器值表示（`MData`），可在区域外自由构造与返回。
   - 用户声明的递归 ADT（如 `StrMap`、`IntMap` 和语法树）使用 `MBox`。无参构造子共享静态常量单元，带参构造子在当前区域中分配。
-- 列表支持 `[]`、`(:)`、`[e1, e2, ...]`。有限区间 `[a..b]` 与 `[a,b..c]` 通过 `Enum` 实例枚举元素，可以用于整数或自定义枚举类型。
+- 列表支持 `[]`、`(:)`、`[e1, e2, ...]`、有限区间 `[a..b]` 与 `[a,b..c]`（通过 `Enum` 实例）以及**列表推导式** `[e | p <- xs, let y = ..., cond]`（支持多生成器、可失败模式过滤，经 `foldl`/`snoc` 直接构建区域连续数组）。
 
 ### 列表存储与追加
 
@@ -58,12 +59,12 @@ let xs = snoc (snoc [] 1) 2
 
 ### 函数、高阶函数与闭包消除
 
-- 顶层函数支持多方程、守卫（`| cond = rhs`）、`where` 子句、中缀优先级声明（`infix`/`infixl`/`infixr`）以及 Hindley-Milner 顶层类型推导（可省略顶层类型签名，按 SCC 自动泛化）。
+- 顶层声明支持多方程、**顶层模式绑定**（`(a, b) = (1, 2)`）、**模式守卫**（方程与 `case` 分支均支持 `| p <- e, let d, cond = rhs`）、`where` 子句、顶层与局部中缀优先级声明（`infix`/`infixl`/`infixr`）、**多态与带约束局部 `let`/`where` 绑定**（同时支持遵循 H2010 单态限制的自动泛化与带刚性类型变量检查的显式局部多态签名）、模式变量线性检查以及 Hindley-Milner 顶层类型推导（可省略顶层类型签名，按 SCC 自动泛化）。
 - 支持高阶函数与捕获运行时参数的局部 lambda（`\x -> ...`）及局部递归函数（`let`/`where`）。
 - 所有闭包在编译期通过静态特化（`Spec`）消除：捕获变量转为普通参数，不产生任何堆闭包对象。允许普通函数调用与递归，不要求全部内联；纯标量参数的自尾递归函数自动降级为 MIR 循环（`SLoop`/`SContinue`）。
-- 支持表达式与模式上的类型注解 `(e :: T)`、操作符节 `(1 +)`、`(+ 1)`、`do` 语法糖、`if/then/else`、`case ... of`、as-模式 `xs@(y:ys)` 与字面量模式。
+- 支持表达式与模式上的类型注解 `(e :: T)`、可见类型应用（`read @Int`、`Left @_ @Int`）、操作符节 `(1 +)`、`(+ 1)`、元组节 `(1,)`、`(,2)`、`LambdaCase`（`\case`）、`MultiWayIf`（`if | ... -> ...`）、适用于任意 `Monad` 的泛型 `do` 语法糖（含可失败模式的 `fail` 降级）、`if/then/else`、`case ... of`、as-模式 `xs@(y:ys)` 与数值、字符、字符串字面量模式。传入 `-Wall` 可开启编译期模式完备性与冗余分支警告。
 
-### 单参数类型类
+### 类型类、高阶类型与 Monad
 
 ```haskell
 class Score a where
@@ -84,17 +85,18 @@ main = printInt (twice (Just 21))
 
 这个程序输出 `42`。编译器从 `main` 开始，生成 `twice (Maybe Int)`、`score (Maybe Int)` 和 `score Int` 的特化。重复调用复用已生成的函数。实例选择在编译期完成，运行时直接调用选中的方法。
 
-- 类参数是一阶类型。方法可以有默认实现，也可以通过返回类型选定实例。支持超类、多个约束（如 `(Score a, Score b) => ...`）和顶层函数的约束推导。
-- 实例头须为完整类型，例如 `Int`、`[a]` 或 `Maybe a`。实例上下文中的每个约束都使用实例头里的一个类型变量。`type` 别名与展开后的类型共享实例。
+- 支持**单参数与多参数类型类**、**函数依赖（`FunctionalDependencies`，如 `| s -> t`）**、**类型等式约束（`a ~ b`）**、**高阶类型变量与高阶类型构造子**及完整的编译期 Kind 推导与检查（`kind mismatch` 诊断）、**灵活上下文与灵活实例**（带深度上限的上下文归约）、默认方法、按返回类型分派、超类与顶层函数约束推导。
+- 支持 **Rank-2 CPS 函数封装 `newtype`**（如 `newtype ParsecT s u m a = ParsecT { unParser :: forall b . ... -> m b }`）、内置 **CPP 预处理器**（`#if`/`#ifdef`/`#ifndef`/`#elif`/`#else`/`#endif`/`#define`/`#undef`/`#include`/`MIN_VERSION_base` 及 `-DNAME[=VAL]`）、**重载字符串字面量**（`IsString`，按上下文零开销解析为 `Str` 或 `[Char]`）以及 `deriving (Typeable, Data)` 标记派生。
+- `FastPrelude` 与标准 `Prelude` 提供完整的现代 `base-4.13` 类型类层次：`Semigroup` -> `Monoid`、`Functor` -> `Applicative` -> `Alternative`/`Monad`/`MonadFail`/`MonadPlus`、`Foldable`、`Traversable`、标准 `Show`（`ShowS`/`showsPrec`/`showList`）与 `Read`（`ReadS`/`readsPrec`/`ReadPrec`/`lexP`）。泛型 `do` 语法适用于任意 `Monad`（包括封装函数的标称 `newtype` 如 `StateT`、`ReaderT`、`ParsecT`，全程零堆闭包），可失败的 `<-` 绑定自动降级为 `MonadFail.fail`。
 - 所有实例方法都会经过类型检查，只有沿调用关系可达的方法才会生成 LLVM 定义。导入 `M ()` 可以只引入模块中的实例。
-- 调用处缺少实例时，编译器报告 `no instance for`。同一类型类的两个实例头能匹配同一个类型时，编译器报告 `overlapping instances for`。[缺少实例示例](../tests/err/class.hs) · [实例重叠示例](../tests/err/class_overlap.hs)
+- 调用处缺少实例时，编译器报告 `no instance for`。同一类型类的两个实例头能匹配同一个类型时，编译器报告 `overlapping instances for`。[高阶类型与 Monad 示例](../tests/ok/hkt_monad.hs) · [缺少实例示例](../tests/err/class.hs) · [实例重叠示例](../tests/err/class_overlap.hs)
 
 ### 自动派生实例
 
 ```haskell
-data Color = Red | Green | Blue deriving (Eq, Ord, Show, Enum, Bounded)
-data Tree a = Leaf a | Branch (Tree a) (Tree a) deriving (Eq, Show)
-newtype Age = Age Int deriving Show
+data Color = Red | Green | Blue deriving (Eq, Ord, Show, Read, Enum, Bounded)
+data Tree a = Leaf a | Branch (Tree a) (Tree a) deriving (Eq, Show, Read)
+newtype Age = Age Int deriving (Eq, Show, Read)
 
 main = withRegion 4096 $ do
   putStrLn (show [Green..maxBound])          -- [Green,Blue]
@@ -108,13 +110,15 @@ main = withRegion 4096 $ do
 |---|---|
 | `Eq` | 构造子相同时从左到右比较字段，在第一处差异停止。 |
 | `Ord` | 先按构造子的声明顺序排序，同一构造子按字段的 `compare` 逐项比较。类型须有对应的 `Eq` 实例。 |
-| `Show` | `show` 返回含构造子名称的 `Str`。嵌套构造子和负数字段按需加括号，拼接字符串时需要活动区域。 |
+| `Show` | `show` / `showPrec` / `showsPrec` 按需加括号并格式化构造子、记录、中缀构造子与元组，拼接字符串时需要活动区域。 |
+| `Read` | `readsPrec` / `read` / `readMaybe` 解析构造子、记录、中缀构造子、元组与任意嵌套括号，且不在数据中存储闭包。 |
 | `Enum` | 所有构造子都须无字段。`fromEnum` 从零编号，`toEnum` 按编号取值，越界会报错。也可使用 `succ`、`pred` 和有限区间。 |
 | `Bounded` | 对枚举取首尾构造子。对单构造子类型，分别用各字段的 `minBound` 或 `maxBound` 构造边界值。 |
+| `Ix` | 支持枚举类型与单构造子积类型（按 H2010 第 11 章与第 19.2 节生成 `range`、`index`、`inRange`、`rangeSize`）。 |
 
-编译器根据字段的实例和超类推导约束。上例的 `Eq (Tree a)` 只要求 `Eq a`。没有参与字段比较的类型参数可保持无约束，互相递归的类型也能一起派生。缺少字段实例或与手写实例重叠时，在声明处报错。只有实际调用的方法才会生成特化代码。[完整示例](../tests/ok/deriving.hs)
+编译器根据字段的实例和超类推导约束。上例的 `Eq (Tree a)` 只要求 `Eq a`。没有参与字段比较的类型参数可保持无约束，互相递归的类型也能一起派生。缺少字段实例或与手写实例重叠时，在声明处报错。只有实际调用的方法才会生成特化代码。[完整示例](../tests/ok/deriving.hs) · [数值与 Read 示例](../tests/ok/numeric_read.hs)
 
-带非空 `deriving` 的 `newtype` 拥有独立的类型和实例，运行时仍使用唯一字段的表示。上例中 `show (Age 7)` 输出 `Age 7`。沿用旧写法的 `newtype`（省略 `deriving` 或写 `deriving ()`）与底层类型共享实例。其他类型类可以通过手写 `instance` 实现。
+所有 `newtype` 声明在类型检查与实例选择阶段均**统一为标称类型**（包括封装函数的 `IO`、`State`、`Reader` 等），而在特化阶段直接擦除为底层字段表示，零运行时开销。
 
 ### 显式区域（`withRegion`）与可变单元（`Ref a`）
 
@@ -125,41 +129,45 @@ main = withRegion 4096 $ do
   - 区域内定义的局部变量离开区域后立即失效。
 - `Ref a`：区域内分配的可变引用（`newRef` / `readRef` / `writeRef`），元素类型 `a` 必须为区域无关类型（静态规则 R10 强制检查），彻底杜绝悬空指针。
 
-### 模块与标准库 `FastPrelude`
+### 模块、外部函数接口（FFI）与标准库（31/31 Haskell 2010 模块）
 
-- 每个模块默认隐式导入 `FastPrelude`（除非显式写 `import qualified Prelude()`）。
-- 不存在标准 Haskell `Prelude`；导入其他形式的 `Prelude` 将编译报错。
+- 支持 Haskell 2010 模块导出列表（`module M (x, T, T(..), T(C, f), module N) where`）、**相互递归（循环）模块导入**、显式导入列表（`import M (...)`）、隐藏列表（`import M hiding (...)`）、`qualified` 导入、`as` 别名与文学 Haskell（`.lhs`）模块。
+- 每个模块默认隐式导入 `FastPrelude`（除非显式写 `import qualified Prelude()`、显式导入 `Prelude` 或显式导入 `FastPrelude`）。
+- 支持 **Haskell 2010 FFI（第 8 章）**：`foreign import ccall`（静态 C 函数、`&symbol` 全局符号/函数地址、`"dynamic"` `FunPtr` 间接调用）、`foreign export ccall`（C 可回调的 Haskell 导出函数）、命令行直接链接 `.c`/`.o`/`.a`/`.so`/`.dylib` 与 `-l`/`-L`/`-Wl,` 参数，以及全部 14 个零 `malloc`、零 GC、基于显式区域的 `Foreign.*` 模块。
+- `lib/Prelude.hs` 与 `lib/` 提供**全部 31/31 Haskell 2010 标准库模块**（`Control.Monad`、`Data.Array`、`Data.Bits`、`Data.Char`、`Data.Complex`、`Data.Int`、`Data.Ix`、`Data.List`、`Data.Maybe`、`Data.Ratio`、`Data.Word`、`Foreign`、`Foreign.C`、`Foreign.C.{Error,String,Types}`、`Foreign.ForeignPtr`、`Foreign.Marshal`、`Foreign.Marshal.{Alloc,Array,Error,Utils}`、`Foreign.Ptr`、`Foreign.StablePtr`、`Foreign.Storable`、`Numeric`、`Prelude`、`System.Environment`、`System.Exit`、`System.IO`、`System.IO.Error`）以及现代 `base-4.13`/`mtl` 兼容模块，可直接编译真实 Hackage 上游库（`dlist`、`filepath`、`transformers`、`parsec`）。
 
-## 2. 明确拒绝的特性与报错信息
+## 2. 明确拒绝的特性与严格求值 / 零 GC 边界
 
-以下特性在词法、语法、核心降级、静态特化或 MIR 验证阶段明确拒绝（无论 `-O0` 还是 `-O2`）：
+FastHs 已实现 **100% 的 Strict Haskell 2010**。仅惰性/GC 专属特性或违背静态无分配与区域安全不变量的特性会在词法、语法、核心降级、静态特化或 MIR 验证阶段明确拒绝（无论 `-O0` 还是 `-O2`）：
 
 | 不支持的特性 | 报错信息（子串） | 对应测试 |
 |---|---|---|
-| 记录语法（`data P = P { x :: Int }`、构造/更新/模式） | `record syntax is not supported` | `tests/err/record.hs` |
-| 列表推导式（`[x | x <- xs]`） | `list comprehensions are not supported` | `tests/err/list_comprehension.hs` |
 | 无限列表区间（`[1..]`、`[1,2..]`） | `infinite list ranges are not supported` | 语法解析器 |
+| 惰性不可反驳模式（`~pat`） | `irrefutable patterns` / 语法解析器 | 语法解析器 |
 | 为带字段的构造子派生 `Enum` | `deriving Enum requires constructors with no fields` | `tests/err/derive_enum.hs` |
-| `foreign` / `default` 声明 | `foreign declarations are not supported` / `default declarations are not supported` | 语法解析器 |
-| 惰性模式（`~p`） / 字符串字面量模式 | `irrefutable patterns (~) are not supported` / `string literal patterns are not supported` | 语法解析器 |
-| 顶层模式绑定 / 局部多态绑定 | `top-level pattern bindings are not supported` / `type inference failed (polymorphic local bindings are not supported; move them to top level)` | `tests/core/type_err.hs` |
-| 递归非函数局部值绑定 | `recursive value bindings are not supported` | Desugar |
+| 为含字段的多构造子类型派生 `Ix` | `deriving Ix requires an enumeration or a single constructor` | `tests/err/derive_ix.hs` |
+| `default ()` 下的歧义 `Num` 约束 | `ambiguous class constraint: FastPrelude.Num` | `tests/err/default_ambiguous.hs` |
+| 局部多态签名缺少类约束 | `missing constraint` | `tests/err/local_sig_constraint.hs` |
+| Kind 不匹配（如 `instance Functor Int`） | `kind mismatch` | `tests/err/kind_mismatch.hs` |
+| 显式类型应用过多（如 `id @Int @Bool`） | `too many type applications` | `tests/err/type_app_too_many.hs` |
+| 同一模式中重复变量（`f x x = ...`） | `conflicting definitions for pattern variable` | `tests/err/pat_dup_var.hs` |
+| 记录构造/更新缺字段、未知字段或重复字段 | `missing field` / `has no field` / `duplicate field` | `tests/err/record_*.hs` |
+| 递归非函数局部值绑定 | `recursive value bindings are not supported` | Spec |
 | 函数值逃逸到 ADT 或元组 | `escapes into data` | `tests/err/escape_data.hs`、`escape_tuple.hs` |
 | 递归导致闭包/类型无限增长 | `unbounded specialization` | `tests/err/escape_grow.hs` |
-| 区域外分配（装箱构造子/字符串/Ref） | `allocation outside of any region` | `tests/err/alloc_outside.hs` |
+| 区域外分配（装箱构造子/字符串/列表推导式/Ref） | `allocation outside of any region` | `tests/err/alloc_outside.hs`、`list_comp_region.hs` |
 | 区域指针/装箱值/字符串逃逸出 `withRegion` | `escapes region` | `tests/err/region_escape.hs` |
 | `Ref` 存放含区域引用的值 | `Ref contents must be region-free` | `tests/err/ref_boxed.hs` |
 | 单函数栈帧超过 `--max-frame` 上限 | `exceeds the stack frame limit` | `tests/err/frame.hs` |
-| 导入标准 `Prelude` | `FastHs has no standard Prelude; use FastPrelude` | Loader |
 
-## 3. `FastPrelude` API 概览
+## 3. `FastPrelude` 与标准库模块概览
 
-`lib/FastPrelude.hs` 提供零 GC 的核心标准库。常用接口的测试见 [prelude_api.hs](../tests/ok/prelude_api.hs) 与 [float.hs](../tests/ok/float.hs)。
+`lib/FastPrelude.hs` 提供零 GC 的核心前置库，`lib/` 下同时提供**全部 31/31 Haskell 2010 标准库模块**以及 `base`/`mtl` 兼容模块：`Data.Array`、`Data.Ix`、`Data.Complex`、`Numeric`、`Data.Maybe`、`Data.Either`、`Data.List`、`Data.List.NonEmpty`、`Data.Char`、`Data.String`、`Data.Bits`、`Data.Int`、`Data.Word`、`Data.Integer`、`Data.Ratio`、`Data.Void`、`Data.Function`、`Data.Ord`、`Data.Tuple`、`Data.Proxy`、`Data.Semigroup`、`Data.Monoid`、`Data.Foldable`、`Data.Traversable`、`Data.Functor`、`Data.Functor.{Identity,Const,Compose,Product,Sum,Classes,Contravariant}`、`Data.Bifunctor`、`Data.Bifoldable`、`Data.Bitraversable`、`Data.Typeable`、`Data.Data`、`Data.ByteString.Char8`、`Data.ByteString.Lazy.Char8`、`Data.Text`、`Data.Text.Lazy`、`Control.Applicative`、`Control.Monad`、`Control.Monad.{Fail,Fix,Zip,Trans,Identity}`、`Control.Monad.IO.Class`、`Control.Monad.{Reader,State,Cont,Error}.Class`、`Control.Exception`、`Control.DeepSeq`、`Foreign`、`Foreign.{Ptr,ForeignPtr,StablePtr,Storable,Marshal,C}`、`Foreign.Marshal.{Alloc,Array,Error,Utils}`、`Foreign.C.{Types,String,Error}`、`Text.Show`、`Text.Read`、`Debug.Trace`、`System.Environment`、`System.Exit`、`System.IO` 与 `System.IO.Error`。测试覆盖见 [strict_h2010.hs](../tests/ok/strict_h2010.hs)、[literate.lhs](../tests/ok/literate.lhs)、[prelude_api.hs](../tests/ok/prelude_api.hs)、[hkt_monad.hs](../tests/ok/hkt_monad.hs)、[numeric_read.hs](../tests/ok/numeric_read.hs)、[stdlib_modules.hs](../tests/ok/stdlib_modules.hs)、[extensions.hs](../tests/ok/extensions.hs) 与 [hackage_compat.hs](../tests/ok/hackage_compat.hs)。
 
-- **算术、位运算与比较**：`+`、`-`、`*`、`/`、`quot`、`rem`、`negate`、`abs`、`min`、`max`、`==`、`/=`、`<`、`<=`、`>`、`>=`、`andI`、`orI`、`xorI`、`shlI`、`shrI`
-- **布尔与组合子**：`&&`、`||`、`not`、`otherwise`、`id`、`const`、`.`、`flip`、`$`、`fst`、`snd`、`Maybe`、`Either`、`Ordering`
-- **字符与字符串**：`ord`、`chr`、`isDigit`、`isUpper`、`isLower`、`isAlpha`、`isAlphaNum`、`isSpace`、`strLen`、`strAt`、`strSlice`、`strEq`、`strCmp`、`strAppend`、`showInt`、`strFromChars`、`strToChars`、`strConcat`、`strNull`
-- **尾递归列表库**：`snoc`、`reverse`、`map`、`filter`、`foldl`、`foldr`、`length`、`++`、`concat`、`concatMap`、`zip`、`zipWith`、`unzip`、`null`、`head`、`tail`、`last`、`init`、`take`、`drop`、`splitAt`、`span`、`takeWhile`、`dropWhile`、`replicate`、`sum`、`and`、`or`、`any`、`all`、`elemBy`、`lookupBy`、`enumFromTo`、`enumFromThenTo`
-- **I/O、文件、进程与区域**：`>>=`、`>>`、`return`、`mapM_`、`forM_`、`when`、`unless`、`printInt`、`readInt`、`putInt`、`putStr`、`putStrLn`、`ePutStr`、`ePutStrLn`、`putChar`、`openOut`、`hPutStr`、`hPutStrLn`、`hPutInt`、`hClose`、`fileExists`、`readFile`、`getArgs`、`getEnv`、`system`、`exitWith`、`panic`、`withRegion`、`newRef`、`readRef`、`writeRef`
+- **数值、位运算与比较**：`Num`、`Real`、`Integral`（`quot`、`rem`、`div`、`mod`、`quotRem`、`divMod`、`fromIntegral`、`even`、`odd`、`gcd`、`lcm`、`^`、`^^`）、`Fractional`（`/`、`recip`）、`RealFrac`（`properFraction`、`truncate`、`floor`、`ceiling`、`round`）、`Floating`（`pi`、`sqrt`、`exp`、`log`、`sin`、`cos`、`tan`、`asin`、`acos`、`atan`、`sinh`、`cosh`、`tanh`、`asinh`、`acosh`、`atanh`、`**`、`logBase`）、`min`、`max`、`==`、`/=`、`<`、`<=`、`>`、`>=`、`andI`、`orI`、`xorI`、`shlI`、`shrI`、`ashrI`
+- **布尔、函数组合子与 Functor/Applicative/Monad**：`&&`、`||`、`not`、`otherwise`、`id`、`const`、`.`、`flip`、`$`、`fst`、`snd`、`curry`、`uncurry`、`maybe`、`either`、`until`、`error`、`undefined`、`Maybe`、`Either`、`Ordering`、`fmap`、`<$>`、`<$`, `pure`、`liftA2`、`(<*>)`、`(*>)`、`(<*)`、`>>=`、`>>`、`return`、`fail`、`=<<`、`mapM`、`mapM_`、`forM`、`forM_`、`sequence`、`sequence_`、`when`、`unless`、`void`
+- **字符、字符串、Show 与 Read**：`Char`、`ord`、`chr`、`isDigit`、`isUpper`、`isLower`、`isAlpha`、`isAlphaNum`、`isSpace`、`strLen`、`strAt`、`strSlice`、`strEq`、`strCmp`、`strAppend`、`showInt`、`strFromChars`、`strToChars`、`strConcat`、`strNull`、`lines`、`unlines`、`words`、`unwords`、`ShowS`、`show`、`showPrec`、`showsPrec`、`shows`、`showString`、`showChar`、`showParen`、`readsPrec`、`read`、`readMaybe`、`readParen`
+- **尾递归列表库**：`snoc`、`reverse`、`map`、`filter`、`foldl`、`foldl1`、`foldr`、`foldr1`、`scanl`、`scanr`、`length`、`++`、`concat`、`concatMap`、`zip`、`zip3`、`zipWith`、`zipWith3`、`unzip`、`unzip3`、`null`、`head`、`tail`、`last`、`init`、`!!`、`take`、`drop`、`splitAt`、`span`、`break`、`takeWhile`、`dropWhile`、`replicate`、`sum`、`product`、`maximum`、`minimum`、`and`、`or`、`any`、`all`、`elem`、`notElem`、`elemBy`、`lookup`、`lookupBy`、`enumFromTo`、`enumFromThenTo`
+- **I/O、文件、进程与区域**：`print`、`printInt`、`readInt`、`printFloat`、`printDouble`、`readFloat`、`readDouble`、`putInt`、`putStr`、`putStrLn`、`ePutStr`、`ePutStrLn`、`putChar`、`openOut`、`hPutStr`、`hPutStrLn`、`hPutInt`、`hClose`、`fileExists`、`readFile`、`writeFile`、`getArgs`、`getEnv`、`system`、`exitWith`、`panic`、`withRegion`、`newRef`、`readRef`、`writeRef`
 
 `system [program, arg1, ...]` 直接运行可执行文件，并返回子进程的退出码。每个 `Str` 对应一个参数，空串、空格、引号和反斜杠均可传递。Windows 的文件路径、命令行和环境变量使用 UTF-8 与系统的 UTF-16 接口转换。文件中的字节和换行按原样读写。

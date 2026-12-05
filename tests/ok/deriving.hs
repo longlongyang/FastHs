@@ -45,6 +45,6 @@ main = withRegion 65536 $ do
   putStrLn (show (minBound == Only, fromEnum Only))
   putStrLn (show (Ranked (1 :: Int) < Ranked 2))
   putStrLn (show (Fields 1 StopComparison == Fields 2 StopComparison))
-  printInt (Legacy 4)
+  printInt (case Legacy 4 of { Legacy n -> n })
   putStrLn (show (Just (Right (Age 4)) :: Maybe (Either Int Age)))
   putStrLn (show ([9223372036854775806,9223372036854775807..9223372036854775807] :: [Int]))

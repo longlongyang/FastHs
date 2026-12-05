@@ -40,6 +40,12 @@ static int win_open(const PathChar *path, int flags) {
 }
 #define os_open_in(p)  win_open((p), _O_RDONLY)
 #define os_open_out(p) win_open((p), _O_WRONLY | _O_CREAT | _O_TRUNC)
+static int os_open_mode(const PathChar *p, int mode) {
+    if (mode == 0) return win_open(p, _O_RDONLY);
+    if (mode == 1) return win_open(p, _O_WRONLY | _O_CREAT | _O_TRUNC);
+    if (mode == 2) return win_open(p, _O_WRONLY | _O_CREAT | _O_APPEND);
+    return win_open(p, _O_RDWR | _O_CREAT);
+}
 #define os_close       _close
 #define os_seek        _lseeki64
 #define os_read(fd, p, n)  _read((fd), (p), (unsigned)((n) > INT32_MAX ? INT32_MAX : (n)))
@@ -47,18 +53,23 @@ static int win_open(const PathChar *path, int flags) {
 
 /* A PE image cannot contain the compiler's 4 GiB pool. Reserve once and
    commit only as its high-water mark grows; region reuse needs no OS call. */
-static void win_commit_pool(size_t end) {
-    static size_t committed;
-    if (end <= committed) return;
+static size_t win_committed;
+
+static void win_reserve_pool(void) {
     if (!fast_pool) {
         fast_pool = VirtualAlloc(0, FAST_POOL_SIZE, MEM_RESERVE, PAGE_NOACCESS);
         if (!fast_pool) fast_rt_panic("cannot reserve region pool");
     }
+}
+
+static void win_commit_pool(size_t end) {
+    if (end <= win_committed) return;
+    win_reserve_pool();
     size_t limit = (end + 65535u) & ~(size_t)65535u;
     if (limit > FAST_POOL_SIZE) limit = FAST_POOL_SIZE;
-    if (!VirtualAlloc(fast_pool + committed, limit - committed, MEM_COMMIT, PAGE_READWRITE))
+    if (!VirtualAlloc(fast_pool + win_committed, limit - win_committed, MEM_COMMIT, PAGE_READWRITE))
         fast_rt_panic("cannot commit region pool");
-    committed = limit;
+    win_committed = limit;
 }
 
 /* Keep borrowed FastHs strings stable, including when called outside a

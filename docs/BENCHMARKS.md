@@ -54,6 +54,18 @@ Each cell shows **FastHs / C** in milliseconds at `-O2` on the same runner, usin
 | macOS x86-64 · Core i7-8700B | 25.72 / 19.83 | 16.03 / 17.39 | 32.42 / 16.63 | 27.88 / 37.56 |
 | Linux x86-64 · Xeon 6975P-C | 5.61 / 6.17 | 4.61 / 4.94 | 17.46 / 6.24 | 8.71 / 15.18 |
 
+## Upstream Hackage library benchmarks (FastHs `-O2` vs GHC 9.12.4 `-O2`)
+
+Measured on Linux x86-64 (Intel Core i7-9750H, Ubuntu clang 18.1.3, GHC 9.12.4.20261102), compiling unmodified upstream Hackage sources (`dlist-1.0`, `filepath-1.4.2.2`, `transformers-0.6.1.1`, `parsec-3.1.18.0`) with identical benchmark drivers and verified byte-identical stdout. Fastest wall-clock time / max peak RSS across 5 runs (all FastHs executables have zero `malloc`/`free` imports):
+
+| Library | Workload | FastHs `-O2` (ms / KiB) | GHC 9.12.4 `-O2` (ms / KiB) | Speedup (GHC / FastHs) | RSS (GHC / FastHs) | Binary (FHS / GHC) |
+|---|---|---:|---:|---:|---:|---:|
+| `dlist-1.0` | 5,000 elems × 500 rounds (5M ops) | 49.3 / 1,724 | 158.1 / 9,512 | **3.20x** | **5.52x** | 38.1 KB / 1.32 MB |
+| `filepath-1.4.2.2` | 50,000 POSIX+Windows path pipelines | 358.0 / 4,204 | 1,764.0 / 9,584 | **4.93x** | **2.28x** | 89.5 KB / 1.46 MB |
+| `transformers-0.6.1.1` | 20M steps in `ReaderT+StateT+ExceptT+Identity` | 94.4 / 1,340 | 385.7 / 9,280 | **4.09x** | **6.93x** | 38.0 KB / 1.32 MB |
+| `parsec-3.1.18.0` (`String`) | 20,000 structured records (~360 KB) | 21.7 / 4,364 | 34.7 / 9,644 | **1.60x** | **2.21x** | 189.7 KB / 1.43 MB |
+| `parsec-3.1.18.0` (`ByteString`) | 20,000 structured records (~360 KB) | 22.8 / 4,500 | 45.7 / 9,500 | **2.01x** | **2.11x** | 197.9 KB / 1.43 MB |
+
 ## Reproducing the results
 
 On Linux or macOS, run these commands from the checkout. The benchmark requires Python 3.9+ and `/usr/bin/time`. GHC is an optional comparison.

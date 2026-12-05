@@ -8,11 +8,11 @@
 
 FastHs supports type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO regions (`withRegion`), and full static safety verification (MirCheck R1–R10) runs unconditionally even at `-O0`.
 
-Use `class` to declare a single-parameter type class and `instance` to implement its methods for a type. The compiler specializes only the methods reachable from `main`. [Type class example](docs/LANGUAGE.md#single-parameter-type-classes)
+Use `class` and `instance` for single- and multi-parameter type classes, functional dependencies (`| a -> b`), type equalities (`a ~ b`), higher-kinded type classes (`Semigroup`, `Monoid`, `Functor`, `Applicative`, `Alternative`, `Monad`, `MonadFail`, `MonadPlus`, `Foldable`, `Traversable` with generic `do` notation), flexible contexts/instances, Rank-2 CPS `newtype`s, built-in CPP (`-D`), and kind checking. FastHs compiles unmodified upstream Hackage packages including `dlist-1.0`, `filepath-1.4.2.2`, `transformers-0.6.1.1`, and `parsec-3.1.18.0`. [Type classes & HKT](docs/LANGUAGE.md#type-classes-higher-kinded-types--monads)
 
-`data` and `newtype` can derive structural comparisons and display with `deriving (Eq, Ord, Show)`. Enumerations can also derive `Enum` and `Bounded` for ranges such as `[Red..Blue]`. [Deriving instances](docs/LANGUAGE.md#deriving-instances)
+`data` and `newtype` can derive structural instances with `deriving (Eq, Ord, Show, Read, Enum, Bounded)`. All `newtype` declarations are uniformly nominal with zero runtime representation overhead. [Deriving instances](docs/LANGUAGE.md#deriving-instances)
 
-`Float` and `Double` support IEEE 754 single and double precision. Expressions such as `printFloat (1.25e-2 * 2)` compile to native floating-point instructions at the selected precision. [Floating point and numeric inference](docs/LANGUAGE.md#floating-point-and-numeric-inference)
+`Float` and `Double` support IEEE 754 single and double precision with `Num`, `Real`, `Fractional`, `RealFrac`, and pure IEEE-754 `Floating` (zero `libm` dependency). Standard library modules under `lib/` include `Data.Maybe`, `Data.Either`, `Data.List`, `Data.Char`, `Data.Bits`, `Data.Int`, `Data.Word`, `Data.Integer`, `Data.Ratio`, `Data.Void`, `Control.Monad`, `System.Environment`, `System.Exit`, and `System.IO`. [Floating point and numeric hierarchy](docs/LANGUAGE.md#floating-point-and-numeric-inference)
 
 ## Quick Start
 
@@ -105,8 +105,9 @@ In a separate comparison of the same 100,000-element, 40-round list program, med
 
 ## Known Limitations
 
-- Record syntax, list comprehensions, and infinite list ranges are explicitly rejected at compile time.
+- Infinite list ranges and `foreign`/`default` declarations are explicitly rejected at compile time (matching strict, finite-region semantics); `~p` patterns are accepted as strict patterns for upstream library compatibility.
 - Local `let`/`where` bindings are monomorphic (polymorphic helpers must be lifted to top level); recursive local bindings must be functions.
+- Pass `-Wall` to enable compile-time pattern exhaustiveness and redundancy warnings.
 - Fall-through calls from deeply nested pattern matches consume native stack. The Linux build and tests raise the stack limit. macOS and Windows executables reserve a 256 MiB main-thread stack.
 
 ## License & Acknowledgments

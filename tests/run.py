@@ -131,6 +131,82 @@ def audit(tmp):
           sorted(imports.difference(allowed.split())))
 
 
+def ffi_test(tmp):
+    c_src = tmp / "ffi_helper.c"
+    c_src.write_text(
+        "#include <stdint.h>\n"
+        "#include <errno.h>\n"
+        "int32_t c_counter = 100;\n"
+        "int32_t c_finalizer_sum = 0;\n"
+        "int32_t c_add(int32_t a, int32_t b) { return a + b; }\n"
+        "double c_fma(double a, double b, double c) { return a * b + c; }\n"
+        "int32_t c_sum_arr(const int32_t *p, int32_t n) {\n"
+        "  int32_t s = 0; for (int32_t i = 0; i < n; i++) s += p[i]; return s;\n"
+        "}\n"
+        "void c_finalizer(void *p) { c_finalizer_sum += *(int32_t *)p; }\n"
+        "typedef int32_t (*cb_t)(int32_t);\n"
+        "extern int32_t hs_triple(int32_t x);\n"
+        "int32_t c_call_hs_triple(int32_t x) { return hs_triple(x) + 5; }\n"
+        "int32_t c_apply_cb(cb_t f, int32_t x) { return f(x) + 1; }\n"
+        "cb_t c_get_cb(void) { return (cb_t)&c_call_hs_triple; }\n"
+        "int32_t c_fail_enoent(void) { errno = ENOENT; return -1; }\n",
+        encoding="utf-8",
+    )
+    hs_src = tmp / "FfiMain.hs"
+    hs_src.write_text(
+        "module Main where\n"
+        "import Prelude\n"
+        "import Foreign\n"
+        "import Foreign.C\n"
+        "import System.IO.Error\n"
+        'foreign import ccall "c_add" cAdd :: CInt -> CInt -> CInt\n'
+        'foreign import ccall "c_fma" cFma :: CDouble -> CDouble -> CDouble -> CDouble\n'
+        'foreign import ccall "c_sum_arr" cSumArr :: Ptr CInt -> CInt -> IO CInt\n'
+        'foreign import ccall "&c_counter" pCounter :: Ptr CInt\n'
+        'foreign import ccall "&c_finalizer_sum" pFinSum :: Ptr CInt\n'
+        'foreign import ccall "&c_finalizer" pFinalizer :: FinalizerPtr CInt\n'
+        'foreign import ccall "c_call_hs_triple" cCallHs :: CInt -> IO CInt\n'
+        'foreign import ccall "c_apply_cb" cApplyCb :: FunPtr (CInt -> CInt) -> CInt -> IO CInt\n'
+        'foreign import ccall "c_get_cb" cGetCb :: IO (FunPtr (CInt -> IO CInt))\n'
+        'foreign import ccall "dynamic" mkDyn :: FunPtr (CInt -> IO CInt) -> CInt -> IO CInt\n'
+        'foreign import ccall "c_fail_enoent" cFailEnoent :: IO CInt\n'
+        "hsTriple :: CInt -> CInt\n"
+        "hsTriple x = x * 3\n"
+        'foreign export ccall "hs_triple" hsTriple :: CInt -> CInt\n'
+        'foreign import ccall "&hs_triple" pHsTriple :: FunPtr (CInt -> CInt)\n'
+        "main :: IO ()\n"
+        "main = withRegion 8388608 $ do\n"
+        "  print (cAdd 19 23, cFma 2.5 4.0 1.25)\n"
+        "  v0 <- peek pCounter\n"
+        "  poke pCounter (v0 + 7)\n"
+        "  v1 <- peek pCounter\n"
+        "  s <- withArray ([10, 20, 30, 40] :: [CInt]) (\\p -> cSumArr p 4)\n"
+        "  r1 <- cCallHs 10\n"
+        "  r2 <- cApplyCb pHsTriple 10\n"
+        "  fp <- cGetCb\n"
+        "  r3 <- mkDyn fp 7\n"
+        "  pBox <- new (55 :: CInt)\n"
+        "  fptr <- newForeignPtr pFinalizer pBox\n"
+        "  finalizeForeignPtr fptr\n"
+        "  fs <- peek pFinSum\n"
+        "  resetErrno\n"
+        '  er <- tryIOError (throwErrnoIfMinus1 "c_fail_enoent" cFailEnoent)\n'
+        "  let dne = case er of { Left e -> isDoesNotExistError e; Right _ -> False }\n"
+        "  print (v0, v1, s, r1, r2, r3, fs, dne)\n",
+        encoding="utf-8",
+    )
+    expected = b"(42,11.25)\n(100,107,100,35,31,26,55,True)\n"
+    for opt in ("O0", "O2"):
+        exe = tmp / f"ffi_test_{opt}{EXT}"
+        try:
+            checked([FHS, "-" + opt, hs_src, c_src, "-o", exe], cwd=tmp)
+            proc = run([exe], cwd=tmp)
+            check(f"FFI C interop (-{opt})", proc.returncode == 0 and proc.stdout == expected,
+                  f"exit {proc.returncode}, stdout {proc.stdout!r}, stderr {proc.stderr!r}")
+        except (OSError, RuntimeError) as e:
+            check(f"FFI C interop (-{opt})", False, e)
+
+
 def suite(tmp):
     ENV["TMPDIR"] = str(tmp)
     child = tmp / ("process child" + EXT)
@@ -140,12 +216,14 @@ def suite(tmp):
     msg = checked([FHS, "--selftest-mircheck"])
     check("MirCheck self-test", b"mircheck selftest: 7/7 rejected as expected" in msg, msg)
     for group in ("ok", "rt"):
-        for src in sorted((TESTS / group).glob("*.hs")):
+        srcs = sorted(list((TESTS / group).glob("*.hs")) + list((TESTS / group).glob("*.lhs")))
+        for src in srcs:
             for opt in ("O0", "O2"):
                 try:
                     program(src, opt, tmp)
                 except (OSError, RuntimeError) as e:
                     check(f"{src.name} (-{opt})", False, e)
+    ffi_test(tmp)
     for src in sorted((TESTS / "err").glob("*.hs")):
         first = src.read_text(encoding="utf-8").splitlines()[0]
         flags = first[len("-- FLAGS:"):].split() if first.startswith("-- FLAGS:") else []
@@ -160,6 +238,28 @@ def suite(tmp):
     checked([FHS, source], cwd=tmp)
     binary = tmp / ("a.exe" if WIN else "a.out")
     check("default output and sibling import in a Unicode path", checked([binary]) == b"42\n")
+    # -Wall reports non-exhaustive and redundant pattern matches without blocking compilation.
+    warn_src = tmp / "warn_pat.hs"
+    warn_src.write_text(
+        "module WarnPat where\n"
+        "f :: Maybe Bool -> Int\n"
+        "f (Just True) = 1\n"
+        "f Nothing = 0\n"
+        "g :: Bool -> Int\n"
+        "g True = 1\n"
+        "g False = 0\n"
+        "g _ = 2\n"
+        "main :: IO ()\n"
+        "main = printInt (f Nothing + g True)\n",
+        encoding="utf-8",
+    )
+    wproc = run([FHS, "-Wall", "-S", warn_src, "-o", tmp / "warn_pat.ll"], cwd=tmp)
+    werr = wproc.stderr.decode(errors="replace")
+    check("-Wall pattern exhaustiveness and redundancy warnings",
+          wproc.returncode == 0
+          and "non-exhaustive pattern match in function f (missing: (Just False))" in werr
+          and "overlapping/redundant pattern in function g" in werr,
+          f"exit {wproc.returncode}, stderr {werr!r}")
     audit(tmp)
 
 

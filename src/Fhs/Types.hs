@@ -11,11 +11,33 @@ import Fhs.Syntax
 data Ty
   = TCon Str [Ty]
   | TFun Ty Ty
+  | TApp Ty Ty
   | TVar Str
   | TMeta Int
 
-tyConInt, tyConBool, tyConUnit, tyConStr, tyConRef, tyConList, tyConWorld :: Str
+mkTApp :: Ty -> Ty -> Ty
+mkTApp (TCon c as) b =
+  if strEq c "->" && length as == 1 then TFun (head as) b
+  else TCon c (as ++ [b])
+mkTApp a b = TApp a b
+
+splitTApp :: Ty -> Maybe (Ty, Ty)
+splitTApp (TApp a b)  = Just (a, b)
+splitTApp (TFun a b)  = Just (TCon "->" [a], b)
+splitTApp (TCon c as) =
+  if null as then Nothing
+  else Just (TCon c (init as), last as)
+splitTApp _           = Nothing
+
+tyHeadIsVar :: Ty -> Bool
+tyHeadIsVar (TVar _)   = True
+tyHeadIsVar (TMeta _)  = True
+tyHeadIsVar (TApp a _) = tyHeadIsVar a
+tyHeadIsVar _          = False
+
+tyConInt, tyConChar, tyConBool, tyConUnit, tyConStr, tyConRef, tyConList, tyConWorld :: Str
 tyConInt   = "Int"
+tyConChar  = "Char"
 tyConBool  = "Bool"
 tyConUnit  = "()"
 tyConStr   = "Str"
@@ -23,8 +45,9 @@ tyConRef   = "Ref"
 tyConList  = "[]"
 tyConWorld = "FastPrelude.World"
 
-tyInt, tyBool, tyUnit, tyWorld, tyStr :: Ty
+tyInt, tyChar, tyBool, tyUnit, tyWorld, tyStr :: Ty
 tyInt   = TCon tyConInt []
+tyChar  = TCon tyConChar []
 tyBool  = TCon tyConBool []
 tyUnit  = TCon tyConUnit []
 tyWorld = TCon tyConWorld []
@@ -33,6 +56,7 @@ tyStr   = TCon tyConStr []
 tyEq :: Ty -> Ty -> Bool
 tyEq (TCon c1 as1) (TCon c2 as2) = strEq c1 c2 && tyListEq as1 as2
 tyEq (TFun a1 b1)  (TFun a2 b2)  = tyEq a1 a2 && tyEq b1 b2
+tyEq (TApp a1 b1)  (TApp a2 b2)  = tyEq a1 a2 && tyEq b1 b2
 tyEq (TVar a)      (TVar b)      = strEq a b
 tyEq (TMeta a)     (TMeta b)     = a == b
 tyEq _             _             = False
@@ -46,6 +70,7 @@ showTy :: Ty -> Str
 showTy (TCon c [])   = c
 showTy (TCon c args) = strConcat ["(", c, strConcat (map (\a -> strAppend " " (showTy a)) args), ")"]
 showTy (TFun a b)    = strConcat ["(", showTy a, " -> ", showTy b, ")"]
+showTy (TApp a b)    = strConcat ["(", showTy a, " ", showTy b, ")"]
 showTy (TVar v)      = v
 showTy (TMeta n)     = strAppend "?m" (showInt n)
 
@@ -66,6 +91,7 @@ freeTyVarsTy :: Ty -> [Str]
 freeTyVarsTy t =
   let go (TCon _ ts) acc = foldl (\a x -> go x a) acc ts
       go (TFun a b)  acc = go b (go a acc)
+      go (TApp a b)  acc = go b (go a acc)
       go (TVar v)    acc = v : acc
       go (TMeta _)   acc = acc
   in nubStr (reverse (go t []))
@@ -74,6 +100,7 @@ freeMetasTy :: Ty -> [Int]
 freeMetasTy t =
   let go (TCon _ ts) acc = foldl (\a x -> go x a) acc ts
       go (TFun a b)  acc = go b (go a acc)
+      go (TApp a b)  acc = go b (go a acc)
       go (TVar _)    acc = acc
       go (TMeta n)   acc = n : acc
   in nubInt (reverse (go t []))
@@ -82,6 +109,7 @@ collectTConNames :: Ty -> [Str]
 collectTConNames t =
   let go (TCon c ts) acc = foldl (\a x -> go x a) (c : acc) ts
       go (TFun a b)  acc = go b (go a acc)
+      go (TApp a b)  acc = go b (go a acc)
       go (TVar _)    acc = acc
       go (TMeta _)   acc = acc
   in nubStr (reverse (go t []))
@@ -91,6 +119,7 @@ substTy [] t = t
 substTy s  t =
   let go (TCon c ts) = TCon c (map go ts)
       go (TFun a b)  = TFun (go a) (go b)
+      go (TApp a b)  = mkTApp (go a) (go b)
       go (TVar v)    = case lookupStr v s of { Just ty -> ty; Nothing -> TVar v }
       go (TMeta n)   = TMeta n
   in go t
@@ -99,108 +128,199 @@ substMetaTy :: IntMap Ty -> Ty -> Ty
 substMetaTy m t =
   let go (TCon c ts) = TCon c (map go ts)
       go (TFun a b)  = TFun (go a) (go b)
+      go (TApp a b)  = mkTApp (go a) (go b)
       go (TVar v)    = TVar v
       go (TMeta n)   = case imLookup n m of { Just ty -> ty; Nothing -> TMeta n }
   in go t
 
+splitForallPType :: PType -> ([Str], [PConstraint], PType)
+splitForallPType (PTForall _ vs ctx t) =
+  let (vs2, ctx2, body) = splitForallPType t
+  in (vs ++ vs2, ctx ++ ctx2, body)
+splitForallPType t = ([], [], t)
+
 -- Convert renamed surface PType -> raw Ty
 ptypeToTy :: PType -> Ty
-ptypeToTy (PTVar _ v)    = TVar v
-ptypeToTy (PTCon _ q)    = TCon (showQName q) []
-ptypeToTy (PTFun _ a b)  = TFun (ptypeToTy a) (ptypeToTy b)
-ptypeToTy (PTList _ a)   = TCon tyConList [ptypeToTy a]
-ptypeToTy (PTTuple _ []) = tyUnit
-ptypeToTy (PTTuple _ ts) = TCon (tupleConName (length ts)) (map ptypeToTy ts)
-ptypeToTy pt@(PTApp loc _ _) =
-  let peel (PTApp _ f a) acc = peel f (a : acc)
-      peel h             acc = (h, acc)
-      (hd, args) = peel pt []
-  in case hd of
-       PTVar l _ -> dieLoc l "higher-kinded type variables are not supported"
-       PTCon l q ->
-         let nm = showQName q
-             targs = map ptypeToTy args
-         in if strEq nm "->"
-            then case targs of
-                   [a, b] -> TFun a b
-                   _      -> dieLoc l "partially applied (->) type constructor is not supported"
-            else if strEq nm "()"
-            then if null targs then tyUnit
-                 else dieLoc l "unexpected arguments to unit type ()"
-            else case getTupleArity nm of
-                   Just n ->
-                     if length targs == n
-                     then TCon nm targs
-                     else dieLoc l "partially applied tuple type constructor is not supported"
-                   Nothing -> TCon nm targs
-       _ -> dieLoc loc "unsupported type application"
+ptypeToTy (PTVar _ v)      = TVar v
+ptypeToTy (PTCon _ q)      = TCon (showQName q) []
+ptypeToTy (PTFun _ a b)    = TFun (ptypeToTy a) (ptypeToTy b)
+ptypeToTy (PTList _ a)     = TCon tyConList [ptypeToTy a]
+ptypeToTy (PTTuple _ [])   = tyUnit
+ptypeToTy (PTTuple _ ts)   = TCon (tupleConName (length ts)) (map ptypeToTy ts)
+ptypeToTy (PTApp _ a b)    = mkTApp (ptypeToTy a) (ptypeToTy b)
+ptypeToTy (PTForall _ _ _ t) = ptypeToTy t
+ptypeToTy (PTWild loc)     = dieLoc loc "wildcard '_' is only allowed in type applications (@_)"
 
--- Type synonyms & newtypes expansion
--- Derived newtypes have their own instance heads. Their representation is
--- expanded after instance selection. Other newtypes retain alias semantics.
-data TypeEnv = TypeEnv (StrMap ([Str], Ty)) (StrMap ([Str], Ty)) (StrMap ([Str], Ty))
+-- Type synonyms & nominal newtype representations
+-- Every newtype is a distinct nominal type during type inference and instance
+-- selection; Spec unwraps newtypeReps to recover zero-cost runtime layouts.
+data TypeEnv = TypeEnv (StrMap ([Str], Ty)) (StrMap ([Str], Ty))
 
 emptyTypeEnv :: TypeEnv
-emptyTypeEnv = TypeEnv smEmpty smEmpty smEmpty
+emptyTypeEnv = TypeEnv smEmpty smEmpty
 
 teSyns :: TypeEnv -> StrMap ([Str], Ty)
-teSyns (TypeEnv s _ _) = s
-
-teNewtypes :: TypeEnv -> StrMap ([Str], Ty)
-teNewtypes (TypeEnv _ n _) = n
+teSyns (TypeEnv s _) = s
 
 newtypeReps :: TypeEnv -> StrMap ([Str], Ty)
-newtypeReps (TypeEnv _ _ r) = r
+newtypeReps (TypeEnv _ r) = r
 
 expandTy :: SLoc -> TypeEnv -> Ty -> Ty
 expandTy loc env ty0 =
   let go depth t =
-        if depth > 50 then dieLoc loc "recursive type synonym/newtype"
+        if depth > 50 then dieLoc loc "recursive type synonym"
         else case t of
                TFun a b -> TFun (go depth a) (go depth b)
+               TApp a b ->
+                 let a' = go depth a
+                     b' = go depth b
+                 in case mkTApp a' b' of
+                      TCon c args ->
+                        if smMember c (teSyns env) then go (depth + 1) (TCon c args)
+                        else TCon c args
+                      res -> res
                TVar v   -> TVar v
                TMeta n  -> TMeta n
                TCon c args ->
                  let args' = map (go depth) args
                  in case smLookup c (teSyns env) of
-                      Just (params, rhs) -> expandApp depth c params rhs args'
-                      Nothing ->
-                        case smLookup c (teNewtypes env) of
-                          Just (params, rhs) -> expandApp depth c params rhs args'
-                          Nothing            -> TCon c args'
-      expandApp depth c params rhs args =
-        let n = length params
-        in if length args < n
-           then dieLoc loc (strAppend "partially applied type synonym or newtype: " c)
-           else
-             let (used, extra) = splitAt n args
-                 inst = substTy (zip params used) rhs
-                 applied = applyExtra extra inst
-             in go (depth + 1) applied
-      applyExtra [] t = t
-      applyExtra extra (TCon c bs) = TCon c (bs ++ extra)
-      applyExtra _ _ = dieLoc loc "higher-kinded type application after synonym/newtype expansion is not supported"
+                      Just (params, rhs) ->
+                        let n = length params
+                        in if length args' < n
+                           then dieLoc loc (strAppend "partially applied type synonym: " c)
+                           else
+                             let (used, extra) = splitAt n args'
+                                 inst = substTy (zip params used) rhs
+                             in go (depth + 1) (foldl mkTApp inst extra)
+                      Nothing -> TCon c args'
   in go 0 ty0
 
-data Pred = IsIn Str Ty
+unwrapRepTy :: TypeEnv -> Ty -> Ty
+unwrapRepTy te ty0 =
+  let go depth t =
+        if depth > 50 then die (strAppend "recursive newtype: " (showTy t))
+        else case t of
+               TCon c args ->
+                 case smLookup c (newtypeReps te) of
+                   Just (vs, rep) ->
+                     if length args == length vs
+                     then go (depth + 1) (expandTy noLoc te (substTy (zip vs args) rep))
+                     else t
+                   Nothing -> t
+               _ -> t
+  in go 0 ty0
+
+repArrows :: TypeEnv -> Ty -> ([Ty], Ty)
+repArrows te ty =
+  case unwrapRepTy te ty of
+    TFun a b ->
+      let (as, r) = repArrows te b
+      in (a : as, r)
+    t -> ([], t)
+
+isRepFunTy :: TypeEnv -> Ty -> Bool
+isRepFunTy te ty = isFunTy (unwrapRepTy te ty)
+
+data Pred = IsIn Str [Ty]
 data Scheme = Scheme [Str] [Pred] Ty
 
 showPred :: Pred -> Str
-showPred (IsIn cls ty) = strConcat [cls, " ", showTy ty]
+showPred (IsIn cls tys) = strConcat [cls, " ", strJoin " " (map showTy tys)]
+
+predEq :: Pred -> Pred -> Bool
+predEq (IsIn c1 ts1) (IsIn c2 ts2) = strEq c1 c2 && tyListEq ts1 ts2
 
 substPred :: [(Str, Ty)] -> Pred -> Pred
-substPred sub (IsIn cls ty) = IsIn cls (substTy sub ty)
+substPred sub (IsIn cls tys) = IsIn cls (map (substTy sub) tys)
 
-contextPreds :: [Str] -> [PConstraint] -> [Pred]
-contextPreds vs = map (\(PConstraint loc cls v) ->
-  if elemStr v vs then IsIn (showQName cls) (TVar v)
-  else dieLoc loc (strAppend "ambiguous constraint variable: " v))
+freeTyVarsPred :: Pred -> [Str]
+freeTyVarsPred (IsIn _ tys) = nubStr (concatMap freeTyVarsTy tys)
+
+freeMetasPred :: Pred -> [Int]
+freeMetasPred (IsIn _ tys) = nubInt (concatMap freeMetasTy tys)
+
+contextPredsRaw :: TypeEnv -> [PConstraint] -> [Pred]
+contextPredsRaw env = map (\(PConstraint loc cls pts) ->
+  IsIn (showQName cls) (map (\pt -> expandTy loc env (ptypeToTy pt)) pts))
+
+contextPreds :: TypeEnv -> [Str] -> [PConstraint] -> [Pred]
+contextPreds env vs = map (\(PConstraint loc cls pts) ->
+  let tys = map (\pt -> expandTy loc env (ptypeToTy pt)) pts
+      fvs = nubStr (concatMap freeTyVarsTy tys)
+      checkVar v = if elemStr v vs then () else dieLoc loc (strAppend "ambiguous constraint variable: " v)
+      _ = map checkVar fvs
+  in IsIn (showQName cls) tys)
 
 ptypeToScheme :: SLoc -> TypeEnv -> [PConstraint] -> PType -> Scheme
 ptypeToScheme loc env ctx pt =
-  let ty = expandTy loc env (ptypeToTy pt)
-      vs = freeTyVarsTy ty
-  in Scheme vs (contextPreds vs ctx) ty
+  let (_, fctx, body) = splitForallPType pt
+      allCtx = ctx ++ fctx
+      ty = expandTy loc env (ptypeToTy body)
+      preds = contextPredsRaw env allCtx
+      vs = nubStr (freeTyVarsTy ty ++ concatMap freeTyVarsPred preds)
+  in Scheme vs preds ty
+
+-- =========================================================================
+-- Kinds & Kind Unification
+-- =========================================================================
+
+data Kind
+  = KStar
+  | KArr Kind Kind
+  | KMeta Int
+
+showKind :: Kind -> Str
+showKind KStar      = "*"
+showKind (KArr a b) = strConcat ["(", showKind a, " -> ", showKind b, ")"]
+showKind (KMeta n)  = strAppend "?k" (showInt n)
+
+kindEq :: Kind -> Kind -> Bool
+kindEq KStar KStar = True
+kindEq (KArr a1 b1) (KArr a2 b2) = kindEq a1 a2 && kindEq b1 b2
+kindEq (KMeta a) (KMeta b) = a == b
+kindEq _ _ = False
+
+mkKArr :: [Kind] -> Kind -> Kind
+mkKArr ks r = foldr KArr r ks
+
+applyKindSubst :: IntMap Kind -> Kind -> Kind
+applyKindSubst s (KMeta n) =
+  case imLookup n s of
+    Just k  -> applyKindSubst s k
+    Nothing -> KMeta n
+applyKindSubst s (KArr a b) = KArr (applyKindSubst s a) (applyKindSubst s b)
+applyKindSubst _ KStar      = KStar
+
+zonkKind :: IntMap Kind -> Kind -> Kind
+zonkKind s (KMeta n) =
+  case imLookup n s of
+    Just k  -> zonkKind s k
+    Nothing -> KStar
+zonkKind s (KArr a b) = KArr (zonkKind s a) (zonkKind s b)
+zonkKind _ KStar      = KStar
+
+occursKind :: Int -> Kind -> Bool
+occursKind n (KMeta m)  = n == m
+occursKind n (KArr a b) = occursKind n a || occursKind n b
+occursKind _ KStar      = False
+
+unifyKind :: Kind -> Kind -> IntMap Kind -> Either Str (IntMap Kind)
+unifyKind k1 k2 s =
+  let go KStar KStar st = Right st
+      go (KMeta a) (KMeta b) st =
+        if a == b then Right st else Right (imInsert a (KMeta b) st)
+      go (KMeta a) k st =
+        if occursKind a k then Left (strConcat ["infinite kind: ", showKind (KMeta a), " ~ ", showKind k])
+        else Right (imInsert a k st)
+      go k (KMeta b) st =
+        if occursKind b k then Left (strConcat ["infinite kind: ", showKind k, " ~ ", showKind (KMeta b)])
+        else Right (imInsert b k st)
+      go (KArr a1 b1) (KArr a2 b2) st =
+        case unifyKind a1 a2 st of
+          Left err  -> Left err
+          Right st1 -> unifyKind b1 b2 st1
+      go a b _ = Left (strConcat [showKind a, " vs ", showKind b])
+  in go (applyKindSubst s k1) (applyKindSubst s k2) s
 
 -- =========================================================================
 -- Unification
@@ -218,6 +338,7 @@ applySubst s (TMeta n) =
     Nothing -> TMeta n
 applySubst s (TCon c ts) = TCon c (map (applySubst s) ts)
 applySubst s (TFun a b)  = TFun (applySubst s a) (applySubst s b)
+applySubst s (TApp a b)  = mkTApp (applySubst s a) (applySubst s b)
 applySubst _ (TVar v)    = TVar v
 
 zonkTy :: Subst -> Ty -> Ty
@@ -227,12 +348,14 @@ zonkTy s (TMeta n) =
     Nothing -> tyUnit
 zonkTy s (TCon c ts) = TCon c (map (zonkTy s) ts)
 zonkTy s (TFun a b)  = TFun (zonkTy s a) (zonkTy s b)
+zonkTy s (TApp a b)  = mkTApp (zonkTy s a) (zonkTy s b)
 zonkTy _ (TVar v)    = TVar v
 
 occursMeta :: Int -> Ty -> Bool
 occursMeta n (TMeta m)   = n == m
 occursMeta n (TCon _ ts) = any (occursMeta n) ts
 occursMeta n (TFun a b)  = occursMeta n a || occursMeta n b
+occursMeta n (TApp a b)  = occursMeta n a || occursMeta n b
 occursMeta _ (TVar _)    = False
 
 unify :: Ty -> Ty -> Subst -> Either Str Subst
@@ -256,6 +379,20 @@ unify t1 t2 s =
         if strEq c1 c2 && length as1 == length as2
         then unifyList as1 as2 st
         else Left (strConcat [showTy (TCon c1 as1), " vs ", showTy (TCon c2 as2)])
+      go (TApp a1 b1) t2' st =
+        case splitTApp t2' of
+          Just (a2, b2) ->
+            case unify a1 a2 st of
+              Left err  -> Left err
+              Right st1 -> unify b1 b2 st1
+          Nothing -> Left (strConcat [showTy (TApp a1 b1), " vs ", showTy t2'])
+      go t1' (TApp a2 b2) st =
+        case splitTApp t1' of
+          Just (a1, b1) ->
+            case unify a1 a2 st of
+              Left err  -> Left err
+              Right st1 -> unify b1 b2 st1
+          Nothing -> Left (strConcat [showTy t1', " vs ", showTy (TApp a2 b2)])
       go a b _ = Left (strConcat [showTy a, " vs ", showTy b])
 
       unifyList []     []     st = Right st
@@ -270,36 +407,49 @@ unify t1 t2 s =
 -- Constructor / Data info
 -- =========================================================================
 
--- ConInfo name typeName tyVars tag fields allCons isNewtype
-data ConInfo = ConInfo Str Str [Str] Int [Ty] [Str] Bool
+-- ConInfo name typeName tyVars tag fields allCons isNewtype fieldNames isRecord rank2Vars dataCtx
+data ConInfo = ConInfo Str Str [Str] Int [Ty] [Str] Bool [Maybe Str] Bool [Str] [Pred]
 
 ciName :: ConInfo -> Str
-ciName (ConInfo n _ _ _ _ _ _) = n
+ciName (ConInfo n _ _ _ _ _ _ _ _ _ _) = n
 
 ciType :: ConInfo -> Str
-ciType (ConInfo _ t _ _ _ _ _) = t
+ciType (ConInfo _ t _ _ _ _ _ _ _ _ _) = t
 
 ciTyVars :: ConInfo -> [Str]
-ciTyVars (ConInfo _ _ vs _ _ _ _) = vs
+ciTyVars (ConInfo _ _ vs _ _ _ _ _ _ _ _) = vs
 
 ciTag :: ConInfo -> Int
-ciTag (ConInfo _ _ _ tag _ _ _) = tag
+ciTag (ConInfo _ _ _ tag _ _ _ _ _ _ _) = tag
 
 ciFields :: ConInfo -> [Ty]
-ciFields (ConInfo _ _ _ _ fs _ _) = fs
+ciFields (ConInfo _ _ _ _ fs _ _ _ _ _ _) = fs
 
 ciAll :: ConInfo -> [Str]
-ciAll (ConInfo _ _ _ _ _ allCs _) = allCs
+ciAll (ConInfo _ _ _ _ _ allCs _ _ _ _ _) = allCs
 
 ciNewtype :: ConInfo -> Bool
-ciNewtype (ConInfo _ _ _ _ _ _ nt) = nt
+ciNewtype (ConInfo _ _ _ _ _ _ nt _ _ _ _) = nt
+
+ciFieldNames :: ConInfo -> [Maybe Str]
+ciFieldNames (ConInfo _ _ _ _ _ _ _ fns _ _ _) = fns
+
+ciIsRecord :: ConInfo -> Bool
+ciIsRecord (ConInfo _ _ _ _ _ _ _ _ rec _ _) = rec
+
+ciRank2Vars :: ConInfo -> [Str]
+ciRank2Vars (ConInfo _ _ _ _ _ _ _ _ _ rks _) = rks
+
+ciCtx :: ConInfo -> [Pred]
+ciCtx (ConInfo _ _ _ _ _ _ _ _ _ _ ctx) = ctx
 
 constructorType :: TypeEnv -> ConInfo -> [Ty] -> Ty
-constructorType te ci ts =
-  let fields = map (substTy (zip (ciTyVars ci) ts)) (ciFields ci)
-      result = if ciNewtype ci && smMember (ciType ci) (teNewtypes te)
-               then head fields else TCon (ciType ci) ts
-  in mkTFun fields result
+constructorType _ ci ts =
+  let k = length (ciTyVars ci)
+      (dTs, rkTs) = splitAt k ts
+      sub = zip (ciTyVars ci) dTs ++ zip (ciRank2Vars ci) rkTs
+      fields = map (substTy sub) (ciFields ci)
+  in mkTFun fields (TCon (ciType ci) dTs)
 
 -- DataInfo tyVars cons loc isBoxed
 data DataInfo = DataInfo [Str] [Str] SLoc Bool
@@ -418,14 +568,24 @@ mtySize _  (MBox _)  = 8
 mtySize _  (MRef _)  = 8
 mtySize ls (MData i) = layoutSize ls i
 
+layoutHasTag :: Layout -> Bool
+layoutHasTag ly = length (lyCons ly) > 1
+
+layoutPayloadCons :: Layout -> [(Int, [MTy])]
+layoutPayloadCons ly = filter (\(_, fs) -> not (null fs)) (zipIdx (map snd (lyCons ly)))
+
+layoutIsUnion :: Layout -> Bool
+layoutIsUnion ly = length (layoutPayloadCons ly) > 1
+
 layoutSize :: [Layout] -> Int -> Int
 layoutSize ls i =
   let ly = nth ls i
-      fieldsBytes = sum (map (\(_, fs) -> sum (map (mtySize ls) fs)) (lyCons ly))
-  in 8 + fieldsBytes
+      conBytes fs = sum (map (mtySize ls) fs)
+      maxFields = foldl (\m (_, fs) -> max m (conBytes fs)) 0 (lyCons ly)
+  in (if layoutHasTag ly then 8 else 0) + maxFields
 
 -- One description drives primitive validation and LLVM instruction selection.
-data FPOp = FPBinary Str | FPCompare Str | FPNeg | FPAbs | FPFromInt | FPConvert
+data FPOp = FPBinary Str | FPCompare Str | FPNeg | FPAbs | FPSqrt | FPFromInt | FPConvert
           | FPTruncate | FPParse | FPRead | FPPrint | FPShow
 
 floatPrim :: Str -> Maybe (FPWidth, FPOp)
@@ -440,6 +600,7 @@ floatPrim p =
            else if elemStr name ["oeq", "une", "olt", "ole", "ogt", "oge"] then found (FPCompare name)
            else if strEq name "neg" then found FPNeg
            else if strEq name "abs" then found FPAbs
+           else if strEq name "sqrt" then found FPSqrt
            else if strEq name "fromInt" then found FPFromInt
            else if strEq name "convert" then found FPConvert
            else if strEq name "truncate" then found FPTruncate
@@ -459,6 +620,7 @@ floatPrimSig w op =
        FPCompare _ -> ([t, t], MBool)
        FPNeg       -> ([t], t)
        FPAbs       -> ([t], t)
+       FPSqrt      -> ([t], t)
        FPFromInt   -> ([MInt], t)
        FPConvert   -> ([MFloat (otherWidth w)], t)
        FPTruncate  -> ([t], MInt)

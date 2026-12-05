@@ -5,6 +5,12 @@
 @fast_rt_region_depth = external global i64
 declare ptr @fast_rt_list_grow(ptr, ptr, i64, i64)
 declare void @fast_rt_list_reverse(ptr, ptr, i64)
+declare void @fast_rt_list_append(ptr, ptr, ptr, i64)
+declare void @fast_rt_list_concat_n(ptr, ptr, i64, i64)
+declare void @fast_rt_list_concat(ptr, ptr, i64)
+declare void @fast_rt_list_alloc(ptr, i64, i64)
+declare void @fast_rt_str_to_chars(ptr, ptr, i64)
+declare void @fast_rt_str_from_chars(ptr, ptr)
 
 define internal %fast.list @fh_list_tail(%fast.list %xs, i64 %stride, i64 %tailOffset) alwaysinline {
   %head = extractvalue %fast.list %xs, 0
@@ -85,5 +91,124 @@ read:
 trap:
   call void @fast_rt_panic(ptr @.list_bounds)
   unreachable
+}
+
+define internal %fast.list @fh_list_reverse(%fast.list %xs, i64 %stride) alwaysinline {
+  %head = extractvalue %fast.list %xs, 0
+  %span = extractvalue %fast.list %xs, 1
+  %empty = icmp eq ptr %head, null
+  br i1 %empty, label %ret_empty, label %nonempty
+ret_empty:
+  ret %fast.list zeroinitializer
+nonempty:
+  %n = ashr i64 %span, 1
+  %is_linked = icmp eq i64 %n, 0
+  br i1 %is_linked, label %slow, label %packed
+packed:
+  %fwd = icmp sgt i64 %n, 0
+  %m1 = sub i64 %n, 1
+  %p1 = add i64 %n, 1
+  %steps = select i1 %fwd, i64 %m1, i64 %p1
+  %off = mul i64 %steps, %stride
+  %last = getelementptr i8, ptr %head, i64 %off
+  %neg2n = sub i64 0, %n
+  %rspan = shl i64 %neg2n, 1
+  %v0 = insertvalue %fast.list poison, ptr %last, 0
+  %res = insertvalue %fast.list %v0, i64 %rspan, 1
+  ret %fast.list %res
+slow:
+  %in_slot = alloca %fast.list
+  %out_slot = alloca %fast.list
+  store %fast.list %xs, ptr %in_slot
+  call void @fast_rt_list_reverse(ptr %out_slot, ptr %in_slot, i64 %stride)
+  %rv = load %fast.list, ptr %out_slot
+  ret %fast.list %rv
+}
+
+define internal %fast.list @fh_list_slice(%fast.list %xs, i64 %off, i64 %len, i64 %stride) alwaysinline {
+  %zero = icmp sle i64 %len, 0
+  br i1 %zero, label %ret_empty, label %nonempty
+ret_empty:
+  ret %fast.list zeroinitializer
+nonempty:
+  %span = extractvalue %fast.list %xs, 1
+  %n = ashr i64 %span, 1
+  %back = icmp slt i64 %n, 0
+  %neg = sub i64 0, %n
+  %count = select i1 %back, i64 %neg, i64 %n
+  %ok1 = icmp ule i64 %off, %count
+  %rem = sub i64 %count, %off
+  %ok2 = icmp ule i64 %len, %rem
+  %ok = and i1 %ok1, %ok2
+  br i1 %ok, label %do_slice, label %trap
+do_slice:
+  %head = extractvalue %fast.list %xs, 0
+  %neg_off = sub i64 0, %off
+  %idx = select i1 %back, i64 %neg_off, i64 %off
+  %boff = mul i64 %idx, %stride
+  %nhead = getelementptr i8, ptr %head, i64 %boff
+  %neg_len = sub i64 0, %len
+  %slen = select i1 %back, i64 %neg_len, i64 %len
+  %nspan = shl i64 %slen, 1
+  %v0 = insertvalue %fast.list poison, ptr %nhead, 0
+  %res = insertvalue %fast.list %v0, i64 %nspan, 1
+  ret %fast.list %res
+trap:
+  call void @fast_rt_panic(ptr @.list_bounds)
+  unreachable
+}
+
+define internal %fast.list @fh_list_append(%fast.list %a, %fast.list %b, i64 %stride) alwaysinline {
+  %ha = extractvalue %fast.list %a, 0
+  %ea = icmp eq ptr %ha, null
+  br i1 %ea, label %ret_b, label %chk_b
+ret_b:
+  ret %fast.list %b
+chk_b:
+  %hb = extractvalue %fast.list %b, 0
+  %eb = icmp eq ptr %hb, null
+  br i1 %eb, label %ret_a, label %do_app
+ret_a:
+  ret %fast.list %a
+do_app:
+  %sa = alloca %fast.list
+  %sb = alloca %fast.list
+  %so = alloca %fast.list
+  store %fast.list %a, ptr %sa
+  store %fast.list %b, ptr %sb
+  call void @fast_rt_list_append(ptr %so, ptr %sa, ptr %sb, i64 %stride)
+  %rv = load %fast.list, ptr %so
+  ret %fast.list %rv
+}
+
+define internal %fast.list @fh_list_alloc(i64 %n, i64 %stride) alwaysinline {
+  %le0 = icmp sle i64 %n, 0
+  br i1 %le0, label %ret_empty, label %chk_fast
+ret_empty:
+  ret %fast.list zeroinitializer
+chk_fast:
+  %small = icmp ule i64 %n, 1048576
+  br i1 %small, label %fast, label %slow
+fast:
+  %elems = mul i64 %n, %stride
+  %total = add i64 %elems, 24
+  %raw = call ptr @fh_alloc(i64 %total)
+  %capaddr = getelementptr inbounds %fast.array, ptr %raw, i32 0, i32 1
+  %ownaddr = getelementptr inbounds %fast.array, ptr %raw, i32 0, i32 2
+  %depth = load i64, ptr @fast_rt_region_depth
+  store i64 %n, ptr %raw
+  store i64 %n, ptr %capaddr
+  store i64 %depth, ptr %ownaddr
+  %data = getelementptr inbounds %fast.array, ptr %raw, i64 1
+  %sh = shl i64 %n, 1
+  %sp = or i64 %sh, 1
+  %v0 = insertvalue %fast.list poison, ptr %data, 0
+  %res = insertvalue %fast.list %v0, i64 %sp, 1
+  ret %fast.list %res
+slow:
+  %so = alloca %fast.list
+  call void @fast_rt_list_alloc(ptr %so, i64 %n, i64 %stride)
+  %rv = load %fast.list, ptr %so
+  ret %fast.list %rv
 }
 @.list_bounds = private constant [25 x i8] c"packed list index bounds\00"
