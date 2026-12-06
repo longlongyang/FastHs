@@ -129,9 +129,10 @@ compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore d
     mDir <- getEnv "FASTHS_DIR"
     let fastHsDir = case mDir of { Just d -> path d; Nothing -> "." }
     (mainMod, mods) <- loadProgram cppDefs (map path incs) fastHsDir target
-    let rmods = renameProgram mods
+    let libPrefix = strAppend (pathJoin fastHsDir "lib") "/"
+        rmods = renameProgram mods
         tbl   = buildTables rmods
-        cprog = inferAllGlobals tbl
+        cprog = inferAllGlobals libPrefix tbl
         mainId = qualName mainMod "main"
     if wAll then mapM_ ePutStrLn (checkPatternWarnings tbl mainMod rmods) else return ()
     if dCore then do
@@ -155,8 +156,13 @@ compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore d
     emitLLVMToFile rtDir llPath mprog
     if not onlyLL then do
       cc <- getEnv "CLANG"
-      let rtPath = pathJoin rtDir "fastrt.c"
+      let rtSrc = pathJoin rtDir "fastrt.c"
+          rtObj = pathJoin rtDir "fastrt.o"
           clang = case cc of { Just c -> c; Nothing -> "clang" }
+      useObj <- case mPool of
+                  Nothing | host /= 2 -> fileExists rtObj
+                  _                   -> return False
+      let rtPath = if useObj then rtObj else rtSrc
           poolArgs =
             case mPool of
               Just sz -> [strConcat ["-DFAST_POOL_SIZE=", showInt sz, "ULL"]]

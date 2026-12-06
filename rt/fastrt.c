@@ -28,8 +28,8 @@ extern char **environ;
 
 #define MAX_REGION_DEPTH 256
 #define MAX_FD_SLOTS     64
-#define FD_BUF_SIZE      8192
-#define IN_BUF_SIZE      4096
+#define FD_BUF_SIZE      65536
+#define IN_BUF_SIZE      8192
 #define PATH_BUF_SIZE    4096
 #define PROC_MAX_ARGS    256
 #define PROC_BUF_SIZE    65536
@@ -68,6 +68,7 @@ unsigned char *fast_rt_cur_ptr = 0;
 unsigned char *fast_rt_cur_end = 0;
 
 static FdSlot fd_slots[MAX_FD_SLOTS];
+static FdSlot *last_fd_slot = 0;
 
 static char in_buf[IN_BUF_SIZE];
 static size_t in_pos = 0;
@@ -147,9 +148,16 @@ static void write_all(int fd, const char *p, size_t n) {
 }
 
 static FdSlot *find_or_alloc_slot(int fd) {
+    if (__builtin_expect(fd >= 0 && fd <= 2 && fd_slots[fd].used && fd_slots[fd].fd == fd, 1)) {
+        return &fd_slots[fd];
+    }
+    if (__builtin_expect(last_fd_slot && last_fd_slot->used && last_fd_slot->fd == fd, 1)) {
+        return last_fd_slot;
+    }
     int free_idx = -1;
     for (int i = 0; i < MAX_FD_SLOTS; i++) {
         if (fd_slots[i].used && fd_slots[i].fd == fd) {
+            last_fd_slot = &fd_slots[i];
             return &fd_slots[i];
         }
         if (!fd_slots[i].used && free_idx < 0) {
@@ -165,6 +173,7 @@ static FdSlot *find_or_alloc_slot(int fd) {
         fd_slots[free_idx].unget_ch = -1;
         fd_slots[free_idx].eof_flag = 0;
         fd_slots[free_idx].pos = 0;
+        last_fd_slot = &fd_slots[free_idx];
         return &fd_slots[free_idx];
     }
     return 0;
@@ -228,6 +237,7 @@ void fast_rt_init(int32_t argc, char **argv) {
     fd_slots[0].used = 1; fd_slots[0].fd = 0; fd_slots[0].mode = 0; fd_slots[0].buf_mode = 1;
     fd_slots[1].used = 1; fd_slots[1].fd = 1; fd_slots[1].mode = 1; fd_slots[1].buf_mode = 1;
     fd_slots[2].used = 1; fd_slots[2].fd = 2; fd_slots[2].mode = 1; fd_slots[2].buf_mode = 0;
+    last_fd_slot = 0;
 }
 
 static void sync_region_ptrs(void) {
@@ -354,9 +364,16 @@ static void fd_write_buf(int fd, const char *p, size_t n) {
     }
 }
 
+static const char dec_pairs[201] =
+    "0001020304050607080910111213141516171819"
+    "2021222324252627282930313233343536373839"
+    "4041424344454647484950515253545556575859"
+    "6061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
 static size_t format_int(int64_t x, char *out) {
     char tmp[32];
-    size_t len = 0;
+    char *p = tmp + 32;
     int neg = 0;
     uint64_t u;
     if (x < 0) {
@@ -365,20 +382,27 @@ static size_t format_int(int64_t x, char *out) {
     } else {
         u = (uint64_t)x;
     }
-    if (u == 0) {
-        tmp[len++] = '0';
+    while (u >= 100ULL) {
+        uint64_t q = u / 100ULL;
+        uint64_t r = (u - q * 100ULL) * 2ULL;
+        u = q;
+        p -= 2;
+        p[0] = dec_pairs[r];
+        p[1] = dec_pairs[r + 1];
+    }
+    if (u >= 10ULL) {
+        uint64_t r = u * 2ULL;
+        p -= 2;
+        p[0] = dec_pairs[r];
+        p[1] = dec_pairs[r + 1];
     } else {
-        while (u > 0) {
-            tmp[len++] = (char)('0' + (u % 10ULL));
-            u /= 10ULL;
-        }
+        *--p = (char)('0' + u);
     }
     if (neg) {
-        tmp[len++] = '-';
+        *--p = '-';
     }
-    for (size_t i = 0; i < len; i++) {
-        out[i] = tmp[len - 1 - i];
-    }
+    size_t len = (size_t)((tmp + 32) - p);
+    copy_bytes(out, p, len);
     return len;
 }
 
@@ -524,6 +548,7 @@ void fast_rt_close(int64_t fd64) {
         if (fd_slots[i].used && fd_slots[i].fd == fd) {
             flush_slot(&fd_slots[i]);
             if (fd != 1 && fd != 2) {
+                if (last_fd_slot == &fd_slots[i]) last_fd_slot = 0;
                 fd_slots[i].used = 0;
                 fd_slots[i].fd = -1;
             }

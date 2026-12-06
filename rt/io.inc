@@ -2,7 +2,7 @@
    Uses ONLY existing allowlisted OS syscalls (open/read/write/close/lseek/errno), zero malloc. */
 
 static int64_t io_try_depth = 0;
-static int8_t  io_err_active = 0;
+int8_t         fast_rt_io_err_flag = 0;
 static int64_t io_err_kind = 0;
 static int64_t io_err_handle = -1;
 static char    io_err_loc[128];
@@ -286,8 +286,8 @@ void fast_rt_set_errno(int64_t e) {
 /* Structured catchable IOError state */
 void fast_rt_io_try_enter(void) { io_try_depth++; }
 void fast_rt_io_try_exit(void)  { if (io_try_depth > 0) io_try_depth--; }
-int8_t fast_rt_io_has_err(void) { return io_err_active; }
-void fast_rt_io_clear_err(void) { io_err_active = 0; }
+int8_t fast_rt_io_has_err(void) { return fast_rt_io_err_flag; }
+void fast_rt_io_clear_err(void) { fast_rt_io_err_flag = 0; }
 
 static int64_t copy_trunc(char *dst, size_t cap, const char *src, int64_t len) {
     if (len <= 0) return 0;
@@ -316,7 +316,7 @@ void fast_rt_io_raise(int64_t kind, int64_t h,
     io_err_loc_len = copy_trunc(io_err_loc, sizeof(io_err_loc), loc, lLen);
     io_err_msg_len = copy_trunc(io_err_msg, sizeof(io_err_msg), msg, mLen);
     io_err_file_len = copy_trunc(io_err_file, sizeof(io_err_file), file, fLen);
-    io_err_active = 1;
+    fast_rt_io_err_flag = 1;
 }
 
 int64_t fast_rt_io_err_kind(void)   { return io_err_kind; }

@@ -18,7 +18,10 @@ endif
 SRCS := src/Main.hs $(wildcard src/Fhs/*.hs)
 LIBS := $(wildcard lib/*.hs)
 
-all: bin/fhs
+all: bin/fhs rt/fastrt.o
+
+rt/fastrt.o: rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
+	"$(CLANG)" -O2 -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -c rt/fastrt.c -o rt/fastrt.o
 
 bin/fhs0: bootstrap/fhs.ll.gz rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 	@mkdir -p bin build
@@ -37,10 +40,10 @@ bootstrap-check: bin/fhs
 	$(SHA256) bin/fhs.ll build/fhs-stage3.ll
 	@echo "bootstrap fixpoint OK"
 
-test: bin/fhs
+test: bin/fhs rt/fastrt.o
 	ulimit -s unlimited 2>/dev/null || true; cd tests && FHS=../bin/fhs FASTHS_DIR=.. RT_C=../rt/fastrt.c sh run.sh
 
-bench: bin/fhs
+bench: bin/fhs rt/fastrt.o
 	python3 bench/run.py
 
 update-seed: bin/fhs
@@ -52,4 +55,4 @@ update-seed: bin/fhs
 	@echo "seed updated and fixpoint verified"
 
 clean:
-	rm -rf bin build bench/build
+	rm -rf bin build bench/build rt/fastrt.o

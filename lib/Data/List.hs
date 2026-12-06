@@ -101,12 +101,23 @@ module Data.List
 infix 5 \\
 
 intersperse :: a -> [a] -> [a]
-intersperse _ []     = []
-intersperse _ [x]    = [x]
-intersperse sep (x:xs) =
-  let go []     acc = reverse acc
-      go (y:ys) acc = go ys (y : sep : acc)
-  in go xs [x]
+intersperse sep xs =
+  let n = abs (primListSpan xs)
+  in if n >= 2 then
+       let buf0 = primListPoke (primListAlloc (2 * n - 1)) 0 (primPackedAt xs 0)
+           go i b =
+             if i >= n then b
+             else
+               let b1 = primListPoke b (2 * i - 1) sep
+               in go (i + 1) (primListPoke b1 (2 * i) (primPackedAt xs i))
+       in go 1 buf0
+     else case xs of
+            []     -> []
+            [x]    -> [x]
+            (x:rs) ->
+              let go []     acc = reverse acc
+                  go (y:ys) acc = go ys (y : sep : acc)
+              in go rs [x]
 
 intercalate :: [a] -> [[a]] -> [a]
 intercalate sep xss = concat (intersperse sep xss)
@@ -293,27 +304,74 @@ insertBy cmp x xs0 =
 insert :: Ord a => a -> [a] -> [a]
 insert = insertBy compare
 
-mergeBy :: (a -> a -> Ordering) -> [a] -> [a] -> [a]
-mergeBy cmp xs0 ys0 =
-  let go []     ys     acc = reverse acc ++ ys
-      go xs     []     acc = reverse acc ++ xs
-      go (x:xs) (y:ys) acc =
-        case cmp x y of
-          GT -> go (x:xs) ys (y : acc)
-          _  -> go xs (y:ys) (x : acc)
-  in go xs0 ys0 []
-
-mergePairsBy :: (a -> a -> Ordering) -> [[a]] -> [[a]]
-mergePairsBy cmp (a:b:rest) = mergeBy cmp a b : mergePairsBy cmp rest
-mergePairsBy _   xs         = xs
-
-mergeAllBy :: (a -> a -> Ordering) -> [[a]] -> [a]
-mergeAllBy _   []   = []
-mergeAllBy _   [xs] = xs
-mergeAllBy cmp xss  = mergeAllBy cmp (mergePairsBy cmp xss)
-
 sortBy :: (a -> a -> Ordering) -> [a] -> [a]
-sortBy cmp xs = mergeAllBy cmp (map (\x -> [x]) xs)
+sortBy cmp xs =
+  let toPacked ys =
+        let m = abs (primListSpan ys)
+        in if m /= 0 then
+             let b0 = primListAlloc m
+                 cp i b = if i >= m then (m, b) else cp (i + 1) (primListPoke b i (primPackedAt ys i))
+             in cp 0 b0
+           else
+             let m0 = length ys
+                 b0 = primListAlloc m0
+                 cp _ [] b = (m0, b)
+                 cp i (a:as) b = cp (i + 1) as (primListPoke b i a)
+             in cp 0 ys b0
+      (n, bufA0) = toPacked xs
+  in if n <= 1 then xs
+     else
+       let -- Stable in-place insertion sort on [lo .. hi)
+           insSortRun lo hi b0 =
+             let shift j key b =
+                   if j <= lo then primListPoke b lo key
+                   else
+                     let prev = primPackedAt b (j - 1)
+                     in case cmp prev key of
+                          GT -> shift (j - 1) key (primListPoke b j prev)
+                          _  -> primListPoke b j key
+                 go i b = if i >= hi then b else go (i + 1) (shift i (primPackedAt b i) b)
+             in go (lo + 1) b0
+           initRuns lo b =
+             if lo >= n then b
+             else
+               let hi = if lo + 16 < n then lo + 16 else n
+               in initRuns hi (insSortRun lo hi b)
+           copyTail src idx end k d =
+             if idx >= end then d
+             else copyTail src (idx + 1) end (k + 1) (primListPoke d k (primPackedAt src idx))
+           mergeRun src dst lo mid hi =
+             if mid >= hi then copyTail src lo hi lo dst
+             else case cmp (primPackedAt src (mid - 1)) (primPackedAt src mid) of
+                    GT ->
+                      let goBoth i j k a b d =
+                            case cmp a b of
+                              GT ->
+                                let d1 = primListPoke d k b
+                                    j1 = j + 1
+                                in if j1 >= hi then copyTail src (i + 1) mid (k + 2) (primListPoke d1 (k + 1) a)
+                                   else goBoth i j1 (k + 1) a (primPackedAt src j1) d1
+                              _ ->
+                                let d1 = primListPoke d k a
+                                    i1 = i + 1
+                                in if i1 >= mid then copyTail src (j + 1) hi (k + 2) (primListPoke d1 (k + 1) b)
+                                   else goBoth i1 j (k + 1) (primPackedAt src i1) b d1
+                      in goBoth lo mid lo (primPackedAt src lo) (primPackedAt src mid) dst
+                    _ -> copyTail src lo hi lo dst
+           pass w src dst =
+             let go lo d =
+                   if lo >= n then d
+                   else
+                     let mid = if lo + w < n then lo + w else n
+                         hi  = if lo + 2 * w < n then lo + 2 * w else n
+                     in go hi (mergeRun src d lo mid hi)
+             in go 0 dst
+           outer w src dst =
+             if w >= n then src
+             else outer (w * 2) (pass w src dst) src
+           bufInit = initRuns 0 bufA0
+       in if n <= 16 then bufInit
+          else outer 16 bufInit (primListAlloc n)
 
 sort :: Ord a => [a] -> [a]
 sort = sortBy compare

@@ -816,7 +816,7 @@ instance Num Int where
   fromInteger = integerToInt
 
 instance Real Int where
-  toRational x = Ratio (fromInt x) (Integer False [1])
+  toRational x = Ratio (fromInt x) (Integer False (singleLimb 1))
 
 instance Integral Int where
   quot = primQuotInt
@@ -1197,8 +1197,23 @@ data Integer = Integer Bool [Int]
 limbBase :: Int
 limbBase = 1000000000
 
+singleLimb :: Int -> [Int]
+singleLimb d = primListPoke (primListAlloc 1) 0 d
+
+trimPacked :: [Int] -> Int -> [Int]
+trimPacked buf n0 =
+  let go i =
+        if i <= 0 then []
+        else if primPackedAt buf (i - 1) == 0 then go (i - 1)
+        else if i == n0 then buf
+        else primListSlice buf 0 i
+  in go n0
+
 normLimbs :: [Int] -> [Int]
-normLimbs xs = reverse (dropWhile (== 0) (reverse xs))
+normLimbs xs =
+  let n = abs (primListSpan xs)
+  in if n /= 0 then trimPacked xs n
+     else reverse (dropWhile (== 0) (reverse xs))
 
 mkInteger :: Bool -> [Int] -> Integer
 mkInteger neg ls =
@@ -1209,22 +1224,45 @@ fromInt :: Int -> Integer
 fromInt 0 = Integer False []
 fromInt n
   | n > 0 =
-      let go 0 = []
-          go k = rem k limbBase : go (quot k limbBase)
-      in Integer False (go n)
+      if n < limbBase then Integer False (singleLimb n)
+      else
+        let q1 = quot n limbBase
+            r0 = rem n limbBase
+        in if q1 < limbBase then
+             let b = primListAlloc 2
+             in Integer False (primListPoke (primListPoke b 0 r0) 1 q1)
+           else
+             let q2 = quot q1 limbBase
+                 r1 = rem q1 limbBase
+                 b = primListAlloc 3
+             in Integer False (primListPoke (primListPoke (primListPoke b 0 r0) 1 r1) 2 q2)
   | otherwise =
-      let go 0 = []
-          go k = negate (rem k limbBase) : go (quot k limbBase)
-      in Integer True (go n)
+      let q1 = quot n limbBase
+          r0 = negate (rem n limbBase)
+      in if q1 == 0 then Integer True (singleLimb r0)
+         else
+           let q2 = quot q1 limbBase
+               r1 = negate (rem q1 limbBase)
+           in if q2 == 0 then
+                let b = primListAlloc 2
+                in Integer True (primListPoke (primListPoke b 0 r0) 1 r1)
+              else
+                let r2 = negate q2
+                    b = primListAlloc 3
+                in Integer True (primListPoke (primListPoke (primListPoke b 0 r0) 1 r1) 2 r2)
 
 integerToInt :: Integer -> Int
 integerToInt (Integer neg ls) =
-  let mag = foldr (\d acc -> acc * limbBase + d) 0 ls
+  let n = abs (primListSpan ls)
+      go i acc = if i < 0 then acc else go (i - 1) (acc * limbBase + primPackedAt ls i)
+      mag = if n /= 0 then go (n - 1) 0 else foldr (\d acc -> acc * limbBase + d) 0 ls
   in if neg then negate mag else mag
 
 integerToDouble :: Integer -> Double
 integerToDouble (Integer neg ls) =
-  let mag = foldr (\d acc -> acc * 1.0e9 + primIntToDouble d) 0.0 ls
+  let n = abs (primListSpan ls)
+      go i acc = if i < 0 then acc else go (i - 1) (acc * 1.0e9 + primIntToDouble (primPackedAt ls i))
+      mag = if n /= 0 then go (n - 1) 0.0 else foldr (\d acc -> acc * 1.0e9 + primIntToDouble d) 0.0 ls
   in if neg then negate mag else mag
 
 integerToFloat :: Integer -> Float
@@ -1232,91 +1270,165 @@ integerToFloat x = doubleToFloat (integerToDouble x)
 
 cmpNat :: [Int] -> [Int] -> Ordering
 cmpNat xs ys =
-  let lx = length xs
-      ly = length ys
+  let lx = abs (primListSpan xs)
+      ly = abs (primListSpan ys)
   in if lx /= ly then compare lx ly
      else
-       let go [] [] = EQ
-           go (a:as) (b:bs) = case compare a b of { EQ -> go as bs; o -> o }
-           go _ _ = EQ
-       in go (reverse xs) (reverse ys)
+       let go i =
+             if i < 0 then EQ
+             else
+               let a = primPackedAt xs i
+                   b = primPackedAt ys i
+               in if a < b then LT else if a > b then GT else go (i - 1)
+       in go (lx - 1)
 
 addNat :: [Int] -> [Int] -> [Int]
-addNat xs0 ys0 =
-  let go [] [] 0 acc = reverse acc
-      go [] [] c acc = reverse (c : acc)
-      go (x:xs) [] c acc =
-        let s = x + c
-        in if s >= limbBase then go xs [] 1 ((s - limbBase) : acc)
-           else go xs [] 0 (s : acc)
-      go [] (y:ys) c acc =
-        let s = y + c
-        in if s >= limbBase then go [] ys 1 ((s - limbBase) : acc)
-           else go [] ys 0 (s : acc)
-      go (x:xs) (y:ys) c acc =
-        let s = x + y + c
-        in if s >= limbBase then go xs ys 1 ((s - limbBase) : acc)
-           else go xs ys 0 (s : acc)
-  in go xs0 ys0 0 []
+addNat xs ys =
+  let nx = abs (primListSpan xs)
+      ny = abs (primListSpan ys)
+  in if nx == 0 then ys
+     else if ny == 0 then xs
+     else
+       let m = if nx >= ny then nx else ny
+           buf0 = primListAlloc (m + 1)
+           go i c b =
+             if i >= m then
+               if c /= 0 then primListPoke b m c else primListSlice b 0 m
+             else
+               let vx = if i < nx then primPackedAt xs i else 0
+                   vy = if i < ny then primPackedAt ys i else 0
+                   s  = vx + vy + c
+               in if s >= limbBase
+                  then go (i + 1) 1 (primListPoke b i (s - limbBase))
+                  else go (i + 1) 0 (primListPoke b i s)
+       in go 0 0 buf0
 
 subNat :: [Int] -> [Int] -> [Int]
-subNat xs0 ys0 =
-  let go [] _ _ acc = normLimbs (reverse acc)
-      go (x:xs) [] b acc =
-        let d = x - b
-        in if d < 0 then go xs [] 1 ((d + limbBase) : acc)
-           else go xs [] 0 (d : acc)
-      go (x:xs) (y:ys) b acc =
-        let d = x - y - b
-        in if d < 0 then go xs ys 1 ((d + limbBase) : acc)
-           else go xs ys 0 (d : acc)
-  in go xs0 ys0 0 []
+subNat xs ys =
+  let nx = abs (primListSpan xs)
+      ny = abs (primListSpan ys)
+  in if ny == 0 then xs
+     else if nx == 0 then []
+     else
+       let buf0 = primListAlloc nx
+           go i brw b =
+             if i >= nx then trimPacked b nx
+             else
+               let vx = primPackedAt xs i
+                   vy = if i < ny then primPackedAt ys i else 0
+                   d  = vx - vy - brw
+               in if d < 0
+                  then go (i + 1) 1 (primListPoke b i (d + limbBase))
+                  else go (i + 1) 0 (primListPoke b i d)
+       in go 0 0 buf0
 
 mulNatSingle :: [Int] -> Int -> [Int]
-mulNatSingle _ 0 = []
+mulNatSingle _  0 = []
 mulNatSingle xs 1 = xs
-mulNatSingle xs0 m =
-  let go [] 0 acc = reverse acc
-      go [] c acc = reverse (c : acc)
-      go (x:xs) c acc =
-        let p = x * m + c
-        in go xs (quot p limbBase) (rem p limbBase : acc)
-  in go xs0 0 []
+mulNatSingle xs m =
+  let nx = abs (primListSpan xs)
+  in if nx == 0 then []
+     else
+       let buf0 = primListAlloc (nx + 1)
+           go i c b =
+             if i >= nx then
+               if c /= 0 then primListPoke b nx c else primListSlice b 0 nx
+             else
+               let p = primPackedAt xs i * m + c
+               in go (i + 1) (quot p limbBase) (primListPoke b i (rem p limbBase))
+       in go 0 0 buf0
 
 mulNat :: [Int] -> [Int] -> [Int]
-mulNat [] _ = []
-mulNat _ [] = []
 mulNat xs ys =
-  let go [] _ acc = acc
-      go (y:rs) shift acc =
-        let prod = mulNatSingle xs y
-            shifted = if null prod then [] else replicate shift 0 ++ prod
-        in go rs (shift + 1) (addNat acc shifted)
-  in normLimbs (go ys 0 [])
+  let nx = abs (primListSpan xs)
+      ny = abs (primListSpan ys)
+  in if nx == 0 || ny == 0 then []
+     else if ny == 1 then mulNatSingle xs (primPackedAt ys 0)
+     else if nx == 1 then mulNatSingle ys (primPackedAt xs 0)
+     else
+       let ntot = nx + ny
+           zeroFill i b = if i >= ntot then b else zeroFill (i + 1) (primListPoke b i 0)
+           res0 = zeroFill 0 (primListAlloc ntot)
+           innerLoop xi i j c b =
+             if j >= ny then
+               if c == 0 then b
+               else
+                 let k = i + j
+                     s = primPackedAt b k + c
+                 in if s >= limbBase
+                    then innerLoop 0 i (j + 1) 1 (primListPoke b k (s - limbBase))
+                    else primListPoke b k s
+             else
+               let k = i + j
+                   cur = primPackedAt b k + xi * primPackedAt ys j + c
+               in innerLoop xi i (j + 1) (quot cur limbBase) (primListPoke b k (rem cur limbBase))
+           outerLoop i b =
+             if i >= nx then trimPacked b ntot
+             else
+               let xi = primPackedAt xs i
+               in if xi == 0 then outerLoop (i + 1) b
+                  else outerLoop (i + 1) (innerLoop xi i 0 0 b)
+       in outerLoop 0 res0
+
+shiftAddLimb :: [Int] -> Int -> [Int]
+shiftAddLimb rCur d =
+  let nr = abs (primListSpan rCur)
+  in if nr == 0 then (if d == 0 then [] else singleLimb d)
+     else
+       let buf0 = primListPoke (primListAlloc (nr + 1)) 0 d
+           go i b = if i >= nr then b else go (i + 1) (primListPoke b (i + 1) (primPackedAt rCur i))
+       in go 0 buf0
 
 divModNat :: [Int] -> [Int] -> ([Int], [Int])
-divModNat _ [] = panic "Integer: divide by zero"
 divModNat num den =
-  case cmpNat num den of
-    LT -> ([], num)
-    EQ -> ([1], [])
-    GT ->
-      let findDigit remCur =
-            let go lo hi =
-                  if lo >= hi then lo
+  let nd = abs (primListSpan den)
+      nn = abs (primListSpan num)
+  in if nd == 0 then panic "Integer: divide by zero"
+     else if nn == 0 then ([], [])
+     else if nd == 1 then
+       let d = primPackedAt den 0
+           qbuf = primListAlloc nn
+           go i r b =
+             if i < 0 then (trimPacked b nn, if r == 0 then [] else singleLimb r)
+             else
+               let cur = r * limbBase + primPackedAt num i
+               in go (i - 1) (rem cur d) (primListPoke b i (quot cur d))
+       in go (nn - 1) 0 qbuf
+     else case cmpNat num den of
+       LT -> ([], num)
+       EQ -> (singleLimb 1, [])
+       GT ->
+         let scale = quot limbBase (primPackedAt den (nd - 1) + 1)
+             numS  = if scale == 1 then num else mulNatSingle num scale
+             denS  = if scale == 1 then den else mulNatSingle den scale
+             nnS   = abs (primListSpan numS)
+             ndS   = abs (primListSpan denS)
+             dTop  = primPackedAt denS (ndS - 1)
+             qbuf0 = primListAlloc nnS
+             refineDown q r =
+               let prod = mulNatSingle denS q
+               in case cmpNat prod r of
+                    GT -> refineDown (q - 1) r
+                    _  -> (q, subNat r prod)
+             divStep r1 =
+               let nr = abs (primListSpan r1)
+               in if nr < ndS then (0, r1)
                   else
-                    let mid = quot (lo + hi + 1) 2
-                    in case cmpNat (mulNatSingle den mid) remCur of
-                         GT -> go lo (mid - 1)
-                         _  -> go mid hi
-            in go 0 (limbBase - 1)
-          step [] qAcc rCur = (normLimbs qAcc, normLimbs rCur)
-          step (d:ds) qAcc rCur =
-            let r1 = normLimbs (d : rCur)
-                q = findDigit r1
-                r2 = if q == 0 then r1 else subNat r1 (mulNatSingle den q)
-            in step ds (q : qAcc) r2
-      in step (reverse num) [] []
+                    let top2 =
+                          if nr > ndS then primPackedAt r1 (nr - 1) * limbBase + primPackedAt r1 (nr - 2)
+                          else primPackedAt r1 (nr - 1)
+                        qEst0 = quot top2 dTop
+                        qEst = if qEst0 >= limbBase then limbBase - 1 else qEst0
+                    in refineDown qEst r1
+             step i rCur qb =
+               if i < 0 then
+                 let rFin = if scale == 1 || null rCur then rCur else fst (divModNat rCur (singleLimb scale))
+                 in (trimPacked qb nnS, rFin)
+               else
+                 let r1 = shiftAddLimb rCur (primPackedAt numS i)
+                     (q, r2) = divStep r1
+                 in step (i - 1) r2 (primListPoke qb i q)
+         in step (nnS - 1) [] qbuf0
 
 addInteger :: Integer -> Integer -> Integer
 addInteger (Integer s1 a) (Integer s2 b) =
@@ -1330,32 +1442,46 @@ negInteger :: Integer -> Integer
 negInteger (Integer _ []) = Integer False []
 negInteger (Integer s ls) = Integer (not s) ls
 
-pad9 :: Int -> Str
-pad9 d =
-  let s = showInt d
-      pad = 9 - strLen s
-  in if pad <= 0 then s else strAppend (strFromChars (replicate pad '0')) s
+pokeLimb9 :: Str -> Int -> Int -> Str
+pokeLimb9 buf off val =
+  let go k v b =
+        if k < 0 then b
+        else go (k - 1) (quot v 10) (primStrPoke b (off + k) (chr (ord '0' + rem v 10)))
+  in go 8 val buf
 
 showInteger :: Integer -> Str
 showInteger (Integer _ []) = "0"
 showInteger (Integer neg ls) =
-  case reverse ls of
-    []     -> "0"
-    (h:ts) ->
-      let body = strConcat (showInt h : map pad9 ts)
-      in if neg then strAppend "-" body else body
+  let n = abs (primListSpan ls)
+  in if n == 0 then "0"
+     else
+       let hStr = showInt (primPackedAt ls (n - 1))
+           hl   = strLen hStr
+           sOff = if neg then 1 else 0
+           tot  = sOff + hl + (n - 1) * 9
+           b0   = primStrAlloc tot
+           b1   = if neg then primStrPoke b0 0 '-' else b0
+           b2   = primStrCopy b1 sOff hStr
+           go i pos b =
+             if i < 0 then b
+             else go (i - 1) (pos + 9) (pokeLimb9 b pos (primPackedAt ls i))
+       in go (n - 2) (sOff + hl) b2
 
 parseNatDigits :: Str -> Int -> Int -> [Int]
 parseNatDigits s start end =
-  let chunkVal a b =
-        let go i acc = if i >= b then acc else go (i + 1) (acc * 10 + (ord (strAt s i) - ord '0'))
-        in go a 0
-      go pos acc =
-        if pos <= start then normLimbs (reverse acc)
-        else
-          let lo = if pos - 9 < start then start else pos - 9
-          in go lo (chunkVal lo pos : acc)
-  in go end []
+  let len = end - start
+  in if len <= 0 then []
+     else
+       let nLimbs = quot (len + 8) 9
+           chunkVal a b =
+             let go i acc = if i >= b then acc else go (i + 1) (acc * 10 + (ord (strAt s i) - ord '0'))
+             in go a 0
+           go idx pos buf =
+             if pos <= start then trimPacked buf nLimbs
+             else
+               let lo = if pos - 9 < start then start else pos - 9
+               in go (idx + 1) lo (primListPoke buf idx (chunkVal lo pos))
+       in go 0 end (primListAlloc nLimbs)
 
 parseRadixInteger :: Int -> Str -> Int -> Int -> Integer
 parseRadixInteger base s start end =
@@ -1428,12 +1554,12 @@ instance Num Integer where
   negate = negInteger
   abs (Integer _ ls) = mkInteger False ls
   signum (Integer _ []) = Integer False []
-  signum (Integer True _) = Integer True [1]
-  signum (Integer False _) = Integer False [1]
+  signum (Integer True _) = Integer True (singleLimb 1)
+  signum (Integer False _) = Integer False (singleLimb 1)
   fromInteger x = x
 
 instance Real Integer where
-  toRational x = Ratio x (Integer False [1])
+  toRational x = Ratio x (Integer False (singleLimb 1))
 
 instance Integral Integer where
   quotRem (Integer s1 a) (Integer s2 b) =
@@ -1513,7 +1639,7 @@ parseRatioDecimal s0 =
         else 0
       netExp = expPart - fracDigits
       signedMant = if isNeg then negate mant else mant
-      r = if netExp >= 0 then reduce (signedMant * (10 ^ netExp)) (Integer False [1])
+      r = if netExp >= 0 then reduce (signedMant * (10 ^ netExp)) (Integer False (singleLimb 1))
           else reduce signedMant (10 ^ negate netExp)
   in Ratio (fromInteger (numerator r)) (fromInteger (denominator r))
 
@@ -1579,13 +1705,13 @@ encodeDoubleParts m e = scaleDoublePow2 (integerToDouble m) e
 doubleToRational :: Double -> Rational
 doubleToRational x =
   let (m, e) = decodeDoubleParts x
-  in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False [1])
+  in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False (singleLimb 1))
      else reduce m (2 ^ negate e)
 
 floatToRational :: Float -> Rational
 floatToRational x =
   let (m, e) = decodeFloatParts x
-  in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False [1])
+  in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False (singleLimb 1))
      else reduce m (2 ^ negate e)
 
 ratioToDouble :: Rational -> Double
@@ -2149,7 +2275,15 @@ lines s =
   in if n == 0 then [] else go 0 0 []
 
 unlines :: [Str] -> Str
-unlines ss = strConcat (concatMap (\s -> [s, "\n"]) ss)
+unlines [] = ""
+unlines ss =
+  let tot = foldl (\acc s -> acc + strLen s + 1) 0 ss
+      buf0 = primStrAlloc tot
+      go []     _   b = b
+      go (x:xs) off b =
+        let off1 = off + strLen x
+        in go xs (off1 + 1) (primStrPoke (primStrCopy b off x) off1 '\n')
+  in go ss 0 buf0
 
 words :: Str -> [Str]
 words s =
@@ -2158,13 +2292,34 @@ words s =
       scanWd i = if i < n && not (isSpace (strAt s i)) then scanWd (i + 1) else i
       go i acc =
         let a = skipSp i
-        in if a >= n then reverse acc
-           else let b = scanWd a in go b (strSlice s a (b - a) : acc)
+        in if a >= n then acc
+           else let b = scanWd a in go b (snoc acc (strSlice s a (b - a)))
   in go 0 []
 
 unwords :: [Str] -> Str
-unwords []     = ""
-unwords (x:xs) = strConcat (x : concatMap (\w -> [" ", w]) xs)
+unwords []  = ""
+unwords [w] = w
+unwords ws  =
+  let n = abs (primListSpan ws)
+  in if n /= 0 then
+       let tot = foldl (\acc s -> acc + strLen s) (n - 1) ws
+           buf0 = primStrAlloc tot
+           go i off b =
+             if i >= n then b
+             else
+               let w = primPackedAt ws i
+                   (b1, off1) = if i == 0 then (b, off) else (primStrPoke b off ' ', off + 1)
+               in go (i + 1) (off1 + strLen w) (primStrCopy b1 off1 w)
+       in go 0 0 buf0
+     else
+       let cnt = length ws
+           tot = foldl (\acc s -> acc + strLen s) (cnt - 1) ws
+           buf0 = primStrAlloc tot
+           go _ []     _   b = b
+           go first (w:rs) off b =
+             let (b1, off1) = if first then (b, off) else (primStrPoke b off ' ', off + 1)
+             in go False rs (off1 + strLen w) (primStrCopy b1 off1 w)
+       in go True ws 0 buf0
 
 -- =========================================================================
 -- Tail-Recursive List Operations
@@ -2219,6 +2374,19 @@ filter p xs =
        in go 0 0 buf
      else foldl (\acc x -> if p x then snoc acc x else acc) [] xs
 
+filterMap :: (a -> Bool) -> (a -> b) -> [a] -> [b]
+filterMap p f xs =
+  let n = abs (primListSpan xs)
+  in if n /= 0 then
+       let buf = primListAlloc n
+           go i j b =
+             if i == n then primListSlice b 0 j
+             else let x = primPackedAt xs i
+                  in if p x then go (i + 1) (j + 1) (primListPoke b j (f x))
+                     else go (i + 1) j b
+       in go 0 0 buf
+     else foldl (\acc x -> if p x then snoc acc (f x) else acc) [] xs
+
 listFoldl :: (b -> a -> b) -> b -> [a] -> b
 listFoldl f z xs =
   let packed ys n i acc = if i == n then acc
@@ -2229,8 +2397,30 @@ listFoldl f z xs =
   in go z xs
 
 listFoldr :: (a -> b -> b) -> b -> [a] -> b
-listFoldr _ z []     = z
-listFoldr f z (x:xs) = f x (listFoldr f z xs)
+listFoldr f z xs =
+  let n = abs (primListSpan xs)
+  in if n /= 0 then
+       let go i acc = if i < 0 then acc else go (i - 1) (f (primPackedAt xs i) acc)
+       in go (n - 1) z
+     else listFoldl (\acc x -> f x acc) z (reverse xs)
+
+foldlRangeInt :: (b -> Int -> b) -> b -> Int -> Int -> b
+foldlRangeInt f z lo hi =
+  if lo > hi then z
+  else
+    let go i acc =
+          let acc1 = f acc i
+          in if i == hi then acc1 else go (i + 1) acc1
+    in go lo z
+
+foldrRangeInt :: (Int -> b -> b) -> b -> Int -> Int -> b
+foldrRangeInt f z lo hi =
+  if lo > hi then z
+  else
+    let go i acc =
+          let acc1 = f i acc
+          in if i == lo then acc1 else go (i - 1) acc1
+    in go hi z
 
 listFoldl1 :: (a -> a -> a) -> [a] -> a
 listFoldl1 f (x:xs) = listFoldl f x xs
@@ -2239,21 +2429,44 @@ listFoldl1 _ []     = panic "foldl1: empty list"
 listFoldr1 :: (a -> a -> a) -> [a] -> a
 listFoldr1 _ []     = panic "foldr1: empty list"
 listFoldr1 f xs     =
-  case reverse xs of
-    (lastX:revInit) -> listFoldl (\acc x -> f x acc) lastX revInit
-    [] -> panic "foldr1: empty list"
+  let n = abs (primListSpan xs)
+  in if n /= 0 then
+       let go i acc = if i < 0 then acc else go (i - 1) (f (primPackedAt xs i) acc)
+       in go (n - 2) (primPackedAt xs (n - 1))
+     else
+       case reverse xs of
+         (lastX:revInit) -> listFoldl (\acc x -> f x acc) lastX revInit
+         [] -> panic "foldr1: empty list"
 
 scanl :: (b -> a -> b) -> b -> [a] -> [b]
 scanl f z xs =
-  let go _   []     acc = reverse acc
-      go cur (a:as) acc = let nxt = f cur a in go nxt as (nxt : acc)
-  in go z xs [z]
+  let n = abs (primListSpan xs)
+  in if n /= 0 then
+       let buf0 = primListPoke (primListAlloc (n + 1)) 0 z
+           go i cur b =
+             if i == n then b
+             else let nxt = f cur (primPackedAt xs i)
+                  in go (i + 1) nxt (primListPoke b (i + 1) nxt)
+       in go 0 z buf0
+     else
+       let go _   []     acc = reverse acc
+           go cur (a:as) acc = let nxt = f cur a in go nxt as (nxt : acc)
+       in go z xs [z]
 
 scanr :: (a -> b -> b) -> b -> [a] -> [b]
 scanr f z xs =
-  let go _   []     acc = acc
-      go cur (a:as) acc = let nxt = f a cur in go nxt as (nxt : acc)
-  in go z (reverse xs) [z]
+  let n = abs (primListSpan xs)
+  in if n /= 0 then
+       let buf0 = primListPoke (primListAlloc (n + 1)) n z
+           go i cur b =
+             if i < 0 then b
+             else let nxt = f (primPackedAt xs i) cur
+                  in go (i - 1) nxt (primListPoke b i nxt)
+       in go (n - 1) z buf0
+     else
+       let go _   []     acc = acc
+           go cur (a:as) acc = let nxt = f a cur in go nxt as (nxt : acc)
+       in go z (reverse xs) [z]
 
 listLength :: [a] -> Int
 listLength xs =
@@ -2269,32 +2482,53 @@ concat :: [[a]] -> [a]
 concat = _primitive "fast.listConcat"
 
 concatMap :: (a -> [b]) -> [a] -> [b]
-concatMap f xs =
-  let pushAll []     acc = acc
-      pushAll (b:bs) acc = pushAll bs (b : acc)
-      go []     acc = reverse acc
-      go (a:as) acc = go as (pushAll (f a) acc)
-  in go xs []
+concatMap f xs = concat (map f xs)
 
 zip :: [a] -> [b] -> [(a, b)]
 zip xs ys =
-  let go []     _      acc = reverse acc
-      go _      []     acc = reverse acc
-      go (a:as) (b:bs) acc = go as bs ((a, b) : acc)
-  in go xs ys []
+  let nx = abs (primListSpan xs)
+      ny = abs (primListSpan ys)
+  in if nx /= 0 && ny /= 0 then
+       let n = if nx < ny then nx else ny
+           buf = primListAlloc n
+           go i b = if i == n then b else go (i + 1) (primListPoke b i (primPackedAt xs i, primPackedAt ys i))
+       in go 0 buf
+     else
+       let go []     _      acc = reverse acc
+           go _      []     acc = reverse acc
+           go (a:as) (b:bs) acc = go as bs ((a, b) : acc)
+       in go xs ys []
 
 zipWith :: (a -> b -> c) -> [a] -> [b] -> [c]
 zipWith f xs ys =
-  let go []     _      acc = reverse acc
-      go _      []     acc = reverse acc
-      go (a:as) (b:bs) acc = go as bs (f a b : acc)
-  in go xs ys []
+  let nx = abs (primListSpan xs)
+      ny = abs (primListSpan ys)
+  in if nx /= 0 && ny /= 0 then
+       let n = if nx < ny then nx else ny
+           buf = primListAlloc n
+           go i b = if i == n then b else go (i + 1) (primListPoke b i (f (primPackedAt xs i) (primPackedAt ys i)))
+       in go 0 buf
+     else
+       let go []     _      acc = reverse acc
+           go _      []     acc = reverse acc
+           go (a:as) (b:bs) acc = go as bs (f a b : acc)
+       in go xs ys []
 
 unzip :: [(a, b)] -> ([a], [b])
 unzip ps =
-  let go []          as bs = (reverse as, reverse bs)
-      go ((a, b):xs) as bs = go xs (a : as) (b : bs)
-  in go ps [] []
+  let n = abs (primListSpan ps)
+  in if n /= 0 then
+       let ba = primListAlloc n
+           bb = primListAlloc n
+           go i a b =
+             if i == n then (a, b)
+             else let (x, y) = primPackedAt ps i
+                  in go (i + 1) (primListPoke a i x) (primListPoke b i y)
+       in go 0 ba bb
+     else
+       let go []          as bs = (reverse as, reverse bs)
+           go ((a, b):xs) as bs = go xs (a : as) (b : bs)
+       in go ps [] []
 
 zip3 :: [a] -> [b] -> [c] -> [(a, b, c)]
 zip3 xs ys zs =

@@ -6,7 +6,7 @@
 
 ## 1. 自举架构与种子文件
 
-FastHs 已实现**完全自举**。仓库中的确定性 LLVM IR 种子文件 `bootstrap/fhs.ll.gz` 由 stage2 的不动点产物经 `gzip -9 -n` 压缩生成，大小为 2.73 MiB。四个原生目标共用这一份种子。
+FastHs 已实现**完全自举**。仓库中的确定性 LLVM IR 种子文件 `bootstrap/fhs.ll.gz` 由 stage2 的不动点产物经 `gzip -9 -n` 压缩生成，大小为 1.73 MiB。四个原生目标共用这一份种子。
 
 三阶段自举流程：
 
@@ -31,10 +31,10 @@ Linux 和 macOS 使用 `make` 构建，`make bootstrap-check test` 验证不动�
 
 ## 3. 不动点
 
-Linux x86-64、Windows x64、macOS arm64 和 macOS x86-64 均将解压后的种子、`bin/fhs.ll` 和 `build/fhs-stage3.ll` 逐字节比对。三份文件各为 23,051,641 字节，SHA-256 均为
+Linux x86-64、Windows x64、macOS arm64 和 macOS x86-64 均将解压后的种子、`bin/fhs.ll` 和 `build/fhs-stage3.ll` 逐字节比对。三份文件各为 15,172,483 字节，SHA-256 均为
 
 ```text
-6e5278de2ed6c21c1bd336a0556539c16d536bdd943553747ac5734b56b3dec1
+763caffa8aabc17e387105ef8ad3d99629a69439f8832563321b3314abfd4f48
 ```
 
 ## 4. 修改源码后更新种子（`update-seed`）

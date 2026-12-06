@@ -497,12 +497,23 @@ checkPrimSigs tbl ((g, _) : r) =
     Just _  -> checkPrimSigs tbl r
     Nothing -> die (strAppend "missing type signature for primitive: " g)
 
-inferAllGlobals :: Tables -> CoreProg
-inferAllGlobals tbl0 =
+inferOneGlobal :: CoreProg -> Str -> CoreProg
+inferOneGlobal cp@(CoreProg tbl gs nextId) g =
+  if smMember g gs then cp
+  else case smLookup g (tblFcns tbl) of
+         Just entry ->
+           let (tbl1, gs1, nextId1) = inferSCC [(g, entry)] tbl gs nextId
+           in CoreProg tbl1 gs1 nextId1
+         Nothing -> cp
+
+inferAllGlobals :: Str -> Tables -> CoreProg
+inferAllGlobals libPrefix tbl0 =
   if not (checkPrimSigs tbl0 (smToList (tblPrims tbl0)))
   then CoreProg tbl0 smEmpty 1
   else
-    let fcnList = smToList (tblFcns tbl0)
+    let isLazyStdlib (g, (SLoc f _ _, _)) =
+          not (strNull libPrefix) && strStartsWith libPrefix f && smMember g (tblSigs tbl0)
+        fcnList = filter (\x -> not (isLazyStdlib x)) (smToList (tblFcns tbl0))
         n = length fcnList
         -- A signed callee already has its full scheme. Only unsigned
         -- callees tie the knot of a monomorphic inference group.
