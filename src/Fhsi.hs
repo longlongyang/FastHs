@@ -16,6 +16,10 @@ foreign import ccall "fhsi_term_is_tty" cTermIsTty :: IO CInt
 foreign import ccall "fhsi_term_readline" cTermReadline :: Ptr CChar -> CInt -> Ptr CChar -> CInt -> IO CInt
 foreign import ccall "fhsi_term_add_history" cTermAddHistory :: Ptr CChar -> CInt -> IO ()
 foreign import ccall "fhsi_term_save_history" cTermSaveHistory :: IO ()
+foreign import ccall "fhsi_term_clear_search_dirs" cTermClearSearchDirs :: IO ()
+foreign import ccall "fhsi_term_add_search_dir" cTermAddSearchDir :: Ptr CChar -> CInt -> IO ()
+foreign import ccall "fhsi_term_clear_session_syms" cTermClearSessionSyms :: IO ()
+foreign import ccall "fhsi_term_add_session_sym" cTermAddSessionSym :: Ptr CChar -> CInt -> IO ()
 
 getArg0 :: IO Str
 getArg0 = IO (\w -> if primArgCount w > 0 then primArgAt 0 w else "fhsi")
@@ -753,8 +757,38 @@ processInput st raw = do
       InExpr ->
         evalExpression st raw
 
+extractDeclSym :: Str -> Maybe Str
+extractDeclSym blk =
+  let t = trim blk
+      (w1, rest1) = splitFirstWord t
+      isSymHead c = isAlpha c || c == '_'
+      cleanWord w =
+        let n = strLen w
+            go i = if i < n && isIdentChar (strAt w i) then go (i + 1) else i
+            k = go 0
+        in if k > 0 && isSymHead (strAt w 0) then Just (strTake k w) else Nothing
+  in if strEq w1 "data" || strEq w1 "newtype" || strEq w1 "type" || strEq w1 "class" then
+       let (w2, _) = splitFirstWord rest1
+       in cleanWord w2
+     else cleanWord w1
+
+syncCompletion :: ReplState -> IO ()
+syncCompletion st =
+  when (rsUseTty st) $ do
+    cTermClearSearchDirs
+    let libDir = case rsFastHsDir st of
+                   Just d  -> pathJoin d "lib"
+                   Nothing -> "lib"
+        dirs = [libDir, "."] ++ rsIncDirs st ++ map (\(p, _) -> takeDir p) (rsLoads st)
+    mapM_ (\d -> withStrBytes d (\p n -> cTermAddSearchDir p n)) dirs
+    cTermClearSessionSyms
+    let addSym s = withStrBytes s (\p n -> cTermAddSessionSym p n)
+    mapM_ (\(_, blk) -> case extractDeclSym blk of { Just nm -> addSym nm; Nothing -> return () }) (rsLets st)
+    mapM_ (\blk -> case extractDeclSym blk of { Just nm -> addSym nm; Nothing -> return () }) (rsTopDecls st)
+
 replLoop :: ReplState -> IO ()
 replLoop st = do
+  syncCompletion st
   res <- readPromptLine (rsUseTty st) (formatPrompt st)
   case res of
     RlEof -> do

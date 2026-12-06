@@ -331,6 +331,14 @@ def fhsi_test(tmp):
             o4 = read_until(m, b"100\r\n\rfhsi> ")
             os.write(m, b":ty\tmap\r")
             o5 = read_until(m, b"map :: (a -> b) -> [a] -> [b]\r\n\rfhsi> ")
+            os.write(m, b"import Con\t")
+            o5m = read_until(m, b"\r\n\rfhsi> import Control.")
+            os.write(m, b"Ap\t\r")
+            o5m2 = read_until(m, b"\r\n\rfhsi> ")
+            os.write(m, b"let myReplFn x = x + 1\r")
+            read_until(m, b"\r\n\rfhsi> ")
+            os.write(m, b"myRe\t 41\r")
+            o5s = read_until(m, b"42\r\n\rfhsi> ")
             os.write(m, b"\x1b[A\x03")
             o6 = read_until(m, b"^C\r\n\rfhsi> ")
             os.write(m, b"\x04")
@@ -344,6 +352,10 @@ def fhsi_test(tmp):
             and b"115\r\n\rfhsi> " in o3
             and b"100\r\n\rfhsi> " in o4
             and b"map :: (a -> b) -> [a] -> [b]" in o5
+            and b"Control.Monad" in o5m
+            and b"Control.Applicative" in o5m
+            and b"import Control.Applicative" in o5m2
+            and b"42\r\n\rfhsi> " in o5s
             and b"^C\r\n\rfhsi> " in o6
         )
         m2, s2 = pty.openpty()
@@ -351,7 +363,7 @@ def fhsi_test(tmp):
         os.close(s2)
         try:
             read_until(m2, b"fhsi> ")
-            os.write(m2, b"\x1b[A\x1b[A\r")
+            os.write(m2, b"\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\r")
             o7 = read_until(m2, b"100\r\n\rfhsi> ")
             os.write(m2, b"\x04")
             p2.wait(timeout=5)
