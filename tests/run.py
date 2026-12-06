@@ -566,6 +566,292 @@ def fhsfmt_test(tmp):
           f"rt1={r_rt1.returncode} rt2={r_rt2.returncode} ast_eq={ast_orig == ast_fmt}")
 
 
+def fhsls_test(tmp):
+    import json
+    fhsls = Path(os.environ.get("FHSLS", FHS.with_name("fhsls" + EXT))).resolve()
+    if not fhsls.is_file():
+        check("fhsls language server", False, f"missing executable: {fhsls}")
+        return
+
+    ws = tmp / "lsp_proj"
+    ws.mkdir()
+    math_hs = ws / "MathUtil.hs"
+    app_hs = ws / "App.hs"
+    math_src = (
+        "module MathUtil\n"
+        "  ( Shape(..)\n"
+        "  , Area(..)\n"
+        "  , compute\n"
+        "  ) where\n"
+        "\n"
+        "-- Geometric shapes supported by MathUtil.\n"
+        "data Shape\n"
+        "  = Circle Int\n"
+        "  | Rect { rW :: Int, rH :: Int }\n"
+        "  deriving (Eq, Show)\n"
+        "\n"
+        "class Area a where\n"
+        "  area :: a -> Int\n"
+        "\n"
+        "instance Area Shape where\n"
+        "  area (Circle r) = r * r * 3\n"
+        "  area (Rect w h) = w * h\n"
+        "\n"
+        "-- Compute scaled sum using a local helper.\n"
+        "compute :: Int -> Int -> Int\n"
+        "compute 0 y = helper y\n"
+        "  where\n"
+        "    helper v = v + 1\n"
+        "compute x y = x + helper y\n"
+        "  where\n"
+        "    helper v = v * 2\n"
+    )
+    app_src = (
+        "module App where\n"
+        "\n"
+        "import qualified Data.Map as M\n"
+        "import qualified MathUtil as MU\n"
+        "\n"
+        "-- Note: compute inside a comment and \"compute\" string must not count as refs.\n"
+        "runApp :: M.Map String Int -> Int\n"
+        "runApp m =\n"
+        "  let s = \"compute\"\n"
+        "      a = MU.compute 3 4\n"
+        "      b = case M.lookup s m of\n"
+        "            Just v -> v\n"
+        "            Nothing -> 0\n"
+        "  in a + b\n"
+    )
+    math_hs.write_text(math_src, encoding="utf-8")
+    app_hs.write_text(app_src, encoding="utf-8")
+
+    env = dict(ENV, FASTHS_DIR=str(ROOT))
+    proc = subprocess.Popen(
+        [str(fhsls), "--stdio"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        cwd=ws,
+        env=env,
+    )
+    try:
+        def send(msg):
+            body = json.dumps(msg).encode("utf-8")
+            proc.stdin.write(f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body)
+            proc.stdin.flush()
+
+        def recv():
+            cl = 0
+            while True:
+                line = proc.stdout.readline()
+                if not line:
+                    return None
+                s = line.decode("ascii").strip()
+                if not s:
+                    break
+                if s.lower().startswith("content-length:"):
+                    cl = int(s.split(":", 1)[1].strip())
+            return json.loads(proc.stdout.read(cl).decode("utf-8"))
+
+        def recv_id(expected_id):
+            notifs = []
+            while True:
+                m = recv()
+                if m is None:
+                    return None, notifs
+                if "id" in m and m["id"] == expected_id:
+                    return m, notifs
+                notifs.append(m)
+
+        root_uri = ws.as_uri()
+        math_uri = math_hs.as_uri()
+        app_uri = app_hs.as_uri()
+
+        # 1. initialize + initialized
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {"rootUri": root_uri, "capabilities": {}}})
+        r_init, _ = recv_id(1)
+        caps = (r_init or {}).get("result", {}).get("capabilities", {})
+        init_ok = (
+            caps.get("documentSymbolProvider") is True
+            and caps.get("workspaceSymbolProvider") is True
+            and caps.get("definitionProvider") is True
+            and caps.get("referencesProvider") is True
+            and caps.get("hoverProvider") is True
+            and caps.get("documentFormattingProvider") is True
+            and bool(caps.get("completionProvider"))
+            and bool(caps.get("renameProvider"))
+        )
+        check("fhsls initialize and LSP 3.17 capabilities", init_ok, str(r_init))
+        send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
+
+        # 2. Hierarchical documentSymbol + strict selectionRange <= range invariant (Serena / VS Code)
+        send({"jsonrpc": "2.0", "id": 2, "method": "textDocument/documentSymbol",
+              "params": {"textDocument": {"uri": math_uri}}})
+        r_ds, _ = recv_id(2)
+        ds = (r_ds or {}).get("result", [])
+        by_name = {s["name"]: s for s in ds}
+
+        def valid_sym_tree(syms):
+            for s in syms:
+                r, sr = s["range"], s["selectionRange"]
+                rs = (r["start"]["line"], r["start"]["character"])
+                re_ = (r["end"]["line"], r["end"]["character"])
+                srs = (sr["start"]["line"], sr["start"]["character"])
+                sre = (sr["end"]["line"], sr["end"]["character"])
+                if not (rs <= srs <= sre <= re_):
+                    return False
+                if not valid_sym_tree(s.get("children", [])):
+                    return False
+            return True
+
+        shape_ch = [c["name"] for c in by_name.get("Shape", {}).get("children", [])]
+        rect_fields = [
+            f["name"]
+            for c in by_name.get("Shape", {}).get("children", []) if c["name"] == "Rect"
+            for f in c.get("children", [])
+        ]
+        comp_sym = by_name.get("compute", {})
+        comp_ch = [c["name"] for c in comp_sym.get("children", [])]
+        ds_ok = (
+            valid_sym_tree(ds)
+            and set(["Shape", "Area", "Area Shape", "compute"]).issubset(by_name.keys())
+            and shape_ch == ["Circle", "Rect"]
+            and rect_fields == ["rW", "rH"]
+            and "helper" in comp_ch
+            and comp_sym.get("range", {}).get("start", {}).get("line") == 20
+            and comp_sym.get("range", {}).get("end", {}).get("line") == 26
+        )
+        check("fhsls hierarchical documentSymbol and full-body ranges", ds_ok, str(ds))
+
+        # 3. workspace/symbol
+        send({"jsonrpc": "2.0", "id": 3, "method": "workspace/symbol", "params": {"query": "comp"}})
+        r_ws, _ = recv_id(3)
+        ws_syms = (r_ws or {}).get("result", [])
+        check("fhsls workspace/symbol search",
+              any(s["name"] == "compute" and s["containerName"] == "MathUtil" for s in ws_syms),
+              str(ws_syms))
+
+        # 4. Go-to-Definition: module import, qualified MU.compute, local where helper, stdlib M.lookup
+        send({"jsonrpc": "2.0", "id": 4, "method": "textDocument/definition",
+              "params": {"textDocument": {"uri": app_uri}, "position": {"line": 3, "character": 18}}})
+        r_def_mod, _ = recv_id(4)
+        send({"jsonrpc": "2.0", "id": 5, "method": "textDocument/definition",
+              "params": {"textDocument": {"uri": app_uri}, "position": {"line": 9, "character": 14}}})
+        r_def_q, _ = recv_id(5)
+        send({"jsonrpc": "2.0", "id": 6, "method": "textDocument/definition",
+              "params": {"textDocument": {"uri": app_uri}, "position": {"line": 10, "character": 18}}})
+        r_def_lib, _ = recv_id(6)
+        send({"jsonrpc": "2.0", "id": 7, "method": "textDocument/definition",
+              "params": {"textDocument": {"uri": math_uri}, "position": {"line": 21, "character": 16}}})
+        r_def_loc, _ = recv_id(7)
+        def_ok = (
+            bool(r_def_mod["result"]) and r_def_mod["result"][0]["uri"].endswith("/MathUtil.hs")
+            and bool(r_def_q["result"]) and r_def_q["result"][0]["uri"].endswith("/MathUtil.hs")
+            and r_def_q["result"][0]["range"]["start"]["line"] == 20
+            and bool(r_def_lib["result"]) and r_def_lib["result"][0]["uri"].endswith("/lib/Data/Map.hs")
+            and bool(r_def_loc["result"]) and r_def_loc["result"][0]["range"]["start"]["line"] == 23
+        )
+        check("fhsls definition (import, qualified, local where, built-in stdlib)", def_ok,
+              f"mod={r_def_mod} q={r_def_q} lib={r_def_lib} loc={r_def_loc}")
+
+        # 5. Cross-file references (skipping comments/strings) + includeDeclaration=False + hover
+        send({"jsonrpc": "2.0", "id": 8, "method": "textDocument/references",
+              "params": {"textDocument": {"uri": app_uri}, "position": {"line": 9, "character": 14},
+                         "context": {"includeDeclaration": True}}})
+        r_ref_all, _ = recv_id(8)
+        send({"jsonrpc": "2.0", "id": 9, "method": "textDocument/references",
+              "params": {"textDocument": {"uri": app_uri}, "position": {"line": 9, "character": 14},
+                         "context": {"includeDeclaration": False}}})
+        r_ref_no, _ = recv_id(9)
+        send({"jsonrpc": "2.0", "id": 10, "method": "textDocument/hover",
+              "params": {"textDocument": {"uri": app_uri}, "position": {"line": 9, "character": 14}}})
+        r_hov, _ = recv_id(10)
+        hov_val = ((r_hov or {}).get("result") or {}).get("contents", {}).get("value", "")
+        ref_uris = [x["uri"] for x in (r_ref_all or {}).get("result", [])]
+        ref_ok = (
+            len(ref_uris) == 5  # export list + sig + 2 eqns in MathUtil.hs + MU.compute in App.hs (NOT comment/string!)
+            and sum(1 for u in ref_uris if u.endswith("/App.hs")) == 1
+            and len((r_ref_no or {}).get("result", [])) == 4
+            and "compute :: Int -> Int -> Int" in hov_val
+            and "MathUtil" in hov_val
+            and "Compute scaled sum" in hov_val
+        )
+        check("fhsls cross-file references and markdown hover", ref_ok,
+              f"all={r_ref_all} no={r_ref_no} hov={hov_val!r}")
+
+        # 6. Completion (qualified MU. + import module) + Rename + Formatting + Live Diagnostics
+        comp_uri = (ws / "Scratch.hs").as_uri()
+        scratch_src = "module Scratch where\nimport Data.\nimport qualified MathUtil as MU\nf = MU.\n"
+        send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+              "params": {"textDocument": {"uri": comp_uri, "languageId": "fasths", "version": 1, "text": scratch_src}}})
+        send({"jsonrpc": "2.0", "id": 11, "method": "textDocument/completion",
+              "params": {"textDocument": {"uri": comp_uri}, "position": {"line": 1, "character": 12}}})
+        r_c1, _ = recv_id(11)
+        send({"jsonrpc": "2.0", "id": 12, "method": "textDocument/completion",
+              "params": {"textDocument": {"uri": comp_uri}, "position": {"line": 3, "character": 7}}})
+        r_c2, _ = recv_id(12)
+        c1_lbls = [i["label"] for i in (r_c1 or {}).get("result", {}).get("items", [])]
+        c2_lbls = [i["label"] for i in (r_c2 or {}).get("result", {}).get("items", [])]
+
+        send({"jsonrpc": "2.0", "id": 13, "method": "textDocument/rename",
+              "params": {"textDocument": {"uri": app_uri}, "position": {"line": 9, "character": 14}, "newName": "calcTotal"}})
+        r_ren, _ = recv_id(13)
+        ren_changes = ((r_ren or {}).get("result") or {}).get("changes", {})
+        app_edits = [v for k, v in ren_changes.items() if k.endswith("/App.hs")]
+        # Verify MU.compute edit starts at col 13 (after "MU."), NOT col 10!
+        ren_ok = (
+            len(ren_changes) == 2
+            and len(app_edits) == 1
+            and app_edits[0][0]["range"]["start"]["character"] == 13
+            and app_edits[0][0]["newText"] == "calcTotal"
+        )
+
+        # Formatting & diagnostics on broken -> fixed buffer
+        diag_uri = (ws / "Live.hs").as_uri()
+        send({"jsonrpc": "2.0", "method": "textDocument/didOpen",
+              "params": {"textDocument": {"uri": diag_uri, "languageId": "fasths", "version": 1,
+                                          "text": "module Live where\nx=(1+2]\n"}}})
+        send({"jsonrpc": "2.0", "id": 14, "method": "textDocument/formatting",
+              "params": {"textDocument": {"uri": diag_uri}, "options": {"tabSize": 2, "insertSpaces": True}}})
+        r_fmt, notifs1 = recv_id(14)
+        send({"jsonrpc": "2.0", "method": "textDocument/didChange",
+              "params": {"textDocument": {"uri": diag_uri, "version": 2},
+                         "contentChanges": [{"text": "module Live where\nx=(1+2)\n"}]}})
+        send({"jsonrpc": "2.0", "id": 15, "method": "textDocument/formatting",
+              "params": {"textDocument": {"uri": diag_uri}, "options": {"tabSize": 2, "insertSpaces": True}}})
+        r_fmt2, notifs2 = recv_id(15)
+        diag_err = any(
+            n.get("method") == "textDocument/publishDiagnostics" and len(n.get("params", {}).get("diagnostics", [])) > 0
+            for n in notifs1
+        )
+        diag_clr = any(
+            n.get("method") == "textDocument/publishDiagnostics" and len(n.get("params", {}).get("diagnostics", [])) == 0
+            for n in notifs2
+        )
+        fmt_edits = (r_fmt2 or {}).get("result", [])
+        fmt_ok = bool(fmt_edits) and "x = (1 + 2)\n" in fmt_edits[0].get("newText", "")
+
+        send({"jsonrpc": "2.0", "id": 16, "method": "unknown/method", "params": {}})
+        r_unk, _ = recv_id(16)
+
+        check("fhsls completion, workspace rename, formatting, and live diagnostics",
+              "Data.Map" in c1_lbls and "compute" in c2_lbls and ren_ok and diag_err and diag_clr and fmt_ok
+              and (r_unk or {}).get("error", {}).get("code") == -32601,
+              f"c1={c1_lbls[:5]} c2={c2_lbls[:5]} ren_ok={ren_ok} diag=({diag_err},{diag_clr}) fmt={fmt_edits} unk={r_unk}")
+
+        # 7. Clean shutdown & exit
+        send({"jsonrpc": "2.0", "id": 99, "method": "shutdown", "params": None})
+        r_shut, _ = recv_id(99)
+        send({"jsonrpc": "2.0", "method": "exit", "params": None})
+        rc = proc.wait(timeout=5)
+        check("fhsls clean shutdown and exit", r_shut is not None and r_shut.get("result") is None and rc == 0,
+              f"r_shut={r_shut} rc={rc}")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
 def suite(tmp):
     ENV["TMPDIR"] = str(tmp)
     child = tmp / ("process child" + EXT)
@@ -585,6 +871,7 @@ def suite(tmp):
     ffi_test(tmp)
     fhsi_test(tmp)
     fhsfmt_test(tmp)
+    fhsls_test(tmp)
     sys_net_libs_test(tmp)
     for src in sorted((TESTS / "err").glob("*.hs")):
         first = src.read_text(encoding="utf-8").splitlines()[0]

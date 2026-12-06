@@ -110,6 +110,14 @@ $env:FASTHS_DIR = $PWD.Path
 ./bin/fhsfmt - < Foo.hs   # 从 stdin 读取并输出格式化结果（适合编辑器集成）
 ```
 
+### 语言服务器（`fhsls` — VS Code & Serena）
+
+`make` 同时构建原生自举 LSP 3.17 语言服务器 `bin/fhsls`（基于内置 `Data.Aeson` 与 `Fmt.Format`，亚秒级索引全仓代码，只读请求采用每请求独立 LIFO 区域管理内存），直接支持 **VS Code 导航**与 **Serena LLM 语义索引/搜索**：
+
+- **核心能力**：层级 `documentSymbol`（完整函数体/类型体 range）、跨项目 `workspace/symbol`、`definition`（本地 `where`/跨模块/`import`/限定名 `M.foo`/内置标准库 `lib/`）、作用域感知的跨文件 `references`、`hover`（签名 + 模块来源 + 注释）、`completion`、`formatting`、`rename` 及实时诊断。
+- **VS Code 插件**：见 [editors/vscode/README.md](editors/vscode/README.md)。
+- **Serena 接入**：见 [editors/serena/README.md](editors/serena/README.md) 与 [editors/serena/fasths_language_server.py](editors/serena/fasths_language_server.py)。
+
 ## 文档导航
 
 | 文档 | 中文（权威版） | English |

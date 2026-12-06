@@ -1,0 +1,69 @@
+{
+  "name": "fasths-vscode",
+  "displayName": "FastHs Language Support (fhsls)",
+  "description": "FastHs language server integration (Go to Definition, Find References, Hover, Outline, Workspace Symbols, Completion, Format, Rename) powered by fhsls.",
+  "version": "0.2.0",
+  "publisher": "fasths",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "activationEvents": [
+    "onLanguage:fasths",
+    "onLanguage:haskell"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "fasths",
+        "aliases": [
+          "FastHs",
+          "fasths"
+        ],
+        "extensions": [
+          ".hs",
+          ".lhs"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "fasths",
+        "scopeName": "source.fasths",
+        "path": "./syntaxes/fasths.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "FastHs",
+      "properties": {
+        "fasths.serverPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the fhsls binary. Leave empty to auto-detect <workspace>/bin/fhsls or fhsls on PATH."
+        },
+        "fasths.fastHsDir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional FASTHS_DIR override for built-in stdlib navigation (lib/)."
+        },
+        "fasths.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Traces communication between VS Code and fhsls."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

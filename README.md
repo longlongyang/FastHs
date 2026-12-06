@@ -110,6 +110,14 @@ $env:FASTHS_DIR = $PWD.Path
 ./bin/fhsfmt - < Foo.hs   # Format from stdin to stdout (editor integration)
 ```
 
+### Language Server (`fhsls` — VS Code & Serena)
+
+`make` also builds the self-hosted native LSP 3.17 language server `bin/fhsls` (powered by built-in `Data.Aeson` and `Fmt.Format`, sub-second workspace indexing, per-request LIFO regions for flat memory), designed for both **VS Code code navigation** and **Serena LLM symbol indexing/search**:
+
+- **Capabilities**: hierarchical `documentSymbol` (full declaration body ranges), cross-workspace `workspace/symbol`, `definition` (local `where`, imports, qualified `M.foo`, and built-in `lib/` stdlib), scope-aware cross-file `references`, Markdown `hover`, `completion`, `formatting`, workspace `rename`, and live diagnostics.
+- **VS Code Extension**: see [editors/vscode/README.md](editors/vscode/README.md).
+- **Serena Integration**: see [editors/serena/README.md](editors/serena/README.md) and [editors/serena/fasths_language_server.py](editors/serena/fasths_language_server.py).
+
 ## Documentation Index
 
 | Document | English (Default) | 简体中文 (Authoritative) |

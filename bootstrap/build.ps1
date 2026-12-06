@@ -28,6 +28,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Building fhsi exited with $LASTEXITCODE" }
     & ./bin/fhs.exe -O2 -isrc src/Fhsfmt.hs rt/fhsfmt_fs.c -o bin/fhsfmt.exe
     if ($LASTEXITCODE -ne 0) { throw "Building fhsfmt exited with $LASTEXITCODE" }
+    & ./bin/fhs.exe -O2 -isrc src/Fhsls.hs rt/fhsls_io.c rt/fhsfmt_fs.c -o bin/fhsls.exe
+    if ($LASTEXITCODE -ne 0) { throw "Building fhsls exited with $LASTEXITCODE" }
 
     if ($Check) {
         & ./bin/fhs.exe -O1 -S "--pool=$pool" -isrc src/Main.hs -o build/fhs-stage3.ll

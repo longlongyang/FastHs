@@ -18,7 +18,7 @@ endif
 SRCS := src/Main.hs $(wildcard src/Fhs/*.hs)
 LIBS := $(wildcard lib/*.hs)
 
-all: bin/fhs rt/fastrt.o bin/fhsi bin/fhsfmt
+all: bin/fhs rt/fastrt.o bin/fhsi bin/fhsfmt bin/fhsls
 
 rt/fastrt.o: rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 	"$(CLANG)" -O2 -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -c rt/fastrt.c -o rt/fastrt.o
@@ -30,6 +30,10 @@ bin/fhsi: bin/fhs rt/fastrt.o src/Fhsi.hs src/Fhs/Util.hs rt/fhsi_term.c
 bin/fhsfmt: bin/fhs rt/fastrt.o src/Fhsfmt.hs src/Fmt/Format.hs src/Fhs/Util.hs rt/fhsfmt_fs.c
 	@mkdir -p bin
 	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs -O2 -isrc src/Fhsfmt.hs rt/fhsfmt_fs.c -o bin/fhsfmt
+
+bin/fhsls: bin/fhs rt/fastrt.o src/Fhsls.hs src/Lsp/Index.hs src/Lsp/Server.hs src/Fmt/Format.hs src/Fhs/Util.hs rt/fhsls_io.c rt/fhsfmt_fs.c
+	@mkdir -p bin
+	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs -O2 -isrc src/Fhsls.hs rt/fhsls_io.c rt/fhsfmt_fs.c -o bin/fhsls
 
 bin/fhs0: bootstrap/fhs.ll.gz rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 	@mkdir -p bin build
@@ -48,7 +52,7 @@ bootstrap-check: bin/fhs
 	$(SHA256) bin/fhs.ll build/fhs-stage3.ll
 	@echo "bootstrap fixpoint OK"
 
-test: bin/fhs rt/fastrt.o bin/fhsi bin/fhsfmt
+test: bin/fhs rt/fastrt.o bin/fhsi bin/fhsfmt bin/fhsls
 	ulimit -s unlimited 2>/dev/null || true; cd tests && FHS=../bin/fhs FASTHS_DIR=.. RT_C=../rt/fastrt.c sh run.sh
 
 fmt: bin/fhsfmt
