@@ -31,10 +31,10 @@ Linux 和 macOS 使用 `make` 构建，`make bootstrap-check test` 验证不动�
 
 ## 3. 不动点
 
-Linux x86-64、Windows x64、macOS arm64 和 macOS x86-64 均将解压后的种子、`bin/fhs.ll` 和 `build/fhs-stage3.ll` 逐字节比对。三份文件各为 15,745,338 字节，SHA-256 均为
+Linux x86-64、Windows x64、macOS arm64 和 macOS x86-64 均将解压后的种子、`bin/fhs.ll` 和 `build/fhs-stage3.ll` 逐字节比对。三份文件各为 15,795,007 字节，SHA-256 均为
 
 ```text
-5b99dc799cd2ffd31fa26063ac63dabd860d7ae57cf965c54c7ea1bd605f0ff6
+ac920b9d2c8406ad49e417c64276d0ecc4fe81635d0fd4af60fbe3f9f9d0280b
 ```
 
 ## 4. 修改源码后更新种子（`update-seed`）

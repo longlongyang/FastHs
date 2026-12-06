@@ -31,10 +31,10 @@ Every host compiles `src/Main.hs` from the checkout using the same relative path
 
 ## 3. Verified fixpoint
 
-Linux x86-64, Windows x64, macOS arm64 and macOS x86-64 compare the decompressed seed, `bin/fhs.ll` and `build/fhs-stage3.ll` byte for byte. Each file is 15,745,338 bytes and has SHA-256
+Linux x86-64, Windows x64, macOS arm64 and macOS x86-64 compare the decompressed seed, `bin/fhs.ll` and `build/fhs-stage3.ll` byte for byte. Each file is 15,795,007 bytes and has SHA-256
 
 ```text
-5b99dc799cd2ffd31fa26063ac63dabd860d7ae57cf965c54c7ea1bd605f0ff6
+ac920b9d2c8406ad49e417c64276d0ecc4fe81635d0fd4af60fbe3f9f9d0280b
 ```
 
 ## 4. Updating the Seed (`update-seed`)

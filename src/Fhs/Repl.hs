@@ -29,19 +29,66 @@ prettyVarName idx =
   in if q == 0 then strFromChars [base]
      else strAppend (strFromChars [base]) (showInt q)
 
-buildVarRename :: [Str] -> [(Str, Str)]
-buildVarRename tvs =
+pickPrefName :: Str -> [Str] -> Str
+pickPrefName base used =
+  if not (elemStr base used) then base
+  else
+    let go k =
+          let cand = strAppend base (showInt k)
+          in if elemStr cand used then go (k + 1) else cand
+    in go 1
+
+isHktHeadInTy :: Str -> Ty -> Bool
+isHktHeadInTy v (TApp (TVar u) _) = strEq u v
+isHktHeadInTy v (TApp a b)        = isHktHeadInTy v a || isHktHeadInTy v b
+isHktHeadInTy v (TFun a b)        = isHktHeadInTy v a || isHktHeadInTy v b
+isHktHeadInTy v (TCon _ ts)       = any (isHktHeadInTy v) ts
+isHktHeadInTy _ _                 = False
+
+preferredVarPrefix :: [Pred] -> Ty -> Str -> Maybe Str
+preferredVarPrefix ctx ty v =
+  let clsBase c = qnameBase (splitCanonQName c)
+      classesFor =
+        concatMap (\(IsIn c ts) ->
+                     if any (\t -> case t of { TVar u -> strEq u v; _ -> False }) ts
+                     then [clsBase c] else []) ctx
+      hasAny cs = any (\c -> elemStr c classesFor) cs
+  in if hasAny ["Monad", "MonadFail", "MonadPlus", "MonadFix", "MonadIO", "MonadZip",
+                "MonadState", "MonadReader", "MonadError", "MonadCont"] then Just "m"
+     else if hasAny ["Traversable", "Foldable"] then Just "t"
+     else if hasAny ["Functor", "Applicative", "Alternative", "Contravariant"] then Just "f"
+     else if hasAny ["Bifunctor", "Bifoldable", "Bitraversable"] then Just "p"
+     else if isHktHeadInTy v ty || any (\(IsIn _ ts) -> any (isHktHeadInTy v) ts) ctx then Just "f"
+     else Nothing
+
+buildVarRenameFor :: [Pred] -> Ty -> [Str] -> [(Str, Str)]
+buildVarRenameFor ctx ty tvs =
   let used0 = filter (\v -> not (strStartsWith "$" v || strStartsWith "_" v)) tvs
+      -- Assign preferred role-based names (m, f, t, p) first so generic a/b/c never steal them.
+      assignPref [] used acc = (used, acc)
+      assignPref (v:vs) used acc =
+        if strStartsWith "$" v || strStartsWith "_" v then
+          case preferredVarPrefix ctx ty v of
+            Just pfx ->
+              let nm = pickPrefName pfx used
+              in assignPref vs (nm : used) ((v, nm) : acc)
+            Nothing -> assignPref vs used acc
+        else assignPref vs used ((v, v) : acc)
+      (used1, prefMap) = assignPref tvs used0 []
       nextFree i used =
         let cand = prettyVarName i
         in if elemStr cand used then nextFree (i + 1) used else (cand, i + 1)
-      go [] _ _ acc = reverse acc
-      go (v:vs) i used acc =
-        if strStartsWith "$" v || strStartsWith "_" v then
-          let (nm, i1) = nextFree i used
-          in go vs i1 (nm : used) ((v, nm) : acc)
-        else go vs i used ((v, v) : acc)
-  in go tvs 0 used0 []
+      assignRest [] _ _ acc = reverse acc
+      assignRest (v:vs) i used acc =
+        case lookupStr v prefMap of
+          Just nm -> assignRest vs i used ((v, nm) : acc)
+          Nothing ->
+            let (nm, i1) = nextFree i used
+            in assignRest vs i1 (nm : used) ((v, nm) : acc)
+  in assignRest tvs 0 used1 []
+
+buildVarRename :: [Str] -> [(Str, Str)]
+buildVarRename tvs = buildVarRenameFor [] tyUnit tvs
 
 renameVarWith :: [(Str, Str)] -> Str -> Str
 renameVarWith mp v =
@@ -91,8 +138,8 @@ prettyPredWith vm (IsIn cls tys) =
 
 prettyScheme :: Scheme -> Str
 prettyScheme (Scheme tvs ctx ty) =
-  let allVs = nubStr (tvs ++ freeTyVarsTy ty ++ concatMap freeTyVarsPred ctx)
-      vm = buildVarRename allVs
+  let allVs = nubStr (freeTyVarsTy ty ++ tvs ++ concatMap freeTyVarsPred ctx)
+      vm = buildVarRenameFor ctx ty allVs
       body = prettyTyPrec vm 0 ty
   in case ctx of
        []  -> body

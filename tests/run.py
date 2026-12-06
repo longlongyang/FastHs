@@ -245,6 +245,9 @@ def fhsi_test(tmp):
         "(+ 1)\n"
         "(f 1, x)\n"
         ":t map\n"
+        ":t (>>=)\n"
+        ":t fmap\n"
+        ":t foldr\n"
         ":k Either Int\n"
         ":k Monad\n"
         ":i (+)\n"
@@ -270,6 +273,9 @@ def fhsi_test(tmp):
         "repl_io_ok",
         "99",
         "map :: (a -> b) -> [a] -> [b]",
+        "(>>=) :: Monad m => m a -> (a -> m b) -> m b",
+        "fmap :: Functor f => (a -> b) -> f a -> f b",
+        "foldr :: Foldable t => (a -> b -> b) -> b -> t a -> b",
         "Either Int :: * -> *",
         "Monad :: (* -> *) -> Constraint",
         "infixl 6 +",
