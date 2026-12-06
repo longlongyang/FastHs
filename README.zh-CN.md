@@ -99,6 +99,17 @@ $env:FASTHS_DIR = $PWD.Path
 ./bin/fhsi -e "sum [1..100 :: Int]"
 ```
 
+### 内置代码格式化工具（`fhsfmt`）
+
+`make` 同时构建原生自举格式化工具 `bin/fhsfmt`（类似 `cargo fmt`），零 `malloc`、零 GC、完整保留注释与布局语义，支持一键格式化整个项目、CI 检查（`--check`）、差异预览（`--diff`）、标准输入管道（`-`）及 `.fhsfmtignore`：
+
+```sh
+./bin/fhsfmt              # 一键递归格式化当前项目下所有 .hs 文件（也可执行 make fmt）
+./bin/fhsfmt --check      # CI 格式检查，若有未格式化文件则返回非零（make fmt-check）
+./bin/fhsfmt --diff src/  # 预览变更 diff，不修改文件
+./bin/fhsfmt - < Foo.hs   # 从 stdin 读取并输出格式化结果（适合编辑器集成）
+```
+
 ## 文档导航
 
 | 文档 | 中文（权威版） | English |

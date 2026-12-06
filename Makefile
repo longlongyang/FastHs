@@ -1,4 +1,4 @@
-.PHONY: all bootstrap-check test bench update-seed clean
+.PHONY: all bootstrap-check test bench fmt fmt-check update-seed clean
 
 POOL       ?= 4294967296
 CLANG      ?= clang
@@ -18,7 +18,7 @@ endif
 SRCS := src/Main.hs $(wildcard src/Fhs/*.hs)
 LIBS := $(wildcard lib/*.hs)
 
-all: bin/fhs rt/fastrt.o bin/fhsi
+all: bin/fhs rt/fastrt.o bin/fhsi bin/fhsfmt
 
 rt/fastrt.o: rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 	"$(CLANG)" -O2 -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -c rt/fastrt.c -o rt/fastrt.o
@@ -26,6 +26,10 @@ rt/fastrt.o: rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 bin/fhsi: bin/fhs rt/fastrt.o src/Fhsi.hs src/Fhs/Util.hs rt/fhsi_term.c
 	@mkdir -p bin
 	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs -O2 -isrc src/Fhsi.hs rt/fhsi_term.c -o bin/fhsi
+
+bin/fhsfmt: bin/fhs rt/fastrt.o src/Fhsfmt.hs src/Fmt/Format.hs src/Fhs/Util.hs rt/fhsfmt_fs.c
+	@mkdir -p bin
+	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs -O2 -isrc src/Fhsfmt.hs rt/fhsfmt_fs.c -o bin/fhsfmt
 
 bin/fhs0: bootstrap/fhs.ll.gz rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 	@mkdir -p bin build
@@ -44,8 +48,14 @@ bootstrap-check: bin/fhs
 	$(SHA256) bin/fhs.ll build/fhs-stage3.ll
 	@echo "bootstrap fixpoint OK"
 
-test: bin/fhs rt/fastrt.o bin/fhsi
+test: bin/fhs rt/fastrt.o bin/fhsi bin/fhsfmt
 	ulimit -s unlimited 2>/dev/null || true; cd tests && FHS=../bin/fhs FASTHS_DIR=.. RT_C=../rt/fastrt.c sh run.sh
+
+fmt: bin/fhsfmt
+	./bin/fhsfmt
+
+fmt-check: bin/fhsfmt
+	./bin/fhsfmt --check
 
 bench: bin/fhs rt/fastrt.o
 	python3 bench/run.py

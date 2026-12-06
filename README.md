@@ -99,6 +99,17 @@ $env:FASTHS_DIR = $PWD.Path
 ./bin/fhsi -e "sum [1..100 :: Int]"
 ```
 
+### Built-in Code Formatter (`fhsfmt`)
+
+`make` also builds the self-hosted native code formatter `bin/fhsfmt` (like `cargo fmt`), preserving all comments, pragmas, CPP directives, and Haskell layout semantics with one-command project formatting, CI checks (`--check`), diffs (`--diff`), stdin piping (`-`), and `.fhsfmtignore`:
+
+```sh
+./bin/fhsfmt              # Recursively format all .hs files in the project (or `make fmt`)
+./bin/fhsfmt --check      # CI check mode; exits non-zero if any file differs (`make fmt-check`)
+./bin/fhsfmt --diff src/  # Preview line diffs without writing files
+./bin/fhsfmt - < Foo.hs   # Format from stdin to stdout (editor integration)
+```
+
 ## Documentation Index
 
 | Document | English (Default) | 简体中文 (Authoritative) |

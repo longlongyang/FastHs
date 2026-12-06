@@ -444,6 +444,128 @@ def sys_net_libs_test(tmp):
         check("built-in Crypto.Random, System.Time & live TCP Network.HTTP JSON", False, e)
 
 
+def fhsfmt_test(tmp):
+    fhsfmt = Path(os.environ.get("FHSFMT", FHS.with_name("fhsfmt" + EXT))).resolve()
+    if not fhsfmt.is_file():
+        check("fhsfmt built-in formatter", False, f"missing executable: {fhsfmt}")
+        return
+    # 1. Stdin formatting of messy Haskell (imports, spacing, operators, comments, CPP, data reflow)
+    messy = (
+        "{-# LANGUAGE CPP #-}\n"
+        "module   FmtDemo(main,Tree(..),compute)where\n"
+        "import   Data.List\n"
+        "import qualified  Data.Map  as   M\n"
+        "import   Control.Monad\n"
+        "\n\n\n"
+        "-- Top-level comment {- nested {- block -} -}\n"
+        "data   Tree  a=Leaf !a|Branch (Tree a) (Tree a)|EmptyTreeNode deriving(Eq,Show)\n"
+        "data Rec=Rec{rVal::Int,rTag::String} deriving(Eq,Show)\n"
+        "compute::Int->Int->Int\n"
+        "compute x y=let a=x+1\n"
+        "                b=y*2-1\n"
+        "            in if a>b then a+b else b-a\n"
+        "helper::[Int]->Int\n"
+        "helper xs@(h:_) = sum (map (+1) (filter (>0) [1..h])) + (10 `div` 2) + (-1)\n"
+        "helper [] = 0\n"
+        "main::IO ()\n"
+        "main=withRegion (1024*1024) $ do\n"
+        "    let r=Rec{rVal=0x10,rTag=\"ok\\n\"}\n"
+        "        m=M.fromList [(1,compute 5 3),(2,helper [3,4])]\n"
+        "    print (rVal r,M.lookup 1 m,M.lookup 2 m,id @Int 7)\n"
+    ).encode("utf-8")
+    p1 = run([fhsfmt, "-"], cwd=tmp, data=messy)
+    out1 = p1.stdout.decode("utf-8", errors="replace")
+    p2 = run([fhsfmt, "-"], cwd=tmp, data=p1.stdout)
+    out2 = p2.stdout.decode("utf-8", errors="replace")
+    fmt_ok = (
+        p1.returncode == 0
+        and p2.returncode == 0
+        and out1 == out2
+        and "module FmtDemo (main, Tree(..), compute) where\n\nimport Control.Monad\nimport Data.List\nimport qualified Data.Map as M\n" in out1
+        and "data Tree a\n  = Leaf !a\n  | Branch (Tree a) (Tree a)\n  | EmptyTreeNode\n  deriving (Eq, Show)\n" in out1
+        and "compute x y = let a = x + 1\n                  b = y * 2 - 1\n              in if a > b then a + b else b - a\n" in out1
+        and "helper xs@(h : _) = sum (map (+ 1) (filter (> 0) [1..h])) + (10 `div` 2) + (-1)\n" in out1
+        and "main = withRegion (1024 * 1024) $ do\n  let r = Rec { rVal = 0x10, rTag = \"ok\\n\" }\n" in out1
+        and "id @Int 7" in out1
+        and "\n\n\n" not in out1
+    )
+    check("fhsfmt stdin formatting and idempotence", fmt_ok, f"rc={p1.returncode}\n{out1}")
+    # Verify formatted code compiles and produces expected runtime output
+    fmt_hs = tmp / "FmtDemo.hs"
+    fmt_hs.write_text(out1, encoding="utf-8")
+    fmt_exe = tmp / ("fmt_demo" + EXT)
+    try:
+        checked([FHS, "-O2", fmt_hs, "-o", fmt_exe], cwd=tmp)
+        r_demo = checked([fmt_exe], cwd=tmp).decode("utf-8", errors="replace").strip()
+        check("fhsfmt output compiles and runs identically",
+              r_demo == "(16,Just 11,Just 13,7)", f"got {r_demo!r}")
+    except (OSError, RuntimeError) as e:
+        check("fhsfmt output compiles and runs identically", False, e)
+
+    # 2. One-command recursive project formatting, --check, --diff, .fhsfmtignore, --indent, broken-file safety
+    proj = tmp / "fmt_proj"
+    (proj / "src").mkdir(parents=True)
+    (proj / "build").mkdir()
+    (proj / "ignored_dir").mkdir()
+    (proj / ".fhsfmtignore").write_text("# ignore test dir\nignored_dir\n", encoding="utf-8")
+    (proj / "src" / "Util.hs").write_text("module Util where\naddOne::Int->Int\naddOne x=x+1\n", encoding="utf-8")
+    (proj / "src" / "Main.hs").write_text("module Main where\nimport Util\nmain::IO ()\nmain=do\n    print (addOne 41)\n", encoding="utf-8")
+    untouched = "module Ignore where\nx=1+2\n"
+    (proj / "build" / "Gen.hs").write_text(untouched, encoding="utf-8")
+    (proj / "ignored_dir" / "Skip.hs").write_text(untouched, encoding="utf-8")
+
+    chk1 = run([fhsfmt, "--check"], cwd=proj)
+    diff1 = run([fhsfmt, "--diff"], cwd=proj)
+    fmt_all = run([fhsfmt], cwd=proj)
+    chk2 = run([fhsfmt, "--check"], cwd=proj)
+    proj_ok = (
+        chk1.returncode == 1
+        and b"Would reformat: src/Main.hs" in chk1.stdout
+        and b"Would reformat: src/Util.hs" in chk1.stdout
+        and b"Gen.hs" not in chk1.stdout
+        and b"Skip.hs" not in chk1.stdout
+        and diff1.returncode == 0
+        and b"--- src/Main.hs" in diff1.stdout
+        and fmt_all.returncode == 0
+        and b"Formatted 2 of 2 files." in fmt_all.stdout
+        and chk2.returncode == 0
+        and b"All 2 files are properly formatted." in chk2.stdout
+        and (proj / "build" / "Gen.hs").read_text(encoding="utf-8") == untouched
+        and (proj / "ignored_dir" / "Skip.hs").read_text(encoding="utf-8") == untouched
+    )
+    check("fhsfmt one-command project format, --check, --diff, and .fhsfmtignore", proj_ok,
+          f"chk1={chk1.returncode} fmt={fmt_all.stdout!r} chk2={chk2.returncode}")
+
+    # Options: --indent 4, --no-sort-imports, broken-file preservation
+    opt_src = "module M where\nimport Data.List\nimport Control.Monad\nf = do\n  return 1\n".encode("utf-8")
+    p_opt = run([fhsfmt, "--indent", "4", "--no-sort-imports", "-"], cwd=tmp, data=opt_src)
+    opt_out = p_opt.stdout.decode("utf-8", errors="replace")
+    broken_file = tmp / "broken_fmt.hs"
+    broken_orig = "module Bad where\ns = \"unclosed\n"
+    broken_file.write_text(broken_orig, encoding="utf-8")
+    p_bad = run([fhsfmt, broken_file], cwd=tmp)
+    check("fhsfmt --indent, --no-sort-imports, and broken-file safety",
+          p_opt.returncode == 0
+          and "import Data.List\nimport Control.Monad\n" in opt_out
+          and "f = do\n    return 1\n" in opt_out
+          and p_bad.returncode != 0
+          and broken_file.read_text(encoding="utf-8") == broken_orig,
+          f"opt_rc={p_opt.returncode} opt_out={opt_out!r} bad_rc={p_bad.returncode}")
+
+    # 3. Layout-preservation AST round-trip on tests/layout/cases.hs and lib/Data/Aeson.hs
+    lay_copy = tmp / "layout_cases_copy.hs"
+    shutil.copy(TESTS / "layout" / "cases.hs", lay_copy)
+    aeson_copy = tmp / "AesonCopy.hs"
+    shutil.copy(ROOT / "lib" / "Data" / "Aeson.hs", aeson_copy)
+    r_rt1 = run([fhsfmt, lay_copy, aeson_copy], cwd=tmp)
+    r_rt2 = run([fhsfmt, "--check", lay_copy, aeson_copy], cwd=tmp)
+    ast_orig = checked([FHS, "--dump-ast", TESTS / "layout" / "cases.hs"], cwd=tmp)
+    ast_fmt = checked([FHS, "--dump-ast", lay_copy], cwd=tmp)
+    check("fhsfmt preserves layout AST and idempotence on real modules",
+          r_rt1.returncode == 0 and r_rt2.returncode == 0 and ast_orig == ast_fmt,
+          f"rt1={r_rt1.returncode} rt2={r_rt2.returncode} ast_eq={ast_orig == ast_fmt}")
+
+
 def suite(tmp):
     ENV["TMPDIR"] = str(tmp)
     child = tmp / ("process child" + EXT)
@@ -462,6 +584,7 @@ def suite(tmp):
                     check(f"{src.name} (-{opt})", False, e)
     ffi_test(tmp)
     fhsi_test(tmp)
+    fhsfmt_test(tmp)
     sys_net_libs_test(tmp)
     for src in sorted((TESTS / "err").glob("*.hs")):
         first = src.read_text(encoding="utf-8").splitlines()[0]

@@ -26,6 +26,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Self-compilation exited with $LASTEXITCODE" }
     & ./bin/fhs.exe -O2 -isrc src/Fhsi.hs rt/fhsi_term.c -o bin/fhsi.exe
     if ($LASTEXITCODE -ne 0) { throw "Building fhsi exited with $LASTEXITCODE" }
+    & ./bin/fhs.exe -O2 -isrc src/Fhsfmt.hs rt/fhsfmt_fs.c -o bin/fhsfmt.exe
+    if ($LASTEXITCODE -ne 0) { throw "Building fhsfmt exited with $LASTEXITCODE" }
 
     if ($Check) {
         & ./bin/fhs.exe -O1 -S "--pool=$pool" -isrc src/Main.hs -o build/fhs-stage3.ll
