@@ -74,6 +74,25 @@ $env:FASTHS_DIR = $PWD.Path
 .\hello.exe
 ```
 
+### 交互式 Shell（`fhsi`）
+
+`make` 会同时构建完全自举的交互式环境 `bin/fhsi`（类似 `ghci`），支持表达式求值与 `it` 绑定、`let` 遮蔽与多行 `:{ ... :}`、`data`/`class`/`instance`/`import`、`:load`/`:reload`、`:type`、`:kind`、`:info`、`:browse`、`:set` 以及单次求值 `-e`：
+
+```sh
+./bin/fhsi
+# fhsi> 1 + 2
+# 3
+# fhsi> :t map
+# map :: (a -> b) -> [a] -> [b]
+# fhsi> :k Monad
+# Monad :: (* -> *) -> Constraint
+# fhsi> :load bench/fasths/fib.hs
+# fhsi[Fib]> fib 20
+# 6765
+
+./bin/fhsi -e "sum [1..100 :: Int]"
+```
+
 ## 文档导航
 
 | 文档 | 中文（权威版） | English |

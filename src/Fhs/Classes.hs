@@ -499,6 +499,20 @@ hasGroundInstance env = go 0
             all (\q -> go (depth + 1) (substPred sub q)) ctx
           Nothing -> False
 
+-- Non-panicking predicate satisfaction check (used by fhsi interactive evaluation).
+hasInstance :: ClassEnv -> Pred -> Bool
+hasInstance env = go 0
+  where
+    go depth p@(IsIn cls tys) =
+      if depth > 40 then False
+      else if strEq cls "~" then
+        case tys of { [a, b] -> tyEq a b; _ -> False }
+      else
+        case findInstanceMaybe env p of
+          Just (InstanceInfo _ _ ctx _, sub) ->
+            all (\q -> go (depth + 1) (substPred sub q)) ctx
+          Nothing -> False
+
 -- Reduce structured predicates using instances and keep variable-headed predicates
 -- for generalization. Bounded depth guards flexible instances against loops.
 reducePred :: ClassEnv -> SLoc -> [Pred] -> Pred -> [Pred]

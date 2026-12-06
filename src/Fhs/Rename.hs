@@ -692,6 +692,11 @@ totalExportSize em = sum (map exportSize (smVals em))
 
 renameProgram :: [Module] -> [Module]
 renameProgram mods =
+  let (rmods, _, _) = renameProgramWithScopes mods
+  in rmods
+
+renameProgramWithScopes :: [Module] -> ([Module], StrMap ModExports, StrMap Scope)
+renameProgramWithScopes mods =
   let -- Pass 1: collect all local definitions and member metadata across all modules
       collectAll (mems, lmap) md@(Module _ mname _ _ _) =
         let (localExp, mems1) = collectLocalDefs mems md
@@ -716,10 +721,11 @@ renameProgram mods =
            else fixExports (remRounds - 1) em1 sz1
       finalExpMap = fixExports (length mods + 2) localExpMap (-1)
       -- Pass 3: rename every module against the complete export tables
-      renOne md@(Module _ mname _ _ _) =
+      renOne (rmAcc, scMap) md@(Module _ mname _ _ _) =
         let sc = buildScope memsAll finalExpMap (getLocal mname) md
-        in renameModule sc md
-  in map renOne mods
+        in (renameModule sc md : rmAcc, smInsert mname sc scMap)
+      (rmRev, scopes) = foldl renOne ([], smEmpty) mods
+  in (reverse rmRev, finalExpMap, scopes)
 
 renameModule :: Scope -> Module -> Module
 renameModule sc (Module loc mname exps imps decls) =

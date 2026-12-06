@@ -148,17 +148,53 @@ loadDeps cppDefs dirs seen order m@(Module _ _ _ imps _) = do
   return (seen1, m : order1)
 
 loadImpList :: StrMap Str -> [Str] -> StrMap () -> [Module] -> [ImportDecl] -> IO (StrMap (), [Module])
-loadImpList _ _ seen order [] = return (seen, order)
-loadImpList cppDefs dirs seen order (ImportDecl iloc _ im _ _ : rest) =
-  if smMember im seen then loadImpList cppDefs dirs seen order rest
-  else do
-    mp <- findModFile dirs im
-    case mp of
-      Nothing -> dieLoc iloc (strAppend "module not found: " im)
-      Just p  -> do
+loadImpList cppDefs dirs seen order imps = loadImpListPre smEmpty cppDefs dirs seen order imps
+
+loadDepsPre :: StrMap Module -> StrMap Str -> [Str] -> StrMap () -> [Module] -> Module -> IO (StrMap (), [Module])
+loadDepsPre preMap cppDefs dirs seen order m@(Module _ _ _ imps _) = do
+  (seen1, order1) <- loadImpListPre preMap cppDefs dirs seen order imps
+  return (seen1, m : order1)
+
+loadImpListPre :: StrMap Module -> StrMap Str -> [Str] -> StrMap () -> [Module] -> [ImportDecl] -> IO (StrMap (), [Module])
+loadImpListPre _ _ _ seen order [] = return (seen, order)
+loadImpListPre preMap cppDefs dirs seen order (ImportDecl iloc _ im _ _ : rest) =
+  if smMember im seen then loadImpListPre preMap cppDefs dirs seen order rest
+  else case smLookup im preMap of
+    Just m -> do
+      (seen1, order1) <- loadDepsPre preMap cppDefs dirs (smInsert im () seen) order m
+      loadImpListPre preMap cppDefs dirs seen1 order1 rest
+    Nothing -> do
+      mp <- findModFile dirs im
+      case mp of
+        Nothing -> dieLoc iloc (strAppend "module not found: " im)
+        Just p  -> do
+          m0 <- parseFile cppDefs p
+          let m@(Module _ parsedName _ _ _) = normalizeImports m0
+          when (not (strEq parsedName im)) $
+            dieLoc iloc (strConcat ["module name mismatch: expected ", im, ", got ", parsedName])
+          (seen1, order1) <- loadDepsPre preMap cppDefs dirs (smInsert im () seen) order m
+          loadImpListPre preMap cppDefs dirs seen1 order1 rest
+
+-- Load target module plus preloaded files (used by fhsi :load so arbitrary filenames work).
+loadProgramWithPreloads :: StrMap Str -> [Str] -> Str -> [Str] -> Str -> IO (Str, [Module], [Str])
+loadProgramWithPreloads cppDefs incDirs fastHsDir preloads target = do
+  let libDir = pathJoin fastHsDir "lib"
+      parsePreloads [] ds acc = return (ds, reverse acc)
+      parsePreloads (p:ps) ds acc = do
+        ex <- fileExists p
+        when (not ex) $ die (strAppend "file not found: " p)
         m0 <- parseFile cppDefs p
-        let m@(Module _ parsedName _ _ _) = normalizeImports m0
-        when (not (strEq parsedName im)) $
-          dieLoc iloc (strConcat ["module name mismatch: expected ", im, ", got ", parsedName])
-        (seen1, order1) <- loadDeps cppDefs dirs (smInsert im () seen) order m
-        loadImpList cppDefs dirs seen1 order1 rest
+        let m = normalizeImports m0
+        parsePreloads ps (ds ++ [takeDir p]) (m : acc)
+  (preDirs, preMods) <- parsePreloads preloads [] []
+  let preNames = map (\(Module _ nm _ _ _) -> nm) preMods
+      preMap   = foldl (\mp m@(Module _ nm _ _ _) -> smInsert nm m mp) smEmpty preMods
+  ex <- fileExists target
+  when (not ex) $ die (strAppend "file not found: " target)
+  rootMod0 <- parseFile cppDefs target
+  let dirs = nubStr (incDirs ++ preDirs ++ [".", takeDir target, libDir])
+      Module rloc rootName rexps rimps rdecls = normalizeImports rootMod0
+      extraImps = map (\nm -> ImportDecl rloc False nm Nothing ImpAll) preNames
+      rootMod = Module rloc rootName rexps (rimps ++ extraImps) rdecls
+  (_, order) <- loadDepsPre preMap cppDefs dirs (smInsert rootName () smEmpty) [] rootMod
+  return (rootName, reverse order, preNames)

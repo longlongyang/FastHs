@@ -74,6 +74,25 @@ $env:FASTHS_DIR = $PWD.Path
 .\hello.exe
 ```
 
+### Interactive Shell (`fhsi`)
+
+`make` also builds the self-hosted GHCi-style interactive shell `bin/fhsi`, supporting expression & `IO` evaluation with `it` binding, lexical `let` shadowing, multi-line `:{ ... :}`, `data`/`class`/`instance`/`import`, `:load`/`:reload`, `:type`, `:kind`, `:info`, `:browse`, `:set`, and one-shot `-e`:
+
+```sh
+./bin/fhsi
+# fhsi> 1 + 2
+# 3
+# fhsi> :t map
+# map :: (a -> b) -> [a] -> [b]
+# fhsi> :k Monad
+# Monad :: (* -> *) -> Constraint
+# fhsi> :load bench/fasths/fib.hs
+# fhsi[Fib]> fib 20
+# 6765
+
+./bin/fhsi -e "sum [1..100 :: Int]"
+```
+
 ## Documentation Index
 
 | Document | English (Default) | 简体中文 (Authoritative) |

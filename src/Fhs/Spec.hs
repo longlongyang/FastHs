@@ -398,19 +398,22 @@ elimDeadIoErr mainFn exps funs =
 
 specializeProgram :: CoreProg -> Str -> FProg
 specializeProgram cprog mainMod =
+  specializeProgramEntry cprog (qualName mainMod "main")
+
+specializeProgramEntry :: CoreProg -> Str -> FProg
+specializeProgramEntry cprog mainId =
   let st0 = SpecState cprog [] smEmpty [] smEmpty smEmpty [] 0 0 (-1)
-      (mainFn, st1) = specMain mainMod st0
+      (mainFn, st1) = specEntry mainId st0
       (exps, st2)   = specExports (tblForeignExports (cpTables cprog)) st1
       funs          = elimDeadIoErr mainFn exps (reverse (spFuns st2))
   in FProg (spLayouts st2) funs mainFn exps
 
-specMain :: Str -> SpecState -> (Str, SpecState)
-specMain mainMod st =
+specEntry :: Str -> SpecState -> (Str, SpecState)
+specEntry mainId st =
   let tbl = spTables st
       te  = tblTypeEnv tbl
-      mainId = qualName mainMod "main"
   in case lookupSig tbl mainId of
-       Nothing -> die (strConcat ["module ", mainMod, " does not define main"])
+       Nothing -> die (strConcat ["entry point not defined: ", mainId])
        Just (Scheme tvs _ sigTy) ->
          if not (null tvs) || not (tyEq (unwrapRepTy te sigTy) (TFun tyWorld tyUnit))
          then die (strAppend "main must have type IO (), got: " (showTy sigTy))

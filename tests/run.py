@@ -207,6 +207,89 @@ def ffi_test(tmp):
             check(f"FFI C interop (-{opt})", False, e)
 
 
+def fhsi_test(tmp):
+    fhsi = Path(os.environ.get("FHSI", FHS.with_name("fhsi" + EXT))).resolve()
+    if not fhsi.is_file():
+        check("fhsi interactive REPL", False, f"missing executable: {fhsi}")
+        return
+    env = dict(ENV, FHS=str(FHS), TMPDIR=str(tmp), TEMP=str(tmp))
+    demo = tmp / "ReplDemo.hs"
+    demo.write_text(
+        "module ReplDemo where\n"
+        "square :: Int -> Int\n"
+        "square n = n * n\n",
+        encoding="utf-8",
+    )
+    script = (
+        "1 + 2\n"
+        "it * 10\n"
+        "let x = 10\n"
+        "let f y = y + x\n"
+        "let x = x + 5\n"
+        "(f 1, x)\n"
+        "let z = 6 in z * 7\n"
+        "double n = n * 2\n"
+        "double 21\n"
+        ":{\n"
+        "fact :: Integer -> Integer\n"
+        "fact 0 = 1\n"
+        "fact n = n * fact (n - 1)\n"
+        ":}\n"
+        "fact 10\n"
+        "data Box = Box Int deriving (Show, Eq)\n"
+        "Box 7 == Box 7\n"
+        "putStrLn \"repl_io_ok\"\n"
+        "return 99\n"
+        "1 + True\n"
+        "let bad = 1 + \"nope\"\n"
+        "(+ 1)\n"
+        "(f 1, x)\n"
+        ":t map\n"
+        ":k Either Int\n"
+        ":k Monad\n"
+        ":i (+)\n"
+        ":i Maybe\n"
+        "import Data.List\n"
+        "sort [3, 1, 4, 1, 5]\n"
+        f":load {demo}\n"
+        "square 9\n"
+        ":t square\n"
+        ":b\n"
+        ":q\n"
+    ).encode("utf-8")
+    proc = run([fhsi, "-q"], env=env, cwd=tmp, data=script)
+    out = proc.stdout.decode(errors="replace")
+    err = proc.stderr.decode(errors="replace")
+    needed = [
+        "3",
+        "30",
+        "(11,15)",
+        "42",
+        "3628800",
+        "True",
+        "repl_io_ok",
+        "99",
+        "map :: (a -> b) -> [a] -> [b]",
+        "Either Int :: * -> *",
+        "Monad :: (* -> *) -> Constraint",
+        "infixl 6 +",
+        "data Maybe a = Nothing | Just a",
+        "[1,1,3,4,5]",
+        "Loaded: ReplDemo",
+        "81",
+        "square :: Int -> Int",
+    ]
+    missing = [s for s in needed if s not in out]
+    check("fhsi interactive REPL session",
+          proc.returncode == 0 and not missing and "No instance for (Show" in err,
+          f"rc={proc.returncode}, missing={missing}, err={err[:200]!r}")
+    oneshot = run([fhsi, "-e", "sum [1..100 :: Int]", "-e", ":t Just"], env=env, cwd=tmp)
+    os_out = oneshot.stdout.decode(errors="replace")
+    check("fhsi -e one-shot evaluation",
+          oneshot.returncode == 0 and "5050" in os_out and "Just :: a -> Maybe a" in os_out,
+          f"rc={oneshot.returncode}, out={os_out!r}, err={oneshot.stderr.decode(errors='replace')!r}")
+
+
 def suite(tmp):
     ENV["TMPDIR"] = str(tmp)
     child = tmp / ("process child" + EXT)
@@ -224,6 +307,7 @@ def suite(tmp):
                 except (OSError, RuntimeError) as e:
                     check(f"{src.name} (-{opt})", False, e)
     ffi_test(tmp)
+    fhsi_test(tmp)
     for src in sorted((TESTS / "err").glob("*.hs")):
         first = src.read_text(encoding="utf-8").splitlines()[0]
         flags = first[len("-- FLAGS:"):].split() if first.startswith("-- FLAGS:") else []
