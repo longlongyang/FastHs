@@ -24,7 +24,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Linking the seed exited with $LASTEXITCODE" }
     & ./bin/fhs0.exe -O1 "--pool=$pool" -isrc src/Main.hs -o bin/fhs.exe
     if ($LASTEXITCODE -ne 0) { throw "Self-compilation exited with $LASTEXITCODE" }
-    & ./bin/fhs.exe -O2 -isrc src/Fhsi.hs -o bin/fhsi.exe
+    & ./bin/fhs.exe -O2 -isrc src/Fhsi.hs rt/fhsi_term.c -o bin/fhsi.exe
     if ($LASTEXITCODE -ne 0) { throw "Building fhsi exited with $LASTEXITCODE" }
 
     if ($Check) {

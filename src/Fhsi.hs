@@ -1,5 +1,8 @@
 module Main where
 import Fhs.Util (die, strStartsWith, strEndsWith, strTake, strDrop, strIndexOf, parseIntStr, takeDir, pathJoin, strJoin)
+import Foreign.Ptr (Ptr, ptrToAddr)
+import Foreign.C.Types (CChar, CInt)
+import Foreign.Marshal.Alloc (allocaBytes)
 
 -- =========================================================================
 -- FastHs Interactive (fhsi) — GHCi-style Native Interactive Shell
@@ -7,6 +10,12 @@ import Fhs.Util (die, strStartsWith, strEndsWith, strTake, strDrop, strIndexOf, 
 
 primHostPlatform :: World -> Int
 primHostPlatform = _primitive "fast.hostPlatform"
+
+foreign import ccall "fhsi_term_init" cTermInit :: IO ()
+foreign import ccall "fhsi_term_is_tty" cTermIsTty :: IO CInt
+foreign import ccall "fhsi_term_readline" cTermReadline :: Ptr CChar -> CInt -> Ptr CChar -> CInt -> IO CInt
+foreign import ccall "fhsi_term_add_history" cTermAddHistory :: Ptr CChar -> CInt -> IO ()
+foreign import ccall "fhsi_term_save_history" cTermSaveHistory :: IO ()
 
 getArg0 :: IO Str
 getArg0 = IO (\w -> if primArgCount w > 0 then primArgAt 0 w else "fhsi")
@@ -18,6 +27,61 @@ readStdinLine :: IO (Maybe Str)
 readStdinLine = IO (\w ->
   let s = primHGetLine 0 w
   in if strLen s < 0 then Nothing else Just s)
+
+data ReadLineRes
+  = RlLine Str
+  | RlCancel
+  | RlEof
+
+withStrBytes :: Str -> (Ptr CChar -> CInt -> IO a) -> IO a
+withStrBytes s k = do
+  let n = strLen s
+  allocaBytes (if n <= 0 then 8 else n) $ \p -> do
+    let base = ptrToAddr p
+        go i = if i >= n then return ()
+               else do
+                 IO (\w -> primPokeI8 (base + i) (ord (strAt s i)) w)
+                 go (i + 1)
+    go 0
+    k p (fromIntegral n)
+
+peekStrBytes :: Ptr CChar -> Int -> IO Str
+peekStrBytes p n =
+  if n <= 0 then return ""
+  else do
+    let base = ptrToAddr p
+        fill buf i =
+          if i >= n then return buf
+          else do
+            b <- IO (\w -> primPeekU8 (base + i) w)
+            fill (primStrPoke buf i (chr b)) (i + 1)
+    fill (primStrAlloc n) 0
+
+readPromptLine :: Bool -> Str -> IO ReadLineRes
+readPromptLine useTty prompt =
+  if useTty then
+    withStrBytes prompt $ \pPtr pLen ->
+      allocaBytes 4096 $ \outBuf -> do
+        rc <- cTermReadline pPtr pLen outBuf 4096
+        let n = fromIntegral rc :: Int
+        if n == (-1) then return RlEof
+        else if n == (-2) then return RlCancel
+        else do
+          s <- peekStrBytes outBuf n
+          return (RlLine s)
+  else do
+    putStr prompt
+    flushStdout
+    ml <- readStdinLine
+    case ml of
+      Nothing -> return RlEof
+      Just l  -> return (RlLine l)
+
+recordHistory :: Bool -> Str -> IO ()
+recordHistory useTty s =
+  when (useTty && not (strNull (trim s))) $ do
+    withStrBytes s (\p n -> cTermAddHistory p n)
+    cTermSaveHistory
 
 -- =========================================================================
 -- String & Lexical Utilities
@@ -235,77 +299,80 @@ bindingLabel blk =
 -- REPL Session State
 -- =========================================================================
 
--- ReplState host fhsBin fastHsDir tmpDir incDirs loads imports topDecls lets optLevel warnAll regionCap customPrompt quiet
-data ReplState = ReplState Int Str (Maybe Str) Str [Str] [(Str, Str)] [Str] [Str] [(Str, Str)] Int Bool Int Str Bool
+-- ReplState host useTty fhsBin fastHsDir tmpDir incDirs loads imports topDecls lets optLevel warnAll regionCap customPrompt quiet
+data ReplState = ReplState Int Bool Str (Maybe Str) Str [Str] [(Str, Str)] [Str] [Str] [(Str, Str)] Int Bool Int Str Bool
 
 rsHost :: ReplState -> Int
-rsHost (ReplState h _ _ _ _ _ _ _ _ _ _ _ _ _) = h
+rsHost (ReplState h _ _ _ _ _ _ _ _ _ _ _ _ _ _) = h
+
+rsUseTty :: ReplState -> Bool
+rsUseTty (ReplState _ u _ _ _ _ _ _ _ _ _ _ _ _ _) = u
 
 rsFhsBin :: ReplState -> Str
-rsFhsBin (ReplState _ f _ _ _ _ _ _ _ _ _ _ _ _) = f
+rsFhsBin (ReplState _ _ f _ _ _ _ _ _ _ _ _ _ _ _) = f
 
 rsFastHsDir :: ReplState -> Maybe Str
-rsFastHsDir (ReplState _ _ d _ _ _ _ _ _ _ _ _ _ _) = d
+rsFastHsDir (ReplState _ _ _ d _ _ _ _ _ _ _ _ _ _ _) = d
 
 rsTmpDir :: ReplState -> Str
-rsTmpDir (ReplState _ _ _ t _ _ _ _ _ _ _ _ _ _) = t
+rsTmpDir (ReplState _ _ _ _ t _ _ _ _ _ _ _ _ _ _) = t
 
 rsIncDirs :: ReplState -> [Str]
-rsIncDirs (ReplState _ _ _ _ i _ _ _ _ _ _ _ _ _) = i
+rsIncDirs (ReplState _ _ _ _ _ i _ _ _ _ _ _ _ _ _) = i
 
 rsLoads :: ReplState -> [(Str, Str)]
-rsLoads (ReplState _ _ _ _ _ l _ _ _ _ _ _ _ _) = l
+rsLoads (ReplState _ _ _ _ _ _ l _ _ _ _ _ _ _ _) = l
 
 rsImports :: ReplState -> [Str]
-rsImports (ReplState _ _ _ _ _ _ im _ _ _ _ _ _ _) = im
+rsImports (ReplState _ _ _ _ _ _ _ im _ _ _ _ _ _ _) = im
 
 rsTopDecls :: ReplState -> [Str]
-rsTopDecls (ReplState _ _ _ _ _ _ _ td _ _ _ _ _ _) = td
+rsTopDecls (ReplState _ _ _ _ _ _ _ _ td _ _ _ _ _ _) = td
 
 rsLets :: ReplState -> [(Str, Str)]
-rsLets (ReplState _ _ _ _ _ _ _ _ ls _ _ _ _ _) = ls
+rsLets (ReplState _ _ _ _ _ _ _ _ _ ls _ _ _ _ _) = ls
 
 rsOptLevel :: ReplState -> Int
-rsOptLevel (ReplState _ _ _ _ _ _ _ _ _ o _ _ _ _) = o
+rsOptLevel (ReplState _ _ _ _ _ _ _ _ _ _ o _ _ _ _) = o
 
 rsWarnAll :: ReplState -> Bool
-rsWarnAll (ReplState _ _ _ _ _ _ _ _ _ _ w _ _ _) = w
+rsWarnAll (ReplState _ _ _ _ _ _ _ _ _ _ _ w _ _ _) = w
 
 rsRegionCap :: ReplState -> Int
-rsRegionCap (ReplState _ _ _ _ _ _ _ _ _ _ _ r _ _) = r
+rsRegionCap (ReplState _ _ _ _ _ _ _ _ _ _ _ _ r _ _) = r
 
 rsCustomPrompt :: ReplState -> Str
-rsCustomPrompt (ReplState _ _ _ _ _ _ _ _ _ _ _ _ p _) = p
+rsCustomPrompt (ReplState _ _ _ _ _ _ _ _ _ _ _ _ _ p _) = p
 
 rsQuiet :: ReplState -> Bool
-rsQuiet (ReplState _ _ _ _ _ _ _ _ _ _ _ _ _ q) = q
+rsQuiet (ReplState _ _ _ _ _ _ _ _ _ _ _ _ _ _ q) = q
 
 setLoads :: [(Str, Str)] -> ReplState -> ReplState
-setLoads l (ReplState h f d t i _ im td ls o w r p q) = ReplState h f d t i l im td ls o w r p q
+setLoads l (ReplState h u f d t i _ im td ls o w r p q) = ReplState h u f d t i l im td ls o w r p q
 
 setImports :: [Str] -> ReplState -> ReplState
-setImports im (ReplState h f d t i l _ td ls o w r p q) = ReplState h f d t i l im td ls o w r p q
+setImports im (ReplState h u f d t i l _ td ls o w r p q) = ReplState h u f d t i l im td ls o w r p q
 
 setTopDecls :: [Str] -> ReplState -> ReplState
-setTopDecls td (ReplState h f d t i l im _ ls o w r p q) = ReplState h f d t i l im td ls o w r p q
+setTopDecls td (ReplState h u f d t i l im _ ls o w r p q) = ReplState h u f d t i l im td ls o w r p q
 
 setLets :: [(Str, Str)] -> ReplState -> ReplState
-setLets ls (ReplState h f d t i l im td _ o w r p q) = ReplState h f d t i l im td ls o w r p q
+setLets ls (ReplState h u f d t i l im td _ o w r p q) = ReplState h u f d t i l im td ls o w r p q
 
 setOptLevel :: Int -> ReplState -> ReplState
-setOptLevel o (ReplState h f d t i l im td ls _ w r p q) = ReplState h f d t i l im td ls o w r p q
+setOptLevel o (ReplState h u f d t i l im td ls _ w r p q) = ReplState h u f d t i l im td ls o w r p q
 
 setWarnAll :: Bool -> ReplState -> ReplState
-setWarnAll w (ReplState h f d t i l im td ls o _ r p q) = ReplState h f d t i l im td ls o w r p q
+setWarnAll w (ReplState h u f d t i l im td ls o _ r p q) = ReplState h u f d t i l im td ls o w r p q
 
 setRegionCap :: Int -> ReplState -> ReplState
-setRegionCap r (ReplState h f d t i l im td ls o w _ p q) = ReplState h f d t i l im td ls o w r p q
+setRegionCap r (ReplState h u f d t i l im td ls o w _ p q) = ReplState h u f d t i l im td ls o w r p q
 
 setPrompt :: Str -> ReplState -> ReplState
-setPrompt p (ReplState h f d t i l im td ls o w r _ q) = ReplState h f d t i l im td ls o w r p q
+setPrompt p (ReplState h u f d t i l im td ls o w r _ q) = ReplState h u f d t i l im td ls o w r p q
 
 setIncDirs :: [Str] -> ReplState -> ReplState
-setIncDirs i (ReplState h f d t _ l im td ls o w r p q) = ReplState h f d t i l im td ls o w r p q
+setIncDirs i (ReplState h u f d t _ l im td ls o w r p q) = ReplState h u f d t i l im td ls o w r p q
 
 -- =========================================================================
 -- Session File Synthesis & Compiler Invocation
@@ -473,16 +540,16 @@ helpText = strJoin "\n"
   , "  :quit, :q               Exit fhsi"
   ]
 
-readMultiLine :: [Str] -> IO (Maybe Str)
-readMultiLine acc = do
-  putStr "fhsi| "
-  flushStdout
-  ml <- readStdinLine
-  case ml of
-    Nothing -> return (Just (strJoin "\n" (reverse acc)))
-    Just l ->
+readMultiLine :: Bool -> [Str] -> IO (Maybe Str)
+readMultiLine useTty acc = do
+  res <- readPromptLine useTty "fhsi| "
+  case res of
+    RlEof    -> return (Just (strJoin "\n" (reverse acc)))
+    RlCancel -> return Nothing
+    RlLine l -> do
+      recordHistory useTty l
       if strEq (trim l) ":}" then return (Just (strJoin "\n" (reverse acc)))
-      else readMultiLine (l : acc)
+      else readMultiLine useTty (l : acc)
 
 handleShow :: ReplState -> Str -> IO ReplState
 handleShow st arg = do
@@ -651,9 +718,9 @@ handleColonCmd st line = do
     else return ()
     return (True, st)
   else if strEq cmd ":{" then do
-    mBlk <- readMultiLine []
+    mBlk <- readMultiLine (rsUseTty st) []
     case mBlk of
-      Nothing  -> return (False, st)
+      Nothing  -> return (True, st)
       Just blk -> do
         st1 <- processInput st blk
         return (True, st1)
@@ -688,14 +755,14 @@ processInput st raw = do
 
 replLoop :: ReplState -> IO ()
 replLoop st = do
-  putStr (formatPrompt st)
-  flushStdout
-  ml <- readStdinLine
-  case ml of
-    Nothing -> do
-      when (not (rsQuiet st)) $ putStrLn ""
+  res <- readPromptLine (rsUseTty st) (formatPrompt st)
+  case res of
+    RlEof -> do
+      when (not (rsQuiet st) && not (rsUseTty st)) $ putStrLn ""
       return ()
-    Just line -> do
+    RlCancel -> replLoop st
+    RlLine line -> do
+      recordHistory (rsUseTty st) line
       let t = trim line
       if strNull t || strStartsWith "--" t then replLoop st
       else if strStartsWith ":" t then do
@@ -778,7 +845,10 @@ main = withRegion (128 * 1024 * 1024) $ do
   let CliOpts incs opt wAll quiet evals files = parseCli args (CliOpts [] 0 False False [] [])
   (fhsBin, fhsDir) <- discoverPaths host
   tmpDir <- discoverTmpDir host
-  let st0 = ReplState host fhsBin fhsDir tmpDir incs [] [] [] [] opt wAll 268435456 "" quiet
+  ttyFlag <- cTermIsTty
+  let useTty = null evals && ttyFlag /= 0
+  when useTty cTermInit
+  let st0 = ReplState host useTty fhsBin fhsDir tmpDir incs [] [] [] [] opt wAll 268435456 "" quiet
   st1 <- if null files then return st0 else handleLoad st0 files
   if not (null evals) then do
     let runEvals st [] = return ()
@@ -791,3 +861,4 @@ main = withRegion (128 * 1024 * 1024) $ do
       putStrLn "FastHs Interactive (fhsi) — Strict Haskell 2010, no-malloc, no-GC, explicit regions"
       putStrLn "Type :help for available commands, :quit to exit."
     replLoop st1
+    when useTty cTermSaveHistory

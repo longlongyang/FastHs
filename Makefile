@@ -23,9 +23,9 @@ all: bin/fhs rt/fastrt.o bin/fhsi
 rt/fastrt.o: rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 	"$(CLANG)" -O2 -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -c rt/fastrt.c -o rt/fastrt.o
 
-bin/fhsi: bin/fhs rt/fastrt.o src/Fhsi.hs src/Fhs/Util.hs
+bin/fhsi: bin/fhs rt/fastrt.o src/Fhsi.hs src/Fhs/Util.hs rt/fhsi_term.c
 	@mkdir -p bin
-	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs -O2 -isrc src/Fhsi.hs -o bin/fhsi
+	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs -O2 -isrc src/Fhsi.hs rt/fhsi_term.c -o bin/fhsi
 
 bin/fhs0: bootstrap/fhs.ll.gz rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 	@mkdir -p bin build

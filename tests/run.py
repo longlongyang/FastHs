@@ -288,6 +288,72 @@ def fhsi_test(tmp):
     check("fhsi -e one-shot evaluation",
           oneshot.returncode == 0 and "5050" in os_out and "Just :: a -> Maybe a" in os_out,
           f"rc={oneshot.returncode}, out={os_out!r}, err={oneshot.stderr.decode(errors='replace')!r}")
+    if not WIN:
+        import pty, select, time
+        hist = tmp / "fhsi_pty_history"
+        penv = dict(env, FHSI_HISTFILE=str(hist))
+
+        def read_until(fd, needle, timeout=8.0):
+            buf = b""
+            end = time.time() + timeout
+            while time.time() < end:
+                r, _, _ = select.select([fd], [], [], 0.1)
+                if r:
+                    try:
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                        if needle in buf:
+                            return buf
+                    except OSError:
+                        break
+            return buf
+
+        m, s = pty.openpty()
+        p = subprocess.Popen([str(fhsi), "-q"], stdin=s, stdout=s, stderr=s, env=penv, cwd=tmp, close_fds=True)
+        os.close(s)
+        try:
+            read_until(m, b"fhsi> ")
+            os.write(m, b"10 + 5\r")
+            o1 = read_until(m, b"15\r\n\rfhsi> ")
+            os.write(m, b"\x1b[A\x7f7\r")
+            o2 = read_until(m, b"17\r\n\rfhsi> ")
+            os.write(m, b"\x1b[A\x1b[A\x1b[H100 + \r")
+            o3 = read_until(m, b"115\r\n\rfhsi> ")
+            os.write(m, b"99\x1b[A\x1b[B + 1\r")
+            o4 = read_until(m, b"100\r\n\rfhsi> ")
+            os.write(m, b":ty\tmap\r")
+            o5 = read_until(m, b"map :: (a -> b) -> [a] -> [b]\r\n\rfhsi> ")
+            os.write(m, b"\x1b[A\x03")
+            o6 = read_until(m, b"^C\r\n\rfhsi> ")
+            os.write(m, b"\x04")
+            p.wait(timeout=5)
+        finally:
+            os.close(m)
+        ok1 = (
+            p.returncode == 0
+            and b"15\r\n\rfhsi> " in o1
+            and b"17\r\n\rfhsi> " in o2
+            and b"115\r\n\rfhsi> " in o3
+            and b"100\r\n\rfhsi> " in o4
+            and b"map :: (a -> b) -> [a] -> [b]" in o5
+            and b"^C\r\n\rfhsi> " in o6
+        )
+        m2, s2 = pty.openpty()
+        p2 = subprocess.Popen([str(fhsi), "-q"], stdin=s2, stdout=s2, stderr=s2, env=penv, cwd=tmp, close_fds=True)
+        os.close(s2)
+        try:
+            read_until(m2, b"fhsi> ")
+            os.write(m2, b"\x1b[A\x1b[A\r")
+            o7 = read_until(m2, b"100\r\n\rfhsi> ")
+            os.write(m2, b"\x04")
+            p2.wait(timeout=5)
+        finally:
+            os.close(m2)
+        ok2 = p2.returncode == 0 and b"100\r\n\rfhsi> " in o7
+        check("fhsi PTY arrow-key editing, tab completion & persistent history",
+              ok1 and ok2, f"ok1={ok1} rc1={p.returncode} ok2={ok2} rc2={p2.returncode}")
 
 
 def suite(tmp):
