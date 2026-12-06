@@ -12,7 +12,13 @@ Use `class` and `instance` for single- and multi-parameter type classes, functio
 
 `data` and `newtype` can derive structural instances with `deriving (Eq, Ord, Show, Read, Enum, Bounded)`. All `newtype` declarations are uniformly nominal with zero runtime representation overhead. [Deriving instances](docs/LANGUAGE.md#deriving-instances)
 
-`Float` and `Double` support IEEE 754 single and double precision with `Num`, `Real`, `Fractional`, `RealFrac`, and pure IEEE-754 `Floating` (zero `libm` dependency). Standard library modules under `lib/` include `Data.Maybe`, `Data.Either`, `Data.List`, `Data.Char`, `Data.Bits`, `Data.Int`, `Data.Word`, `Data.Integer`, `Data.Ratio`, `Data.Void`, `Control.Monad`, `System.Environment`, `System.Exit`, and `System.IO`. [Floating point and numeric hierarchy](docs/LANGUAGE.md#floating-point-and-numeric-inference)
+`Float` and `Double` support IEEE 754 single and double precision with `Num`, `Real`, `Fractional`, `RealFrac`, and pure IEEE-754 `Floating` (zero `libm` dependency). Beyond the full 31/31 Haskell 2010 standard library, `lib/` ships **batteries-included built-in libraries** (113 modules total, zero `malloc`, zero GC, auto-completed in `fhsi`):
+
+- **Containers & Monad Transformers**: `Data.Map`, `Data.Set`, `Data.IntMap`, `Data.Sequence`, `Data.DList`, `System.FilePath`, `Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
+- **Parsing & Text**: `Text.Parsec` (zero-allocation Rank-2 CPS), `Text.Regex`, `Data.CSV`
+- **JSON & Encoding**: `Data.Aeson` / `Data.JSON` (RFC 8259 + `ToJSON`/`FromJSON`), `Data.Base64`, `Data.Hex`
+- **Cryptography (NIST/RFC vector verified)**: `Crypto.Hash.{SHA256,SHA512,MD5}`, `Crypto.MAC.HMAC`, `Crypto.KDF.PBKDF2`, `Crypto.Cipher.{AES,ChaCha20}` (incl. ChaCha20-Poly1305 AEAD), `Crypto.Random`
+- **Networking & Utilities**: `Network.URI`, `Network.Socket` (native TCP), `Network.HTTP` (HTTP/1.1 client & server), `System.Time`, `System.Console.GetOpt`. [Floating point and numeric hierarchy](docs/LANGUAGE.md#floating-point-and-numeric-inference)
 
 ## Quick Start
 

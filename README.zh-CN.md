@@ -12,7 +12,13 @@ FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型�
 
 `data` 和 `newtype` 可以用 `deriving (Eq, Ord, Show, Read, Enum, Bounded)` 自动派生结构化实例。所有 `newtype` 均为统一的标称类型且运行时零开销。[自动派生实例](docs/LANGUAGE.zh-CN.md#自动派生实例)
 
-`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算，提供完整的 `Num`/`Real`/`Integral`/`Fractional`/`RealFrac` 以及零 `libm` 依赖的纯 IEEE-754 `Floating` 数学函数。`lib/` 下同时提供 `Data.Maybe`、`Data.Either`、`Data.List`、`Data.Char`、`Data.Bits`、`Data.Int`、`Data.Word`、`Data.Integer`、`Data.Ratio`、`Data.Void`、`Control.Monad`、`System.Environment`、`System.Exit` 与 `System.IO` 等 Haskell 2010 标准库模块。[浮点数与数值层次](docs/LANGUAGE.zh-CN.md#浮点数与数值推导)
+`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算，提供完整的 `Num`/`Real`/`Integral`/`Fractional`/`RealFrac` 以及零 `libm` 依赖的纯 IEEE-754 `Floating` 数学函数。`lib/` 下不仅提供完整 31/31 Haskell 2010 标准库，还直接**开箱即用内置了日常开发常用库**（共 113 个模块，全部零 `malloc`、零 GC、统一实现，可在 `fhsi` 中 Tab 自动补全）：
+
+- **容器与 Monad Transformers**：`Data.Map`、`Data.Set`、`Data.IntMap`、`Data.Sequence`、`Data.DList`、`System.FilePath`、`Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
+- **解析与文本**：`Text.Parsec`（零分配 Rank-2 CPS 组合子）、`Text.Regex`、`Data.CSV`
+- **JSON 与编解码**：`Data.Aeson` / `Data.JSON`（完整 RFC 8259 与 `ToJSON`/`FromJSON`）、`Data.Base64`、`Data.Hex`
+- **密码学与哈希（NIST/RFC 标准测试向量验证）**：`Crypto.Hash.{SHA256,SHA512,MD5}`、`Crypto.MAC.HMAC`、`Crypto.KDF.PBKDF2`、`Crypto.Cipher.{AES,ChaCha20}`（含 ChaCha20-Poly1305 AEAD）、`Crypto.Random`
+- **网络与工具**：`Network.URI`、`Network.Socket`（原生 TCP）、`Network.HTTP`（HTTP/1.1 客户端与服务端）、`System.Time`、`System.Console.GetOpt`。[浮点数与数值层次](docs/LANGUAGE.zh-CN.md#浮点数与数值推导)
 
 ## 快速开始
 

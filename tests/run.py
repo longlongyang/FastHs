@@ -374,6 +374,76 @@ def fhsi_test(tmp):
               ok1 and ok2, f"ok1={ok1} rc1={p.returncode} ok2={ok2} rc2={p2.returncode}")
 
 
+def sys_net_libs_test(tmp):
+    if WIN:
+        return
+    srv_src = tmp / "HttpSrvTest.hs"
+    srv_src.write_text(
+        "module Main where\n"
+        "import qualified Network.Socket as Sock\n"
+        "import qualified Network.HTTP as HTTP\n"
+        "import qualified Data.Aeson as A\n"
+        "import Data.Aeson ((.=), (.:))\n"
+        "import qualified Crypto.Random as Rng\n"
+        "import qualified System.Time as Tm\n"
+        "main :: IO ()\n"
+        "main = withRegion (32 * 1024 * 1024) $ do\n"
+        "  args <- getArgs\n"
+        "  case args of\n"
+        "    [mode, portStr] ->\n"
+        "      let port = foldl (\\a c -> a * 10 + (ord c - ord '0')) 0 (strToChars portStr)\n"
+        "      in if strEq mode \"server\" then do\n"
+        "           eSrv <- Sock.tcpListen \"127.0.0.1\" port 8\n"
+        "           case eSrv of\n"
+        "             Left err -> panic (strFromChars err)\n"
+        "             Right srv -> do\n"
+        "               putStrLn \"READY\"\n"
+        "               IO (\\w -> primHFlush 1 w)\n"
+        "               _ <- HTTP.httpServeOnce srv (\\req ->\n"
+        "                 case A.decodeValue (HTTP.reqBody req) of\n"
+        "                   Right (A.Object o) ->\n"
+        "                     case A.parseEither (\\obj -> obj .: \"name\") o :: Either String String of\n"
+        "                       Right nm -> return (HTTP.jsonResponse (A.encode (A.object [\"greeting\" .= (\"hello \" ++ nm), \"path\" .= HTTP.reqPath req])))\n"
+        "                       Left err -> return (HTTP.notFoundResponse err)\n"
+        "                   _ -> return (HTTP.notFoundResponse \"bad json\"))\n"
+        "               Sock.sockClose srv\n"
+        "         else do\n"
+        "           r1 <- Rng.getRandomBytes 32\n"
+        "           r2 <- Rng.getRandomBytes 32\n"
+        "           ep <- Tm.getEpochSeconds\n"
+        "           (tOk, ms) <- Tm.timeAction (do { t0 <- Tm.getMonotonicNs; t1 <- Tm.getMonotonicNs; return (t1 >= t0) })\n"
+        "           eResp <- HTTP.httpPost \"127.0.0.1\" port \"/greet\" \"application/json\" (A.encode (A.object [\"name\" .= \"FastHs\"]))\n"
+        "           let httpOk = case eResp of\n"
+        "                          Right resp -> HTTP.respStatus resp == 200 &&\n"
+        "                                        HTTP.respBody resp == \"{\\\"greeting\\\":\\\"hello FastHs\\\",\\\"path\\\":\\\"/greet\\\"}\"\n"
+        "                          Left _ -> False\n"
+        "           print (length r1 == 32 && r1 /= r2, ep > 1700000000 && tOk && ms >= 0.0, httpOk)\n"
+        "    _ -> panic \"usage\"\n",
+        encoding="utf-8",
+    )
+    exe = tmp / "http_srv_test"
+    try:
+        checked([FHS, "-O2", srv_src, "-o", exe], cwd=tmp)
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        srv = subprocess.Popen([str(exe), "server", str(port)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=tmp)
+        try:
+            ready = srv.stdout.readline().decode(errors="replace").strip()
+            cli = run([exe, "client", str(port)], cwd=tmp)
+            srv.wait(timeout=5)
+            out = cli.stdout.decode(errors="replace").strip()
+            check("built-in Crypto.Random, System.Time & live TCP Network.HTTP JSON",
+                  ready == "READY" and cli.returncode == 0 and srv.returncode == 0 and out == "(True,True,True)",
+                  f"ready={ready!r} cli_rc={cli.returncode} srv_rc={srv.returncode} out={out!r} err={cli.stderr.decode(errors='replace')!r}")
+        finally:
+            if srv.poll() is None:
+                srv.kill()
+    except (OSError, RuntimeError) as e:
+        check("built-in Crypto.Random, System.Time & live TCP Network.HTTP JSON", False, e)
+
+
 def suite(tmp):
     ENV["TMPDIR"] = str(tmp)
     child = tmp / ("process child" + EXT)
@@ -392,6 +462,7 @@ def suite(tmp):
                     check(f"{src.name} (-{opt})", False, e)
     ffi_test(tmp)
     fhsi_test(tmp)
+    sys_net_libs_test(tmp)
     for src in sorted((TESTS / "err").glob("*.hs")):
         first = src.read_text(encoding="utf-8").splitlines()[0]
         flags = first[len("-- FLAGS:"):].split() if first.startswith("-- FLAGS:") else []
