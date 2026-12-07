@@ -154,6 +154,18 @@ instance Applicative Parser where
       px st1 (\x st2 c2 -> ok (f x) st2 (c1 || c2))
              (\e c2 -> err e (c1 || c2)))
        err)
+  Parser p1 *> Parser p2 = Parser (\st ok err ->
+    case p1 st (\_ st1 c1 -> POk () st1 c1) PErr of
+      POk () st1 c1 ->
+        p2 st1 (\b st2 c2 -> ok b st2 (c1 || c2))
+               (\e c2 -> err e (c1 || c2))
+      PErr e c1 -> err e c1)
+  Parser p1 <* Parser p2 = Parser (\st ok err ->
+    p1 st (\a st1 c1 ->
+      case p2 st1 (\_ st2 c2 -> POk () st2 c2) PErr of
+        POk () st2 c2 -> ok a st2 (c1 || c2)
+        PErr e c2     -> err e (c1 || c2))
+      err)
 
 instance Alternative Parser where
   empty = Parser (\st _ err -> err (ParseError (statePos st) []) False)
@@ -171,6 +183,7 @@ instance Monad Parser where
         (\b st2 c2 -> ok b st2 (c1 || c2))
         (\e c2 -> err e (c1 || c2)))
       err)
+  p1 >> p2 = p1 *> p2
 
 instance MonadFail Parser where
   fail msg = parserFail msg
@@ -244,13 +257,13 @@ eof = Parser (\st@(PState _ _ i n _ _) ok err ->
 many :: Parser a -> Parser [a]
 many p = Parser (\st0 ok err ->
   let go st cAcc acc =
-        unParser p st
-          (\a st1 c ->
+        case unParser p st POk PErr of
+          POk a st1 c ->
             if c then go st1 True (a : acc)
-            else err (ParseError (statePos st) ["many: combinator applied to parser that accepts empty string"]) cAcc)
-          (\e c ->
+            else err (ParseError (statePos st) ["many: combinator applied to parser that accepts empty string"]) cAcc
+          PErr e c ->
             if c then err e True
-            else ok (reverse acc) st cAcc)
+            else ok (reverse acc) st cAcc
   in go st0 False [])
 
 many1 :: Parser a -> Parser [a]
@@ -275,24 +288,31 @@ optional :: Parser a -> Parser ()
 optional p = do { _ <- p; return () } <|> pure ()
 
 between :: Parser open -> Parser close -> Parser a -> Parser a
-between open close p = do
-  _ <- open
-  x <- p
-  _ <- close
-  return x
+between open close p = Parser (\st0 ok err ->
+  case unParser open st0 POk PErr of
+    PErr e c1 -> err e c1
+    POk _ st1 c1 ->
+      case unParser p st1 POk PErr of
+        PErr e c2 -> err e (c1 || c2)
+        POk x st2 c2 ->
+          case unParser close st2 POk PErr of
+            PErr e c3 -> err e (c1 || c2 || c3)
+            POk _ st3 c3 -> ok x st3 (c1 || c2 || c3))
 
 sepBy1 :: Parser a -> Parser sep -> Parser [a]
 sepBy1 p sep = Parser (\st0 ok err ->
   let loop st cAcc acc =
-        unParser sep st
-          (\_ st1 c1 ->
-            unParser p st1
-              (\x st2 c2 -> loop st2 (cAcc || c1 || c2) (x : acc))
-              (\e c2 -> err e (cAcc || c1 || c2)))
-          (\e c1 ->
+        case unParser sep st POk PErr of
+          POk _ st1 c1 ->
+            case unParser p st1 POk PErr of
+              POk x st2 c2 -> loop st2 (cAcc || c1 || c2) (x : acc)
+              PErr e c2    -> err e (cAcc || c1 || c2)
+          PErr e c1 ->
             if c1 then err e True
-            else ok (reverse acc) st cAcc)
-  in unParser p st0 (\x st1 c1 -> loop st1 c1 [x]) err)
+            else ok (reverse acc) st cAcc
+  in case unParser p st0 POk PErr of
+       POk x st1 c1 -> loop st1 c1 [x]
+       PErr e c1    -> err e c1)
 
 sepBy :: Parser a -> Parser sep -> Parser [a]
 sepBy p sep = sepBy1 p sep <|> pure []
@@ -306,17 +326,19 @@ endBy p sep = many (do { x <- p; _ <- sep; return x })
 sepEndBy1 :: Parser a -> Parser sep -> Parser [a]
 sepEndBy1 p sep = Parser (\st0 ok err ->
   let loop st cAcc acc =
-        unParser sep st
-          (\_ st1 c1 ->
-            unParser p st1
-              (\x st2 c2 -> loop st2 (cAcc || c1 || c2) (x : acc))
-              (\e c2 ->
+        case unParser sep st POk PErr of
+          POk _ st1 c1 ->
+            case unParser p st1 POk PErr of
+              POk x st2 c2 -> loop st2 (cAcc || c1 || c2) (x : acc)
+              PErr e c2 ->
                 if c2 then err e True
-                else ok (reverse acc) st1 (cAcc || c1)))
-          (\e c1 ->
+                else ok (reverse acc) st1 (cAcc || c1)
+          PErr e c1 ->
             if c1 then err e True
-            else ok (reverse acc) st cAcc)
-  in unParser p st0 (\x st1 c1 -> loop st1 c1 [x]) err)
+            else ok (reverse acc) st cAcc
+  in case unParser p st0 POk PErr of
+       POk x st1 c1 -> loop st1 c1 [x]
+       PErr e c1    -> err e c1)
 
 sepEndBy :: Parser a -> Parser sep -> Parser [a]
 sepEndBy p sep = sepEndBy1 p sep <|> pure []
@@ -328,9 +350,9 @@ count :: Int -> Parser a -> Parser [a]
 count n0 p = Parser (\st0 ok err ->
   let go k st cAcc acc =
         if k <= 0 then ok (reverse acc) st cAcc
-        else unParser p st
-               (\x st1 c1 -> go (k - 1) st1 (cAcc || c1) (x : acc))
-               (\e c1 -> err e (cAcc || c1))
+        else case unParser p st POk PErr of
+               POk x st1 c1 -> go (k - 1) st1 (cAcc || c1) (x : acc)
+               PErr e c1    -> err e (cAcc || c1)
   in go n0 st0 False [])
 
 chainl1 :: Parser a -> Parser (a -> a -> a) -> Parser a
@@ -338,13 +360,18 @@ chainl1 p op = Parser (\st0 ok err ->
   let loop a st cAcc =
         unParser op st
           (\f st1 c1 ->
-            unParser p st1
-              (\b st2 c2 -> loop (f a b) st2 (cAcc || c1 || c2))
-              (\e c2 -> err e (cAcc || c1 || c2)))
+            case unParser p st1 POk PErr of
+              POk b st2 c2 -> loop (f a b) st2 (cAcc || c1 || c2)
+              PErr e c2    -> PErr e (cAcc || c1 || c2))
           (\e c1 ->
-            if c1 then err e True
-            else ok a st cAcc)
-  in unParser p st0 (\a st1 c1 -> loop a st1 c1) err)
+            if c1 then PErr e True
+            else POk a st cAcc)
+  in case unParser p st0 POk PErr of
+       PErr e c1 -> err e c1
+       POk a st1 c1 ->
+         case loop a st1 c1 of
+           POk res st2 c2 -> ok res st2 c2
+           PErr e c2      -> err e c2)
 
 chainl :: Parser a -> Parser (a -> a -> a) -> a -> Parser a
 chainl p op x = chainl1 p op <|> pure x
@@ -369,13 +396,13 @@ chainr p op x = chainr1 p op <|> pure x
 manyTill :: Parser a -> Parser end -> Parser [a]
 manyTill p end = Parser (\st0 ok err ->
   let go st cAcc acc =
-        unParser end st
-          (\_ st1 c1 -> ok (reverse acc) st1 (cAcc || c1))
-          (\e c1 ->
+        case unParser end st POk PErr of
+          POk _ st1 c1 -> ok (reverse acc) st1 (cAcc || c1)
+          PErr e c1 ->
             if c1 then err e True
-            else unParser p st
-                   (\x st2 c2 -> go st2 (cAcc || c2) (x : acc))
-                   (\e2 c2 -> err e2 (cAcc || c2)))
+            else case unParser p st POk PErr of
+                   POk x st2 c2 -> go st2 (cAcc || c2) (x : acc)
+                   PErr e2 c2   -> err e2 (cAcc || c2)
   in go st0 False [])
 
 -- Character & Lexeme Helpers
@@ -414,10 +441,13 @@ tab :: Parser Char
 tab = char '\t' <?> "tab"
 
 lexeme :: Parser a -> Parser a
-lexeme p = do
-  x <- p
-  spaces
-  return x
+lexeme p = Parser (\st0 ok err ->
+  case unParser p st0 POk PErr of
+    PErr e c1 -> err e c1
+    POk x st1 c1 ->
+      case unParser spaces st1 POk PErr of
+        POk _ st2 c2 -> ok x st2 (c1 || c2)
+        PErr e c2    -> err e (c1 || c2))
 
 symbol :: String -> Parser String
 symbol s = lexeme (string s)

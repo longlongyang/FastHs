@@ -700,7 +700,7 @@ int32_t fhsi_term_readline(const char *prompt, int32_t plen, char *out_buf, int3
     raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN | ISIG);
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    if (tcsetattr(0, TCSADRAIN, &raw) < 0) return -1;
+    if (tcsetattr(0, TCSANOW, &raw) < 0) return -1;
 
     static char buf[FHSI_LINE_MAX];
     static char draft[FHSI_LINE_MAX];
@@ -909,7 +909,7 @@ int32_t fhsi_term_readline(const char *prompt, int32_t plen, char *out_buf, int3
         }
     }
 
-    tcsetattr(0, TCSADRAIN, &orig);
+    tcsetattr(0, TCSANOW, &orig);
     if (result > 0 && out_buf) {
         t_memcpy(out_buf, buf, (size_t)result);
     }

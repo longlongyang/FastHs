@@ -342,6 +342,7 @@ def fhsi_test(tmp):
             os.write(m, b"\x1b[A\x03")
             o6 = read_until(m, b"^C\r\n\rfhsi> ")
             os.write(m, b"\x04")
+            read_until(m, b"\r\n", timeout=2.0)
             p.wait(timeout=5)
         finally:
             os.close(m)
@@ -366,6 +367,7 @@ def fhsi_test(tmp):
             os.write(m2, b"\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\r")
             o7 = read_until(m2, b"100\r\n\rfhsi> ")
             os.write(m2, b"\x04")
+            read_until(m2, b"\r\n", timeout=2.0)
             p2.wait(timeout=5)
         finally:
             os.close(m2)
