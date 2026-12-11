@@ -71,19 +71,25 @@ tagName ty = case splitCanonQName ty of
   QName Nothing nm -> preludeName (strAppend nm "$tag")
   QName owner nm -> QName owner (strAppend nm "$tag")
 
-tagDecls :: SLoc -> Str -> PType -> [ConDecl] -> [Decl]
-tagDecls loc ty hd cs =
+tagDecls :: SLoc -> [PConstraint] -> Str -> PType -> [ConDecl] -> [Decl]
+tagDecls loc dctx ty hd cs =
   let nm = showQName (tagName ty)
       row (i, ConDecl l c fs _ _) =
         DEqn l nm [PCon l (splitCanonQName c) (map (\_ -> PWild l) fs)]
           (Rhs l [GuardedRhs l [] (EInt l i)] [])
-  in DSig loc [nm] [] (PTFun loc hd (PTCon loc (QName Nothing "Int"))) : map row (zipIdx cs)
+  in DSig loc [nm] dctx (PTFun loc hd (PTCon loc (QName Nothing "Int"))) : map row (zipIdx cs)
 
 nullary :: ConDecl -> Bool
 nullary (ConDecl _ _ fs _ _) = null fs
 
 fieldNames :: Str -> [(Maybe Str, PType)] -> [Str]
 fieldNames prefix fs = map (\(i, _) -> strAppend prefix (showInt i)) (zipIdx fs)
+
+fmtShowFieldName :: Str -> Str
+fmtShowFieldName fn =
+  if strLen fn > 0 && not (isAlpha (strAt fn 0) || strAt fn 0 == '_')
+  then strConcat ["(", fn, ")"]
+  else fn
 
 stockMembers :: Bool -> Stock -> SLoc -> Str -> [ConDecl] -> [Decl]
 stockMembers useShowS stock loc ty cs =
@@ -123,7 +129,7 @@ stockMembers useShowS stock loc ty cs =
             body = if null fs then shStr nm
                    else if isRec then
                      let showField ((mf, _), x) =
-                           let fn = case mf of { Just f -> qnameBase (splitCanonQName f); Nothing -> "_" }
+                           let fn = case mf of { Just f -> fmtShowFieldName (qnameBase (splitCanonQName f)); Nothing -> "_" }
                            in [shStr (strAppend fn " = "), shVal 0 x]
                          fieldParts = concat (separated [shStr ", "] (map showField (zip fs ns)))
                          parts = [shStr (strAppend nm " {")] ++ fieldParts ++ [shStr "}"]
@@ -148,7 +154,7 @@ stockMembers useShowS stock loc ty cs =
             body = if null fs then EStr l nm
                    else if isRec then
                      let showField ((mf, _), x) =
-                           let fn = case mf of { Just f -> qnameBase (splitCanonQName f); Nothing -> "_" }
+                           let fn = case mf of { Just f -> fmtShowFieldName (qnameBase (splitCanonQName f)); Nothing -> "_" }
                            in [EStr l (strAppend fn " = "), app "showPrec" [EInt l 0, var x]]
                          fieldParts = concat (separated [EStr l ", "] (map showField (zip fs ns)))
                          parts = [EStr l (strAppend nm " {")] ++ fieldParts ++ [EStr l "}"]
@@ -280,27 +286,28 @@ separated sep (x:xs) = x : concatMap (\y -> [sep, y]) xs
 -- Field obligations are reduced together after all instance heads are known.
 type DerivedInstance = (Decl, [Ty])
 
-deriveType :: Bool -> TypeEnv -> SLoc -> Str -> [Str] -> [ConDecl] -> Deriving -> ([Decl], [DerivedInstance])
-deriveType useShowS te loc ty vs cs ds =
+deriveType :: Bool -> TypeEnv -> SLoc -> [PConstraint] -> Str -> [Str] -> [ConDecl] -> Deriving -> ([Decl], [DerivedInstance])
+deriveType useShowS te loc dctx ty vs cs ds =
   let hd = foldl (PTApp loc) (PTCon loc (splitCanonQName ty)) (map (PTVar loc) vs)
       fields = concatMap (\(ConDecl l _ fs _ _) -> map (\(_, f) -> expandTy l te (ptypeToTy f)) fs) cs
       make (l, q) =
         let st = stockClass l q
             obs = case st of { StockMarker -> []; _ -> fields }
-        in (DInstance l [] q [hd] (stockMembers useShowS st l ty cs), obs)
+            ictx = case st of { StockMarker -> []; _ -> dctx }
+        in (DInstance l ictx q [hd] (stockMembers useShowS st l ty cs), obs)
       needsTag (_, q) = case stockClass loc q of
         StockEnum -> True
         StockOrd -> length cs > 1
         StockEq -> length cs > 1 && all nullary cs
         StockIx -> all nullary cs
         _ -> False
-  in (if any needsTag ds then tagDecls loc ty hd cs else [], map make ds)
+  in (if any needsTag ds then tagDecls loc dctx ty hd cs else [], map make ds)
 
 deriveDecl :: Bool -> TypeEnv -> Decl -> ([Decl], [DerivedInstance])
 deriveDecl _ _ (DData _ _ _ _ _ []) = ([], [])
 deriveDecl _ _ (DNewtype _ _ _ _ _ []) = ([], [])
-deriveDecl useShowS te (DData loc _ ty vs cs ds) = deriveType useShowS te loc ty vs cs ds
-deriveDecl useShowS te (DNewtype loc _ ty vs c ds) = deriveType useShowS te loc ty vs [c] ds
+deriveDecl useShowS te (DData loc dctx ty vs cs ds) = deriveType useShowS te loc dctx ty vs cs ds
+deriveDecl useShowS te (DNewtype loc dctx ty vs c ds) = deriveType useShowS te loc dctx ty vs [c] ds
 deriveDecl _ _ _ = ([], [])
 
 -- Bool and tuples have wired-in constructors. Give them stock Prelude
@@ -312,10 +319,10 @@ deriveBuiltins useShowS te ds =
                          (filter (\nm -> elemStr (qualName "FastPrelude" nm) classes) names)
       stock = requests ["Eq", "Ord", "Show", "Read", "Bounded"]
       enumeration = stock ++ requests ["Enum"]
-      boolean = deriveType useShowS te noLoc "Bool" [] [ConDecl noLoc "False" [] False False, ConDecl noLoc "True" [] False False] enumeration
+      boolean = deriveType useShowS te noLoc [] "Bool" [] [ConDecl noLoc "False" [] False False, ConDecl noLoc "True" [] False False] enumeration
       tuple n =
         let nm = tupleConName n
             vs = map (\i -> strAppend "$t" (showInt i)) [1..n]
-        in deriveType useShowS te noLoc nm vs [ConDecl noLoc nm (map (\v -> (Nothing, PTVar noLoc v)) vs) False False] (if n == 0 then enumeration else stock)
+        in deriveType useShowS te noLoc [] nm vs [ConDecl noLoc nm (map (\v -> (Nothing, PTVar noLoc v)) vs) False False] (if n == 0 then enumeration else stock)
       arities = foldr (\nm acc -> case getTupleArity nm of { Just n -> n : acc; Nothing -> acc }) [] (collectDeclsDeps ds)
   in if null enumeration then [] else boolean : map tuple arities

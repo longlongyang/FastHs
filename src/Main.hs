@@ -161,6 +161,8 @@ winAutoLibs mprog =
       needBcr = mprogHasFfiSym "BCryptGenRandom" mprog
   in (if needWs2 then ["-lws2_32"] else []) ++ (if needBcr then ["-lbcrypt"] else [])
 
+foreign import ccall "fhs_ensure_msvc_env" fhsEnsureMsvcEnv :: IO ()
+
 discoverFastHsDir :: Bool -> IO Str
 discoverFastHsDir windows = do
   mDir <- getEnv "FASTHS_DIR"
@@ -200,6 +202,7 @@ linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
            "-ffunction-sections", "-fdata-sections"]
           ++ linkFlags host mPool ++ poolArgs ++ [llPath, rtPath] ++ extras ++ autoLibs ++ ["-o", binPath]
         clangArgs0 = mkClangArgs clang0
+    if windows then fhsEnsureMsvcEnv else return ()
     rc0 <- system clangArgs0
     (rc, clangArgs) <-
       if rc0 == 127 && windows && (case cc of { Nothing -> True; _ -> False }) then do

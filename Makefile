@@ -35,14 +35,14 @@ bin/fhsls: bin/fhs rt/fastrt.o src/Fhsls.hs src/Lsp/Index.hs src/Lsp/Server.hs s
 	@mkdir -p bin
 	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs -O2 -isrc src/Fhsls.hs rt/fhsls_io.c rt/fhsfmt_fs.c -o bin/fhsls
 
-bin/fhs0: bootstrap/fhs.ll.gz rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
+bin/fhs0: bootstrap/fhs.ll.gz rt/fastrt.c rt/fhs_winenv.c rt/float.inc rt/list.inc rt/io.inc
 	@mkdir -p bin build
 	gzip -dc bootstrap/fhs.ll.gz > build/fhs0.ll
-	"$(CLANG)" $(CLANGFLAGS) build/fhs0.ll rt/fastrt.c -o bin/fhs0
+	"$(CLANG)" $(CLANGFLAGS) build/fhs0.ll rt/fastrt.c rt/fhs_winenv.c -o bin/fhs0
 
-bin/fhs: bin/fhs0 $(SRCS) $(LIBS) rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc rt/list.ll
+bin/fhs: bin/fhs0 $(SRCS) $(LIBS) rt/fastrt.c rt/fhs_winenv.c rt/float.inc rt/list.inc rt/io.inc rt/list.ll
 	@mkdir -p bin build
-	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs0 -O1 --pool=$(POOL) -isrc src/Main.hs -o bin/fhs
+	ulimit -s unlimited 2>/dev/null || true; FASTHS_DIR=. bin/fhs0 -O1 --pool=$(POOL) -isrc src/Main.hs rt/fhs_winenv.c -o bin/fhs
 
 bootstrap-check: bin/fhs
 	@mkdir -p build

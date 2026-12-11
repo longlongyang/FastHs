@@ -717,6 +717,19 @@ parseGuardedRhss isEq (Token loc TkPipe : r) acc =
   in parseGuardedRhss isEq r3 (GuardedRhs loc gs body : acc)
 parseGuardedRhss _ ts acc = (reverse acc, ts)
 
+-- MultiWayIf guards: stop when a subsequent '|' is dedented to the left of the
+-- opening '|' column so nested `if | ... -> if | ...` does not steal outer guards.
+parseMultiIfGrhss :: Int -> [Token] -> [GuardedRhs] -> ([GuardedRhs], [Token])
+parseMultiIfGrhss minCol ts@(Token loc@(SLoc _ _ col) TkPipe : r) acc =
+  if not (null acc) && col < minCol
+  then (reverse acc, ts)
+  else
+    let (gs, r1) = parseGuardConds r []
+        r2 = expectRhsSep False r1
+        (body, r3) = parseExpr r2
+    in parseMultiIfGrhss minCol r3 (GuardedRhs loc gs body : acc)
+parseMultiIfGrhss _ ts acc = (reverse acc, ts)
+
 isQualBind :: [Token] -> Bool
 isQualBind ts =
   let go _ [] = False
@@ -1266,8 +1279,8 @@ parsePrefixExpr (Token loc TkLet : r) =
   in (ELet loc ds body, r3)
 parsePrefixExpr (Token loc TkIf : r) =
   case r of
-    (Token _ TkPipe : _) ->
-      let (grhss, r1) = parseGuardedRhss False r []
+    (Token (SLoc _ _ pipeCol) TkPipe : _) ->
+      let (grhss, r1) = parseMultiIfGrhss pipeCol r []
       in (EMultiIf loc grhss, r1)
     _ ->
       let (c, r1) = parseExpr r

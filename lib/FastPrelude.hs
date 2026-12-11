@@ -337,8 +337,13 @@ class (RealFrac a, Floating a) => RealFloat a where
   scaleFloat k x
     | isNaN x || isInfinite x || x == 0 = x
     | otherwise =
-        let (m, n) = decodeFloat x
-        in encodeFloat m (n + k)
+        let (l, u) = floatRange x
+            d      = floatDigits x
+            maxK   = u - l + d + 2
+        in if k > maxK then x * (1 / 0)
+           else if k < negate maxK then x * 0
+           else let (m, n) = decodeFloat x
+                in encodeFloat m (n + k)
   atan2 y x
     | x > 0            = atan (y / x)
     | x == 0 && y > 0  = pi / 2
@@ -1615,7 +1620,9 @@ instance Integral a => Num (Ratio a) where
   fromInteger n = Ratio (fromInteger n) 1
 
 instance Integral a => Real (Ratio a) where
-  toRational (Ratio n d) = reduce (toInteger n) (toInteger d)
+  toRational (Ratio n d) =
+    if d == 0 || (n == 0 && d < 0) then Ratio (toInteger n) (toInteger d)
+    else reduce (toInteger n) (toInteger d)
 
 parseRatioDecimal :: Integral a => Str -> Ratio a
 parseRatioDecimal s0 =
@@ -1651,7 +1658,9 @@ parseRatioDecimal s0 =
 instance Integral a => Fractional (Ratio a) where
   Ratio n1 d1 / Ratio n2 d2 = reduce (n1 * d2) (d1 * n2)
   recip (Ratio n d) = reduce d n
-  fromRational (Ratio n d) = reduce (fromInteger n) (fromInteger d)
+  fromRational (Ratio n d) =
+    if d == 0 || (n == 0 && d < 0) then Ratio (fromInteger n) (fromInteger d)
+    else reduce (fromInteger n) (fromInteger d)
   fromDecimal = parseRatioDecimal
 
 instance Integral a => RealFrac (Ratio a) where
@@ -1662,7 +1671,9 @@ instance Integral a => RealFrac (Ratio a) where
 -- Exact IEEE-754 <-> Rational & RealFloat instances
 scaleDoublePow2 :: Double -> Int -> Double
 scaleDoublePow2 x k
-  | k == 0 || x == 0.0 || x /= x = x
+  | k == 0 || x == 0.0 || x /= x || isInfinite x = x
+  | k > 2100  = x * (1.0 / 0.0)
+  | k < -2100 = x * 0.0
   | k > 1023  = scaleDoublePow2 (x * f64FromBits (shlI 2046 52)) (k - 1023)
   | k < -1022 = scaleDoublePow2 (x * f64FromBits (shlI 1 52)) (k + 1022)
   | otherwise = x * f64FromBits (shlI (k + 1023) 52)
@@ -1708,21 +1719,30 @@ encodeDoubleParts :: Integer -> Int -> Double
 encodeDoubleParts m e = scaleDoublePow2 (integerToDouble m) e
 
 doubleToRational :: Double -> Rational
-doubleToRational x =
-  let (m, e) = decodeDoubleParts x
-  in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False (singleLimb 1))
-     else reduce m (2 ^ negate e)
+doubleToRational x
+  | isNaN x          = Ratio (Integer False []) (Integer False [])
+  | isInfinite x     = Ratio (if x < 0.0 then Integer True (singleLimb 1) else Integer False (singleLimb 1)) (Integer False [])
+  | isNegativeZero x = Ratio (Integer False []) (Integer True (singleLimb 1))
+  | otherwise =
+      let (m, e) = decodeDoubleParts x
+      in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False (singleLimb 1))
+         else reduce m (2 ^ negate e)
 
 floatToRational :: Float -> Rational
-floatToRational x =
-  let (m, e) = decodeFloatParts x
-  in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False (singleLimb 1))
-     else reduce m (2 ^ negate e)
+floatToRational x
+  | isNaN x          = Ratio (Integer False []) (Integer False [])
+  | isInfinite x     = Ratio (if x < 0.0 then Integer True (singleLimb 1) else Integer False (singleLimb 1)) (Integer False [])
+  | isNegativeZero x = Ratio (Integer False []) (Integer True (singleLimb 1))
+  | otherwise =
+      let (m, e) = decodeFloatParts x
+      in if e >= 0 then Ratio (m * (2 ^ e)) (Integer False (singleLimb 1))
+         else reduce m (2 ^ negate e)
 
 ratioToDouble :: Rational -> Double
-ratioToDouble (Ratio n d) =
-  if n == 0 then 0.0
-  else integerToDouble n / integerToDouble d
+ratioToDouble (Ratio n d)
+  | d == 0    = if n == 0 then 0.0 / 0.0 else if n > 0 then 1.0 / 0.0 else (-1.0) / 0.0
+  | n == 0    = if d < 0 then negate 0.0 else 0.0
+  | otherwise = integerToDouble n / integerToDouble d
 
 ratioToFloat :: Rational -> Float
 ratioToFloat r = doubleToFloat (ratioToDouble r)
@@ -1790,6 +1810,7 @@ instance Show Str where
         escape '\n' = "\\n"
         escape '\r' = "\\r"
         escape '\t' = "\\t"
+        escape '\0' = "\\NUL"
         escape c =
           let code = ord c
           in if code >= 32 && code <= 126 then strFromChars [c]
@@ -1876,7 +1897,14 @@ readConTok tok s0 =
        in if strEq (strFromChars hd) tok then [((), tl)] else []
 
 readFieldTok :: Str -> ReadS ()
-readFieldTok = readConTok
+readFieldTok tok s0 =
+  if strLen tok > 0 && isReadSymChar (strAt tok 0) then
+    concatMap (\(_, s1) ->
+      concatMap (\(_, s2) ->
+        readLit ")" s2
+      ) (readConTok tok s1)
+    ) (readLit "(" s0)
+  else readConTok tok s0
 
 readParenMand :: ReadS a -> ReadS a
 readParenMand g s =
@@ -1925,6 +1953,29 @@ instance Read Int where
     readParen False (readIntUnsigned False) s ++
     readParen (d > 6) (readIntUnsigned True) s
 
+readFloatDigits :: String -> String -> [(Str, String)]
+readFloatDigits pfx s2 =
+  case s2 of
+    (c:_) | isDigit c ->
+      let (d1, r1) = span isDigit s2
+          (frac, r2) =
+            case r1 of
+              ('.':c2:rs2) | isDigit c2 ->
+                let (d2, r2') = span isDigit (c2:rs2)
+                in ('.' : d2, r2')
+              _ -> ([], r1)
+          (expP, r3) =
+            case r2 of
+              (ec:rs2) | ec == 'e' || ec == 'E' ->
+                let (sgn, rs3) = case rs2 of
+                                   (sc:rs3') | sc == '+' || sc == '-' -> ([sc], rs3')
+                                   _ -> ([], rs2)
+                    (d3, r3') = span isDigit rs3
+                in if listNull d3 then ([], r2) else (ec : sgn ++ d3, r3')
+              _ -> ([], r2)
+      in [(strFromChars (pfx ++ d1 ++ frac ++ expP), r3)]
+    _ -> []
+
 readFloatSlice :: Bool -> ReadS Str
 readFloatSlice isNeg s0 =
   let s1 = skipSpacesChars s0
@@ -1932,26 +1983,16 @@ readFloatSlice isNeg s0 =
         if isNeg then
           case s1 of { ('-':rs) -> (['-'], rs); _ -> ([], []) }
         else ([], s1)
-  in case s2 of
-       (c:_) | isDigit c ->
-         let (d1, r1) = span isDigit s2
-             (frac, r2) =
-               case r1 of
-                 ('.':c2:rs2) | isDigit c2 ->
-                   let (d2, r2') = span isDigit (c2:rs2)
-                   in ('.' : d2, r2')
-                 _ -> ([], r1)
-             (expP, r3) =
-               case r2 of
-                 (ec:rs2) | ec == 'e' || ec == 'E' ->
-                   let (sgn, rs3) = case rs2 of
-                                      (sc:rs3') | sc == '+' || sc == '-' -> ([sc], rs3')
-                                      _ -> ([], rs2)
-                       (d3, r3') = span isDigit rs3
-                   in if listNull d3 then ([], r2) else (ec : sgn ++ d3, r3')
-                 _ -> ([], r2)
-         in [(strFromChars (pfx ++ d1 ++ frac ++ expP), r3)]
-       _ -> []
+  in if not isNeg then
+       case readConTok "NaN" s2 of
+         ((_, r):_) -> [("NaN", r)]
+         [] -> case readConTok "Infinity" s2 of
+                 ((_, r):_) -> [("Infinity", r)]
+                 [] -> readFloatDigits pfx s2
+     else
+       case readConTok "Infinity" s2 of
+         ((_, r):_) -> [("-Infinity", r)]
+         [] -> readFloatDigits pfx s2
 
 instance Read Double where
   readsPrec d s =

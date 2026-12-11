@@ -289,7 +289,12 @@ addDeclTable tbl@(Tables te sigs fcns prims cons datas ce fo md fe) d =
           addCon m (tag, ConDecl cloc qc fts isRec _) =
             let ftys = map (\(_, ft) -> expandTy cloc te (ptypeToTy ft)) fts
                 fnames = map fst fts
-            in smInsert qc (ConInfo qc qd tvs tag ftys allCs False fnames isRec [] dpreds) m
+                cpreds =
+                  if null dpreds then []
+                  else let fvs = nubStr (concatMap freeTyVarsTy ftys)
+                       in filter (\p -> let pvs = freeTyVarsPred p
+                                        in not (null pvs) && all (\v -> elemStr v fvs) pvs) dpreds
+            in smInsert qc (ConInfo qc qd tvs tag ftys allCs False fnames isRec [] cpreds) m
           cons1 = foldl addCon cons (zipIdx cdecls)
           allFns = nubStr (concatMap (\(ConDecl _ _ fs _ _) ->
                              foldr (\(mf, _) acc -> case mf of { Just f -> f : acc; Nothing -> acc }) [] fs) cdecls)
@@ -302,7 +307,12 @@ addDeclTable tbl@(Tables te sigs fcns prims cons datas ce fo md fe) d =
           ftys = map (\(_, ft) -> expandTy cloc te (ptypeToTy ft)) fts
           fnames = map fst fts
           dpreds = map (\(PConstraint cl cq cts) -> IsIn (showQName cq) (map (\pt -> expandTy cl te (ptypeToTy pt)) cts)) dctx
-          ci = ConInfo qc qd tvs 0 ftys [qc] True fnames isRec rkVs dpreds
+          cpreds =
+            if null dpreds then []
+            else let fvs = nubStr (concatMap freeTyVarsTy ftys)
+                 in filter (\p -> let pvs = freeTyVarsPred p
+                                  in not (null pvs) && all (\v -> elemStr v fvs) pvs) dpreds
+          ci = ConInfo qc qd tvs 0 ftys [qc] True fnames isRec rkVs cpreds
           datas1 = smInsert qd (DataInfo tvs [qc] loc False) datas
           allFns = foldr (\(mf, _) acc -> case mf of { Just f -> f : acc; Nothing -> acc }) [] fts
           fo1 = addFieldOwners loc qd [qc] allFns fo
@@ -602,14 +612,18 @@ convExpr tbl env expr st =
         Nothing -> mkExp loc (CStr s) st
     EPrim loc p -> dieLoc loc (strAppend "unexpected bare primitive: " p)
     ENeg loc e ->
-      case stripEParen e of
-        EInt _ n -> convNumber tbl loc (CLit (negate n)) st
-        EBigInt _ s -> convBigInt tbl loc (strAppend "-" s) st
-        EFloat _ s -> convNumber tbl loc (CStr (strAppend "-" s)) st
-        _ ->
-          let (negFn, st1) = convGlobal tbl loc "FastPrelude.negate" st
-              (ce, st2)    = convExpr tbl env e st1
-          in mkExp loc (CApp negFn [ce]) st2
+      let allZeroDigits s =
+            let n = strLen s
+                go i = if i >= n then n > 0 else strAt s i == '0' && go (i + 1)
+            in go 0
+      in case stripEParen e of
+           EInt _ n | n /= 0 -> convNumber tbl loc (CLit (negate n)) st
+           EBigInt _ s | not (allZeroDigits s) -> convBigInt tbl loc (strAppend "-" s) st
+           EFloat _ s -> convNumber tbl loc (CStr (strAppend "-" s)) st
+           _ ->
+             let (negFn, st1) = convGlobal tbl loc "FastPrelude.negate" st
+                 (ce, st2)    = convExpr tbl env e st1
+             in mkExp loc (CApp negFn [ce]) st2
     EApp _ _ _ ->
       let (f, args) = peelAppExpr expr []
           (cf, st1) = convExpr tbl env f st

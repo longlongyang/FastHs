@@ -1141,6 +1141,15 @@ def suite(tmp):
     checked([FHS, source], cwd=tmp)
     binary = tmp / ("a.exe" if WIN else "a.out")
     check("default output and sibling import in a Unicode path", checked([binary]) == b"42\n")
+    if WIN:
+        # Native zero-config Windows linking without vcvars64.bat (LIB/INCLUDE stripped).
+        bare_env = {k: v for k, v in ENV.items() if k.upper() not in ("LIB", "INCLUDE")}
+        bare_exe = tmp / "bare_win_link.exe"
+        bproc = run([FHS, "-O2", source, "-o", bare_exe], env=bare_env, cwd=tmp)
+        bout = run([bare_exe], env=bare_env, cwd=tmp) if bproc.returncode == 0 else None
+        check("Windows zero-config MSVC LIB/INCLUDE auto-discovery",
+              bproc.returncode == 0 and bout is not None and bout.returncode == 0 and bout.stdout == b"42\n",
+              f"rc={bproc.returncode} err={bproc.stderr.decode(errors='replace')[:240]!r}")
     # -Wall reports non-exhaustive and redundant pattern matches without blocking compilation.
     warn_src = tmp / "warn_pat.hs"
     warn_src.write_text(

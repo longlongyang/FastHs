@@ -94,9 +94,9 @@ try {
     $flags = @('-O1', '-Wno-override-module', '-fno-stack-protector', '-fno-builtin',
                '-ffunction-sections', '-fdata-sections', '-fms-runtime-lib=dll',
                '-Wl,/nodefaultlib:libcmt', '-Xlinker', '/OPT:REF', '-Xlinker', '/STACK:268435456', "-DFAST_POOL_SIZE=$($pool)ULL")
-    & $clang @flags build/fhs0.ll rt/fastrt.c -o bin/fhs0.exe
+    & $clang @flags build/fhs0.ll rt/fastrt.c rt/fhs_winenv.c -o bin/fhs0.exe
     if ($LASTEXITCODE -ne 0) { throw "Linking the seed exited with $LASTEXITCODE" }
-    & ./bin/fhs0.exe -O1 "--pool=$pool" -isrc src/Main.hs -o bin/fhs.exe
+    & ./bin/fhs0.exe -O1 "--pool=$pool" -isrc src/Main.hs rt/fhs_winenv.c -o bin/fhs.exe
     if ($LASTEXITCODE -ne 0) { throw "Self-compilation exited with $LASTEXITCODE" }
     & ./bin/fhs.exe -O2 -isrc src/Fhsi.hs rt/fhsi_term.c -o bin/fhsi.exe
     if ($LASTEXITCODE -ne 0) { throw "Building fhsi exited with $LASTEXITCODE" }
