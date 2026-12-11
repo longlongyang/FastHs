@@ -4,6 +4,7 @@ import Fhs.StrMap
 import Fhs.Types
 import Fhs.Spec (FExport(..))
 import Fhs.Mir
+import Fhs.Simd
 
 -- =========================================================================
 -- Streaming LLVM IR Emitter (writes directly to fd, function by function)
@@ -331,14 +332,14 @@ emitForeignExport fd fastCc (FExport cname hsFn retD argDs isIO) = do
   else emitLn fd (strConcat ["ret ", llRet, " %hr"])
   hPutStrLn fd "}"
 
-emitLLVMToFile :: Str -> Str -> MProg -> IO ()
-emitLLVMToFile rtDir path prog = do
+emitLLVMToFile :: Int -> Str -> Str -> MProg -> IO ()
+emitLLVMToFile width rtDir path prog = do
   fd <- openOut path
-  emitLLVMToFd rtDir fd prog
+  emitLLVMToFd width rtDir fd prog
   hClose fd
 
-emitLLVMToFd :: Str -> Int -> MProg -> IO ()
-emitLLVMToFd rtDir fd (MProg layouts funs mainFn exports) = do
+emitLLVMToFd :: Int -> Str -> Int -> MProg -> IO ()
+emitLLVMToFd width rtDir fd (MProg layouts funs mainFn exports) = do
   emitHeader fd
   let (ffiFunDecls, ffiGlobDecls) = collectFfiDecls funs exports
   mapM_ (hPutStrLn fd) ffiFunDecls
@@ -354,13 +355,20 @@ emitLLVMToFd rtDir fd (MProg layouts funs mainFn exports) = do
   when (not (null sites)) $ do
     mapM_ (hPutStrLn fd)
       [ "declare void @fast_rt_parallel(i64, i64, ptr, ptr, ptr, i64)"
+      , "declare ptr @fast_rt_select(ptr, ptr, ptr)"
+      , "declare i64 @fast_rt_sum(i64, i64, ptr, ptr)"
+      , "declare i64 @fast_rt_series(i64, i64, ptr, ptr)"
+      , "declare i64 @fast_rt_quadratic(i64, i64, i64, i64)"
+      , "declare i64 @llvm.vector.reduce.add.v2i64(<2 x i64>)"
+      , "declare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)"
+      , "declare i64 @llvm.vector.reduce.add.v8i64(<8 x i64>)"
       , "declare void @fast_rt_parallel_shutdown()"
       , "declare i64 @fast_rt_channel_send(i64)"
       , "declare i64 @fast_rt_channel_receive()"
       , "declare i64 @fast_rt_channel_received()"
       ]
     let workers = smFromList (map (\f -> (mfName f, f)) funs)
-    mapM_ (emitParallel fd layouts workers) sites
+    mapM_ (emitParallel fd width layouts workers) sites
   st1 <- emitAllFuns fd funs st0
   let EmitState _ _ _ _ _ msgList _ strList _ strListDefs _ cellList _ _ _ _ _ _ = st1
   mapM_ (\(msg, sym) -> hPutStrLn fd (emitBytesDef sym msg)) msgList
@@ -381,55 +389,132 @@ emitLLVMToFd rtDir fd (MProg layouts funs mainFn exports) = do
 -- The caller owns one packed result allocation. A separate entry block
 -- bounds the lifetime of the capture record even inside a tail loop. The
 -- C scheduler calls once per range, the inner loop uses direct fastcc.
-emitParallel :: Int -> [Layout] -> StrMap MFun -> (ParMode, Str) -> IO ()
-emitParallel fd ls workers (mode, name) = do
+-- A width of 1 requests runtime selection. Width 0 keeps the scalar
+-- reference path, including the same worker checks and scope lifetime.
+emitParallel :: Int -> Int -> [Layout] -> StrMap MFun -> (ParMode, Str) -> IO ()
+emitParallel fd width ls workers (mode, name) = do
   let fn = case smLookup name workers of
              Just f -> f
              Nothing -> die "missing parallel worker"
       ret = mfRet fn
       ty = llTy ret
+      input = mvTy (head (mfParams fn))
+      it = llTy input
+      mapped = parReadsList mode
+      reduce = parReduces mode
+      channel = case mode of { ParChannel -> True; _ -> False }
       capTy p = if passByVal ls (mvTy p) then llTy (mvTy p) else "ptr"
       caps = zipIdx (map capTy (drop 1 (mfParams fn)))
-      ctx = strConcat ["{ ", strJoin ", " (map snd caps), " }"]
+      ctxFields = map snd caps ++ (if mapped then ["ptr","i1"] else [])
+      ctx = strConcat ["{ ", strJoin ", " ctxFields, " }"]
       args = map (\(i, t) -> strConcat [t, " %cap", showInt i]) caps
-      field i = strConcat ["%field", showInt i, " = getelementptr inbounds ", ctx, ", ptr %ctx, i32 0, i32 ", showInt i]
-      save (i, t) = do
-        emitLn fd (field i)
-        emitLn fd (strConcat ["store ", t, " %cap", showInt i, ", ptr %field", showInt i])
-      load (i, t) = do
-        emitLn fd (field i)
-        emitLn fd (strConcat ["%cap", showInt i, " = load ", t, ", ptr %field", showInt i])
-      channel = case mode of { ParRange -> "0"; ParChannel -> "1" }
-  hPutStrLn fd (strConcat ["define internal fastcc %fast.list @launch.", name, "(",
-                           strJoin ", " ("i64 %workers" : "i64 %count" : args), ") nounwind {"])
+      emit pieces = emitLn fd (strConcat pieces)
+      field i = emit ["%field",showInt i," = getelementptr inbounds ",ctx,", ptr %ctx, i32 0, i32 ",showInt i]
+      save i t v = do
+        field i
+        emit ["store ",t," ",v,", ptr %field",showInt i]
+      load i t v = do
+        field i
+        emit [v," = load ",t,", ptr %field",showInt i]
+      meta = length caps
+      scalarCall arg = strJoin ", " (arg : args)
+      launchRet = if reduce then "i64" else "%fast.list"
+      source = if mapped then "%fast.list %source" else "i64 %count"
+      range = strAppend "@range." name
+      -- Only the range-indexed case has a known progression. For a
+      -- borrowed array, the values themselves must always be loaded.
+      poly = case mode of
+               ParRangeSum | width > 0 -> case vectorPlan fn ty 2 of
+                                            PackedPlan _ _ d -> d <= 2
+                                            _ -> False
+               _ -> False
+      multi = width == 1 && not channel && not poly
+      entry = if multi then "%target" else range
+  hPutStrLn fd (strConcat ["define internal fastcc ",launchRet," @launch.",name,"(",
+                           strJoin ", " ("i64 %workers" : source : args), ") nounwind {"])
   hPutStrLn fd "entry:"
-  emitLn fd (strAppend "%ctx = alloca " ctx)
-  mapM_ save caps
-  emitLn fd (strConcat ["%xs = call %fast.list @fh_list_alloc(i64 %count, i64 ", llvmStride ty, ")"])
-  emitLn fd "%out = extractvalue %fast.list %xs, 0"
-  emitLn fd (strConcat ["call void @fast_rt_parallel(i64 %workers, i64 %count, ptr @range.", name,
-                        ", ptr %ctx, ptr %out, i64 ", channel, ")"])
-  emitLn fd "ret %fast.list %xs"
+  emit ["%ctx = alloca ",ctx]
+  mapM_ (\(i,t) -> save i t (strAppend "%cap" (showInt i))) caps
+  when mapped $ do
+    emit ["%xs.in = call %fast.list @fh_parallel_pack(%fast.list %source, i64 ",llvmStride it,")"]
+    emit ["%address = extractvalue %fast.list %xs.in, 0"]
+    emit ["%span = extractvalue %fast.list %xs.in, 1"]
+    emit ["%signed = ashr i64 %span, 1"]
+    emit ["%reverse = icmp slt i64 %signed, 0"]
+    emit ["%positive = sub i64 0, %signed"]
+    emit ["%count = select i1 %reverse, i64 %positive, i64 %signed"]
+    save meta "ptr" "%address"
+    save (meta+1) "i1" "%reverse"
+  when multi $ emit ["%target = call ptr @fast_rt_select(ptr ",range,", ptr ",range,".v3, ptr ",range,".v4)"]
+  if reduce then do
+    let sink = if poly then "@fast_rt_series" else "@fast_rt_sum"
+    emit ["%sum = call i64 ",sink,"(i64 %workers, i64 %count, ptr ",entry,", ptr %ctx)"]
+    emit ["ret i64 %sum"]
+  else do
+    emit ["%xs = call %fast.list @fh_list_alloc(i64 %count, i64 ",llvmStride ty,")"]
+    emit ["%out = extractvalue %fast.list %xs, 0"]
+    emit ["call void @fast_rt_parallel(i64 %workers, i64 %count, ptr ",entry,
+          ", ptr %ctx, ptr %out, i64 ",if channel then "1" else "0",")"]
+    emit ["ret %fast.list %xs"]
   hPutStrLn fd "}"
-  hPutStrLn fd (strConcat ["define internal void @range.", name,
-                           "(ptr readonly %ctx, ptr noalias %out, i64 %lo, i64 %hi) nounwind {"])
-  hPutStrLn fd "entry:"
-  mapM_ load caps
-  emitLn fd "br label %loop"
-  hPutStrLn fd "loop:"
-  emitLn fd "%i = phi i64 [ %lo, %entry ], [ %next, %loop ]"
-  emitLn fd (strConcat ["%slot = getelementptr inbounds ", ty, ", ptr %out, i64 %i"])
-  let inputs = "i64 %i" : args
-  if returnByVal ls ret then do
-    emitLn fd (strConcat ["%value = call fastcc ", ty, " @", name, "(", strJoin ", " inputs, ")"])
-    emitLn fd (strConcat ["store ", ty, " %value, ptr %slot"])
-  else emitLn fd (strConcat ["call fastcc void @", name, "(", strJoin ", " ("ptr %slot" : inputs), ")"])
-  emitLn fd "%next = add nuw nsw i64 %i, 1"
-  emitLn fd "%done = icmp eq i64 %next, %hi"
-  emitLn fd "br i1 %done, label %exit, label %loop"
-  hPutStrLn fd "exit:"
-  emitLn fd "ret void"
-  hPutStrLn fd "}"
+  let kernel (suffix, lanes, attrs) = do
+        hPutStrLn fd (strConcat ["define internal void ",range,suffix,
+            "(ptr readonly %ctx, ptr noalias %out, i64 %lo, i64 %hi) nounwind ",attrs,"{"])
+        hPutStrLn fd "entry:"
+        mapM_ (\(i,t) -> load i t (strAppend "%cap" (showInt i))) caps
+        when mapped $ do
+          load meta "ptr" "%base"
+          load (meta+1) "i1" "%backward"
+        when reduce $ emit ["%partial = load i64, ptr %out, align 8"]
+        if poly then do
+          let sample i = do
+                let n = showInt i
+                emit ["%x",n," = add i64 %lo, ",n]
+                emit ["%p",n," = call fastcc i64 @",name,"(",scalarCall (strAppend "i64 %x" n),")"]
+          mapM_ sample [0,1,2]
+          emit ["%n = sub i64 %hi, %lo"]
+          emit ["%total = call i64 @fast_rt_quadratic(i64 %n, i64 %p0, i64 %p1, i64 %p2)"]
+          emit ["%sum = add i64 %total, %partial"]
+          emit ["store i64 %sum, ptr %out, align 8"]
+          emit ["ret void"]
+        else do
+          let width1 = if strEq ty "float" then lanes * 2 else lanes
+              plan = if channel then ScalarOnly else vectorPlan fn ty width1
+              vec = case plan of { ScalarOnly -> False; _ -> True }
+              prior = if vec then "%tail" else "%entry"
+              first = if vec then "%vend" else "%lo"
+              initial = if vec then "%initial" else "%partial"
+          case plan of
+            PackedPlan ops value _ -> vectorLoop fd ty width1 mapped reduce meta ops value
+            ScalarOnly -> emit ["br label %loop"]
+          hPutStrLn fd "loop:"
+          emit ["%i = phi i64 [ ",first,", ",prior," ], [ %next, %loop ]"]
+          when reduce $ emit ["%acc = phi i64 [ ",initial,", ",prior," ], [ %added, %loop ]"]
+          when mapped $ do
+            emit ["%ni = sub i64 0, %i"]
+            emit ["%pos = select i1 %backward, i64 %ni, i64 %i"]
+            emit ["%elem = getelementptr inbounds ",it,", ptr %base, i64 %pos"]
+            when (passByVal ls input) $ emit ["%item = load ",it,", ptr %elem"]
+          when (not reduce) $ emit ["%slot = getelementptr inbounds ",ty,", ptr %out, i64 %i"]
+          let arg = if not mapped then "i64 %i" else if passByVal ls input then strAppend it " %item" else "ptr %elem"
+          if returnByVal ls ret then do
+            emit ["%value = call fastcc ",ty," @",name,"(",scalarCall arg,")"]
+            if reduce then emit ["%added = add i64 %acc, %value"]
+            else emit ["store ",ty," %value, ptr %slot"]
+          else emit ["call fastcc void @",name,"(ptr %slot, ",scalarCall arg,")"]
+          emit ["%next = add nuw nsw i64 %i, 1"]
+          emit ["%done = icmp eq i64 %next, %hi"]
+          emit ["br i1 %done, label %exit, label %loop"]
+          hPutStrLn fd "exit:"
+          when reduce $ do
+            when vec $ emit ["%result = phi i64 [ %initial, %tail ], [ %added, %loop ]"]
+            emit ["store i64 ",if vec then "%result" else "%added",", ptr %out, align 8"]
+          emit ["ret void"]
+        hPutStrLn fd "}"
+  kernel ("", if multi then 2 else width, "")
+  when multi $ do
+    kernel (".v3",4,"\"target-features\"=\"+avx2\" ")
+    kernel (".v4",8,"\"target-features\"=\"+avx2,+avx512f,+avx512dq,+avx512bw,+avx512vl,+avx512cd\" ")
 
 emitHeader :: Int -> IO ()
 emitHeader fd =
@@ -1064,9 +1149,10 @@ emitSet fd dst rhs st =
 
     RPrim p ops -> emitPrim fd dst p ops st
 
-    RParallel _ name w n captures -> do
+    RParallel mode name w n captures -> do
       (args, st1) <- emitCallArgs fd (w : n : captures) st
-      storeInstr fd dst (strConcat ["call fastcc %fast.list @launch.", name, "(", strJoin ", " args, ")"]) st1
+      let ty = if parReduces mode then "i64" else "%fast.list"
+      storeInstr fd dst (strConcat ["call fastcc ", ty, " @launch.", name, "(", strJoin ", " args, ")"]) st1
 
     RCall callee ops -> do
       (argStrs, st1) <- emitCallArgs fd ops st

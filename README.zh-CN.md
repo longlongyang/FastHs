@@ -24,6 +24,8 @@ FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型�
 
 [`Control.Concurrent`](docs/CONCURRENCY.zh-CN.md) 通过可复用的原生线程池提供 `parGenerate`、`parMap`、`parPair`、`parFoldMap` 和有界 `withChannel`。任务可以借用只读输入，调用返回前全部结束。编译器检查回调及其调用的函数，拒绝共享写入、捕获 `Ref`、区域分配和 FFI。运行 `python3 bench/parallel.py` 可测量多核加速比与通道吞吐量。
 
+在 x86-64 上，默认 `-O2` 会为并行循环按 CPU 能力选择指令集。可使用 `-march=native` 或固定 x86-64 目标编译。对 `Int` 求和时，`sum (parMap w f xs)` 可以直接归约，省去映射结果数组。
+
 ## 快速开始
 
 | 平台 | 构建工具 |
@@ -149,7 +151,7 @@ Windows PowerShell（无需手动设置 `FASTHS_DIR`）
 
 - FastHs **编译自身的所有模块**（`src/Main.hs` 和 `src/Fhs/*.hs`），stage2 与 stage3 在 Linux/macOS/Windows 上输出的 LLVM IR 逐字节完全一致。stage0 的历史快照保留在 Git 标签 `stage0-microhs`。
 - 所有 FastHs 动态对象均由定容区域池管理。测试分别检查 ELF、Mach-O 和 PE 的外部符号，并校验整数程序已剔除浮点运行时函数。[运行时设计](docs/DESIGN.zh-CN.md)
-- **正确性保障与测试套件**（Linux 上实测 219 项检查，`make test` / `.\bootstrap\build.ps1 -Test`）涵盖：`MirCheck` 16/16 负例自检（完整覆盖规则 R1–R11）、`-O0` 与 `-O2` 差分位级等价测试（含 IEEE-754 非结合性与严格求值除零异常保留）、LLVM IR 优化回归守卫（验证零分配融合与直接 `sdiv`/`srem`/`fastcc`）、确定性随机属性测试（`props_verify.hs`）、与 Python `zlib`/`gzip` 的双向动态 Huffman 互通校验、Windows ConPTY / POSIX PTY 交互式终端测试、编译期诊断、运行时陷阱与无分配符号审计。
+- **正确性保障与测试套件**（Linux x86-64 上实测 241 项检查，`make test` / `.\bootstrap\build.ps1 -Test`）涵盖：`MirCheck` 16/16 负例自检（完整覆盖规则 R1–R11）、`-O0` 与 `-O2` 差分位级等价测试（含 IEEE-754 非结合性与严格求值除零异常保留）、LLVM IR 优化回归守卫（验证零分配融合与直接 `sdiv`/`srem`/`fastcc`）、确定性随机属性测试（`props_verify.hs`）、与 Python `zlib`/`gzip` 的双向动态 Huffman 互通校验、Windows ConPTY / POSIX PTY 交互式终端测试、编译期诊断、运行时陷阱与无分配符号审计。
 
 ## 已知限制
 

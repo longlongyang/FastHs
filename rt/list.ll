@@ -216,3 +216,18 @@ done:
   ret %fast.list %res
 }
 @.list_bounds = private constant [25 x i8] c"packed list index bounds\00"
+
+; A cons chain is copied once and the second reverse just flips the view.
+; Derive the launch count from this very view, never from a user argument.
+define internal %fast.list @fh_parallel_pack(%fast.list %xs, i64 %stride) alwaysinline nounwind {
+entry:
+  %span = extractvalue %fast.list %xs, 1
+  %linked = icmp eq i64 %span, 0
+  br i1 %linked, label %pack, label %borrow
+pack:
+  %rev = call %fast.list @fh_list_reverse(%fast.list %xs, i64 %stride)
+  %forward = call %fast.list @fh_list_reverse(%fast.list %rev, i64 %stride)
+  ret %fast.list %forward
+borrow:
+  ret %fast.list %xs
+}

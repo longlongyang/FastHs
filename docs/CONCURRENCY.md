@@ -39,9 +39,36 @@ A 1,024-slot FIFO supports the full 64-bit `Int` domain. Send waits for space an
 
 MirCheck R11 checks the specialized call graph at every optimization level. Callbacks may borrow immutable lists, strings and ADTs. Results must be region-free, including tuples and value ADTs. Workers cannot capture even a nested `Ref`, mutate a buffer, allocate in a region, enter another scope, perform ordinary I/O or call foreign code. Channel callbacks can sequence their own endpoint operations. The owner is the only thread allowed to enter the FastHs runtime from external C code. A trap is process-fatal. Only the first reporter flushes buffered output.
 
-Each lifted worker has an explicit index and captures. LLVM emits a direct `fastcc` call per item inside one native callback per nonempty range. A lazy pool reserves an initial range for each participant, then distributes disjoint ranges by atomic fetch-add. The same mutex publishes the stack capture record and joins all helpers before the owner may reuse storage. The pool persists between scopes and joins its threads on normal exit. No general-purpose heap allocation is requested per task. Native libraries manage thread resources, including a 16 MiB stack reservation per helper. Deep recursion can still exhaust a stack.
+Each lifted worker has an explicit input and captures. Scalar loops call specialized `fastcc` functions directly. The pool starts lazily and balances ranges with work stealing. The same mutex publishes the stack capture record and joins all helpers before the owner may reuse storage. The pool persists between scopes and joins its threads on normal exit. No general-purpose heap allocation is requested per task. Native libraries manage thread resources, including a 16 MiB stack reservation per helper. Deep recursion can still exhaust a stack.
 
-Each channel cursor has one writer. A release store publishes a slot and an acquire load precedes its consumption. Publishing the read cursor in the reverse direction permits slot reuse. The close bit shares a word with its cursor so EOF cannot overtake the last item.
+Each endpoint owns its cursor. Each slot has an atomic occupancy flag. A release store publishes a slot and an acquire load precedes its consumption. The reverse handoff permits slot reuse. After acquiring the producer close flag the consumer rechecks the slot so EOF cannot overtake the last item. The next scope clears abandoned slots only after both endpoints join.
+
+## SIMD, fusion and CPU selection
+
+```haskell
+energy :: Int -> [Int] -> Int
+energy workers xs = sum (parMap workers (\x -> x*x + 3) xs)
+```
+
+Call `energy` inside `withRegion`. For a packed list, the launch wrapper derives the count and the direction from the very same list view. Its ranges are disjoint subsets of that count. The generated loop loads the input directly and each thread accumulates into a private integer. No mapped list or per-element index check is needed. Ordinary indexing inside the callback still checks bounds. A linked input needs one packing pass. A shared result that other code reads still requires storage.
+
+The specializer fuses an immediate `Int` sum over `parMap` or `parGenerate`, including a single-use binding followed by a sum. `[lo..hi]` with `Int` endpoints can also disappear from the fused path. Integer additions wrap modulo 2^64. Floating reductions keep their original order. The compiler emits explicit vector IR at `-O2` for straight-line arithmetic with homogeneous inputs, captures and results of type `Int`, `Float` or `Double`. It rounds down each chunk to whole vectors and runs a scalar tail. Complex callbacks retain their ordinary scalar implementation and LLVM can still optimize them. No fast-math flags are required.
+
+For consecutive indices only, the compiler can prove a polynomial degree bound by examining every instruction. Constants and captures have degree 0, the index has degree 1, sums use the maximum and multiplication adds degrees. Any branch, unrecognized operation, bitwise operation or degree above 2 rules out this shortcut. For a proven quadratic or simpler expression the sum is `n*p(0) + C(n,2)*Δp(0) + C(n,3)*Δ²p(0)`. Denominators cancel before unsigned modular multiplication. The caller validates the worker count and evaluates this constant-size expression without starting the pool. A packed list never qualifies by its contents.
+
+| Option | Behavior |
+|---|---|
+| `-O2` on x86-64 | Emit baseline, AVX2 and AVX-512 range kernels. Choose once per launch using cached CPUID and XCR0 checks. The baseline remains legal on older machines. |
+| `-march=native` | Ask Clang to target the build CPU. Use the executable only on a compatible host. |
+| `-march=x86-64`, `-march=x86-64-v3`, `-march=x86-64-v4` | Build for one fixed x86-64 target. With `-S`, pass the same flag to the final Clang invocation. |
+| `FASTHS_SIMD=baseline` or `avx2` | Cap the portable dispatcher for diagnosis. Cannot enable unsupported instructions or downgrade a fixed-target executable. |
+| `FASTHS_AFFINITY=compact` or `spread` | Best-effort pinning for helpers on Linux and single-group Windows within the available CPU mask. The caller remains unpinned. Other platforms use OS scheduling. |
+| `FASTHS_WAIT=umwait` | Opt into bounded WAITPKG waits on x86 hosts exposing that capability. Recheck the slot after arming the monitor and on every wake. Leave unset on VMs with unreliable feature exposure. |
+| `FASTHS_STEAL=rtm` | Experimental. If the CPU exposes Intel TSX RTM without the always-abort bit, attempt a transactional steal. No user code enters the transaction. Abort falls directly back to CAS. Off by default. |
+
+Default affinity is OS-managed and default channel waits use spin, yield and sleep. Helpers drain the front of a per-worker deque and steal from the back, preferring workers reporting the same NUMA node on Linux and Windows. This is a scheduling hint. The runtime does not migrate pages, and missing topology information still permits stealing. Each owner has a reserved initial slice. By default, each remaining index is claimed with one CAS on the pair of deque ends. No work is pushed during a scope, and a deque is never recycled until join.
+
+Inspect [regressions](../tests/ok/parallel_simd.hs) and [benchmark results](BENCHMARKS.md). On Linux run `sh tests/sanitize_parallel.sh` after a build to instrument both the scheduler and the generated machine-code inputs.
 
 ## GHC regressions
 

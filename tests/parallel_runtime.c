@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 /* Native adversarial checks independent of FastHs code generation.
    Include the scheduler so the wraparound test can seed private cursors. */
 #include <assert.h>
@@ -47,9 +50,86 @@ static void transfer(const void *context, void *output, int64_t lo, int64_t hi) 
     }
 }
 
+/* Hold the first worker until the opposite end of its queue is stolen.
+   Its reserved slice cannot be claimed by another participant. */
+static _Atomic int blocked, stolen;
+static void uneven(const void *ctx, void *out, int64_t lo, int64_t hi) {
+    unsigned spins = 0;
+    if (lo == 0) {
+        atomic_store(&blocked, 1);
+        while (!atomic_load(&stolen)) backoff(&spins);
+    } else if (lo == 8) {
+        while (!atomic_load(&blocked)) backoff(&spins);
+    } else if (lo == 7) {
+        atomic_store(&stolen, 1);
+    }
+    mark(ctx, out, lo, hi);
+}
+
+/* Hold the consumer until the producer has published a full ring.
+   Return without draining any slots. The next scope must start empty. */
+static _Atomic unsigned full_ring;
+static void abandon(const void *ctx, void *out, int64_t lo, int64_t hi) {
+    (void)ctx; (void)out; (void)hi;
+    if (lo == 0) {
+        for (int i = 0; i < (int)CHANNEL_SIZE; ++i) assert(fast_rt_channel_send(i));
+        atomic_store(&full_ring, 1);
+        assert(!fast_rt_channel_send(42));
+    } else {
+        unsigned spins = 0;
+        while (!atomic_load(&full_ring)) backoff(&spins);
+    }
+}
+
+static void topology_and_masks(void) {
+    unsigned all = ~0u;
+    assert(lane_count(0, all, ~0ULL) == 2);
+    assert(lane_count(all, all, 2) == 2);
+    assert(lane_count(all, 0, 6) == 2);
+    assert(lane_count(all, all, 6) == 4);
+    assert(lane_count(all, all & ~(1u<<17), 230) == 4);
+    assert(lane_count(all, all, 230) == 8);
+    for (int policy = 1; policy <= 2; ++policy) {
+        pin_policy = policy;
+        for (unsigned n = 1; n <= 64; ++n) {
+            uint64_t seen = 0;
+            for (unsigned i = 0; i < n; ++i) {
+                unsigned pos = placement_index(i, n);
+                assert(pos < n && !(seen & (UINT64_C(1) << pos)));
+                seen |= UINT64_C(1) << pos;
+            }
+        }
+    }
+    pin_policy = 0;
+    for (unsigned i = 1; i <= 64; ++i) {
+        assert(split(INT64_MAX, i, i) == INT64_MAX);
+        for (unsigned j = 0; j < i; ++j)
+            assert(split(INT64_MAX, j, i) < split(INT64_MAX, j+1, i));
+    }
+}
+
+static void series_oracle(void) {
+    const uint64_t a = UINT64_C(0x8273412cedbadfed), b = ~UINT64_C(19), c = 441;
+    uint64_t sum = 0;
+    for (uint64_t i = 0; i < 65536; ++i) {
+        assert(fast_rt_quadratic(i, c, a+b+c, 4*a+2*b+c) == sum);
+        sum += (a*i+b)*i+c;
+    }
+    /* Precomputed with arbitrary precision, including binomial factors
+       that would overflow a 64-bit intermediate before division. */
+    assert(fast_rt_quadratic(INT64_MAX, c, a+b+c, 4*a+2*b+c) ==
+           UINT64_C(13658501583661768262));
+}
+
 int main(void) {
     static int64_t values[8192];
-    int64_t n = 4;
+    topology_and_masks();
+    series_oracle();
+    int64_t n = 16;
+    fast_rt_parallel(2, n, uneven, &n, values, 0);
+    assert(atomic_load(&stolen));
+    for (int i = 0; i < 16; ++i) assert(atomic_exchange(&hits[i], 0) == 1);
+    n = 4;
     fast_rt_parallel(4, n, rendezvous, &n, values, 0);
     assert(atomic_load(&arrived) == 4);
     for (int i = 0; i < 4; ++i) assert(atomic_exchange(&hits[i], 0) == 1);
@@ -62,9 +142,12 @@ int main(void) {
         }
         if (k % 32 == 0) fast_rt_parallel(2, 2, transfer, &n, 0, 1);
     }
+    fast_rt_parallel(2, 2, abandon, 0, 0, 1);
+    n = 0;
+    fast_rt_parallel(2, 2, transfer, &n, 0, 1);
     /* Cross both the ring and 63-bit cursor boundary. */
-    atomic_store(&channel.write, INDEX_MASK - 1);
-    atomic_store(&channel.read, INDEX_MASK - 1);
+    channel.write = channel.read = INDEX_MASK - 1;
+    atomic_store(&channel.closed, 0);
     for (int i = 0; i < 5; ++i) {
         role = PRODUCER;
         assert(fast_rt_channel_send(i));

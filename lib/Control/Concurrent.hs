@@ -6,13 +6,22 @@ module Control.Concurrent
 parGenerate :: Int -> Int -> (Int -> a) -> [a]
 parGenerate = _primitive "fast.parGenerate"
 
--- Pack linked inputs once. Packed and reverse-packed inputs are borrowed.
+-- The compiler derives the count from this exact list, packs cons cells
+-- once and borrows either direction of a packed view until the join.
 parMap :: Int -> (a -> b) -> [a] -> [b]
-parMap workers f xs =
-  let linked = primListSpan xs == 0
-      packed = if linked then reverse xs else xs
-      n = abs (primListSpan packed)
-  in parGenerate workers n (\i -> f (primPackedAt packed (if linked then n - i - 1 else i)))
+parMap = _primitive "fast.parMap"
+
+-- Internal targets of sum fusion. Only Int addition is reassociated.
+parSumMap :: Int -> (a -> Int) -> [a] -> Int
+parSumMap = _primitive "fast.parSumMap"
+
+parSumIndices :: Int -> Int -> (Int -> Int) -> Int
+parSumIndices = _primitive "fast.parSumIndices"
+
+parSumFromTo :: Int -> (Int -> Int) -> Int -> Int -> Int
+parSumFromTo w f lo hi =
+  let n = if hi < lo then 0 else hi - lo + 1
+  in parSumIndices w n (\i -> f (lo + i))
 
 -- Thunks are explicit because function arguments are strict.
 parPair :: (() -> a) -> (() -> b) -> (a, b)

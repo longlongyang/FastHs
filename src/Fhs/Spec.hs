@@ -1275,7 +1275,16 @@ substLinearListUse allowSink x fvE repl e0@(Exp ty loc nd) =
 
 tryInlineLinearListLet :: Str -> Exp -> Exp -> Maybe Exp
 tryInlineLinearListLet x e b =
-  if not (isFusableListProducer e) then Nothing
+  if isParallelProducer e then
+    let isSum body =
+          case stripCAnn body of
+            Exp t _ (CApp (Exp _ _ (CGlobal g ts)) [arg]) ->
+              case stripCAnn arg of
+                Exp _ _ (CVar nm) -> strEq x nm && isIntTy t && isListSumNumFn t g ts
+                _ -> elemStr g ["FastPrelude.return","FastPrelude.pure","FastPrelude.printInt"] && isSum arg
+            _ -> False
+    in if isSum b then substLinearListUse True x (freeVarsExp e) e b else Nothing
+  else if not (isFusableListProducer e) then Nothing
   else if countFreeVar x b /= 1 then Nothing
   else substLinearListUse (isTransformedListExp e) x (freeVarsExp e) e b
 
@@ -1330,6 +1339,35 @@ listElemTyFromExp e =
   case eTy (stripCAnn e) of
     TCon c [et] | strEq c tyConList -> Just et
     _ -> Nothing
+
+isParallelProducer :: Exp -> Bool
+isParallelProducer e =
+  case stripCAnn e of
+    Exp _ _ (CApp (Exp _ _ (CGlobal g _)) [_, _, _]) ->
+      strEq g "Control.Concurrent.parMap" || strEq g "Control.Concurrent.parGenerate"
+    _ -> False
+
+-- Match the resolved primitive and retain the original strict operand order.
+-- A shared list or a floating-point fold always keeps its original semantics.
+fuseParallelSum :: SLoc -> Exp -> SpecState -> Maybe (Exp, SpecState)
+fuseParallelSum loc xs st =
+  let make nm ts args =
+        let ft = foldr TFun tyInt (map eTy args)
+            fn = Exp ft loc (CGlobal (strAppend "Control.Concurrent." nm) ts)
+        in Just (Exp tyInt loc (CApp fn args), st)
+  in case stripCAnn xs of
+       Exp _ _ (CApp (Exp _ _ (CGlobal g ts)) [w, a, b]) ->
+         case (lookupPrim (spTables st) g, ts) of
+           (Just p, [et, result]) | strEq p "fast.parMap" && isIntTy result ->
+             case stripCAnn b of
+               Exp _ _ (CApp (Exp _ _ (CGlobal en tys)) [lo, hi]) |
+                 strEq en "FastPrelude.enumFromTo" && isIntTyList tys ->
+                   make "parSumFromTo" [] [w, a, lo, hi]
+               _ -> make "parSumMap" [et] [w, a, b]
+           (Just p, [result]) | strEq p "fast.parGenerate" && isIntTy result ->
+             make "parSumIndices" [] [w, a, b]
+           _ -> Nothing
+       _ -> Nothing
 
 fuseListCall :: SLoc -> Ty -> Str -> [Ty] -> [Exp] -> SpecState -> Maybe (Exp, SpecState)
 fuseListCall loc ty g gts args st =
@@ -1456,6 +1494,7 @@ fuseListCall loc ty g gts args st =
       _ -> Nothing
   else if isListSumNumFn ty g gts then
     case args of
+      [xs0] | isIntTy ty && isParallelProducer xs0 -> fuseParallelSum loc xs0 st
       [xs0] | isFusableListProducer xs0 ->
         let addG = Exp (TFun ty (TFun ty ty)) loc (CGlobal "FastPrelude.+" [ty])
             zeroE = numLitExpForTy loc ty 0
@@ -2297,19 +2336,28 @@ decimalBits = _primitive "fast.decimalBits"
 -- Lift a specialized callback with an explicit index and its read-only
 -- captures. Always produce a named entry, even for inlined lambdas/primitives.
 specParallel :: SLoc -> Ty -> ParMode -> Atom -> Atom -> Val -> SpecState -> (FExp, SpecState)
-specParallel loc ty mode workers count task st =
-  case repArrows (tblTypeEnv (spTables st)) ty of
-    (_, TCon nm [et]) | strEq nm tyConList ->
-      let (ret, st1) = mtyOf loc et st
-          (index, st2) = freshFVar "index" MInt st1
-          name = strAppend "worker_" (fst index)
-          (task1, captures, st3) = freshenVal task st2
-          (body, st4) = applyVal False loc task1 [VAtom (AVar index)] st3
-          SpecState cp ls lm ds memo hc fs nf nv ne = st4
-          fn = FFun name (index : captures) ret False body
-      in (FParallel mode name workers count (leavesVal task),
-          SpecState cp ls lm ds memo hc (fn : fs) nf nv ne)
-    _ -> dieLoc loc "parallel primitive must return a list"
+specParallel loc ty mode workers source task st =
+  let result = snd (repArrows (tblTypeEnv (spTables st)) ty)
+      et = case result of
+             TCon nm [t] | not (parReduces mode) && strEq nm tyConList -> t
+             _ | parReduces mode && isIntTy result -> tyInt
+             _ -> dieLoc loc "invalid parallel result type"
+      (ret, st1) = mtyOf loc et st
+      input = if parReadsList mode then
+                case atomMTy source of
+                  MList i -> case listElement (nth (spLayouts st1) i) of
+                               Just t -> t
+                               _ -> dieLoc loc "invalid parMap layout"
+                  _ -> dieLoc loc "parMap requires a list"
+              else MInt
+      (index, st2) = freshFVar "index" input st1
+      name = strAppend "worker_" (fst index)
+      (task1, captures, st3) = freshenVal task st2
+      (body, st4) = applyVal False loc task1 [VAtom (AVar index)] st3
+      SpecState cp ls lm ds memo hc fs nf nv ne = st4
+      fn = FFun name (index : captures) ret False body
+  in (FParallel mode name workers source (leavesVal task),
+      SpecState cp ls lm ds memo hc (fn : fs) nf nv ne)
 
 callClo :: Bool -> SLoc -> Head -> [Val] -> SpecState -> (FExp, SpecState)
 callClo inReg loc h vs st =
@@ -2331,10 +2379,13 @@ callClo inReg loc h vs st =
                   _ -> dieLoc eloc "foreign import dynamic requires FunPtr as first argument"
               else
                 (FPrim (strConcat ["ffi.call:", ent, ":", retDesc, ":", strJoin "," argDescs]) cAtoms, st)
-         else if strEq p "fast.parGenerate" || strEq p "fast.parChannel" then
+         else if elemStr p ["fast.parGenerate", "fast.parChannel", "fast.parMap", "fast.parSumMap", "fast.parSumIndices"] then
            if not inReg then dieLoc eloc "parallel scope requires withRegion and cannot be nested in a worker"
            else case vs of
              [VAtom w, VAtom n, task] | strEq p "fast.parGenerate" -> specParallel eloc ty ParRange w n task st
+             [VAtom w, VAtom n, task] | strEq p "fast.parSumIndices" -> specParallel eloc ty ParRangeSum w n task st
+             [VAtom w, task, VAtom xs] | strEq p "fast.parMap" -> specParallel eloc ty ParMap w xs task st
+             [VAtom w, task, VAtom xs] | strEq p "fast.parSumMap" -> specParallel eloc ty ParMapSum w xs task st
              [task] | strEq p "fast.parChannel" -> specParallel eloc ty ParChannel (AInt 2) (AInt 2) task st
              _ -> dieLoc eloc "invalid parallel primitive arguments"
          else if strEq p "fast.withRegion" then

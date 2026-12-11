@@ -365,24 +365,31 @@ checkRhs fnName layouts funMap ctx dst rhs =
       else checkPrimRhs fnName layouts dst p (map operandMTy ops)
 
     RParallel mode callee w n captures ->
-      case (smLookup callee funMap, mvTy dst) of
-        (Just worker, MList i) ->
+      case smLookup callee funMap of
+        Just worker ->
           let args = map operandMTy captures
-              -- Bound the launch wrapper's stack record as well as MIR locals.
               capSize t = if passByVal layouts t then max 8 (mtySize layouts t) else 8
+              element (MList i) | i >= 0 && i < length layouts = listElement (nth layouts i)
+              element _ = Nothing
+              input = if parReadsList mode then element (operandMTy n)
+                      else if mtyEq (operandMTy n) MInt then Just MInt else Nothing
               validSize = case (mode, w, n) of
                             (ParChannel, OInt 2, OInt 2) -> True
                             (ParChannel, _, _) -> False
-                            _ -> mtyEq (operandMTy w) MInt && mtyEq (operandMTy n) MInt
-              retOK = case listElement (nth layouts i) of
-                        Just t -> mtyEq t (mfRet worker)
+                            _ -> mtyEq (operandMTy w) MInt
+              retOK = if parReduces mode then mtyEq (mvTy dst) MInt && mtyEq (mfRet worker) MInt
+                      else case element (mvTy dst) of
+                             Just t -> mtyEq t (mfRet worker)
+                             _ -> False
+              sigOK = case input of
+                        Just t -> mtyListEq (t : args) (map mvTy (mfParams worker))
                         _ -> False
+              frame = sum (map capSize args) + (if parReadsList mode then 16 else 0)
           in if not (ccInRegion ctx) then failInFun fnName "parallel allocation outside of any region"
-             else if not validSize || not retOK || not (mtyListEq (MInt : args) (map mvTy (mfParams worker)))
-                  then failInFun fnName "parallel worker signature mismatch"
+             else if not validSize || not retOK || not sigOK then failInFun fnName "parallel worker signature mismatch"
              else if not (isRegionFree layouts (mfRet worker)) then Left "parallel worker result must be region-free"
-             else if any (containsRef layouts []) args then Left "parallel worker cannot capture Ref"
-             else if sum (map capSize args) > ccFrame ctx then Left "parallel captures exceed the stack frame limit"
+             else if any (containsRef layouts []) (operandMTy n : args) then Left "parallel worker cannot capture Ref"
+             else if frame > ccFrame ctx then Left "parallel captures exceed the stack frame limit"
              else checkEffects (Just mode) funMap [callee]
         _ -> failInFun fnName "unknown worker or invalid parallel result"
 
@@ -507,7 +514,7 @@ workerPrim mode p =
              "fast.ioHasErr", "fast.ioZero", "fast.zeroVal"] ||
   (case mode of
      ParChannel -> channelPrim p
-     ParRange -> False) ||
+     _ -> False) ||
   (case floatPrim p of
      Just (_, FPRead) -> False
      Just (_, FPPrint) -> False

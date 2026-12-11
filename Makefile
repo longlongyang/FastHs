@@ -23,7 +23,7 @@ all: bin/fhs rt/fastrt.o rt/parallel.o bin/fhsi bin/fhsfmt bin/fhsls
 rt/fastrt.o: rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 	"$(CLANG)" -O2 -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -c rt/fastrt.c -o rt/fastrt.o
 
-rt/parallel.o: rt/parallel.c
+rt/parallel.o: rt/parallel.c rt/parallel_cpu.inc
 	"$(CLANG)" -O2 -pthread -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -c $< -o $@
 
 bin/fhsi: bin/fhs rt/fastrt.o src/Fhsi.hs src/Fhs/Util.hs rt/fhsi_term.c

@@ -4,7 +4,35 @@
 
 # FastHs Benchmarks
 
-## December 12, 2026 scoped parallelism and channel throughput
+## December 12, 2026 work stealing, SIMD and loop fusion
+
+Compared `6be1fca` and this version. Each checkout used its own compiler, standard library and runtime to build identical sources at the default `-O2`. Linux x86-64 VM, Intel Xeon Platinum 8573C, 9 available logical CPUs, Clang 19.1.7. Compute cases request 8 participants. The channel has one producer and one consumer. The harness shuffles cases, alternates which version runs first and checks every checksum. Each median covers nine whole-process timings after one warm-up, including startup, input preparation and exit. Compilation is excluded. Pinning, RTM and UMWAIT were off.
+
+| Workload | Inputs | Prior ms | Current ms | Speedup |
+|---|---:|---:|---:|---:|
+| 64-bit hash | 100M | 35.301 | 9.318 | 3.79× |
+| Packed, sum of squares plus offset | 4M × 8 | 46.494 | 18.755 | 2.48× |
+| Range, quadratic | 4M × 8 | 73.783 | 1.209 | 61.04× |
+| Range, XOR | 4M × 8 | 78.914 | 4.394 | 17.96× |
+| Channel | 1M messages | 55.676 | 26.317 | 2.12× |
+| 64-bit hash | 100M | 30.970 | 10.342 | 2.99× |
+| Packed, sum of squares plus offset | 4M × 25 | 95.980 | 24.727 | 3.88× |
+| Range, quadratic | 4M × 25 | 178.577 | 1.307 | 136.61× |
+| Range, XOR | 4M × 25 | 174.808 | 8.852 | 19.75× |
+| Channel | 1M messages | 70.859 | 27.829 | 2.55× |
+
+The quadratic progression exceeds 100× at the larger size because a proven finite-difference identity eliminates both traversal and allocation. Process startup matters more for smaller sizes. The packed case must read real inputs. The XOR case rules out the shortcut and still visits every index. Hash and channel sizes are identical across both runs and show scheduling variability. A speedup on a progression does not predict speedups for arbitrary code.
+
+The [fusion benchmark](../bench/fasths/fused.hs) changes an offset on every iteration and initializes the packed input once. The harness also checks the quadratic cases using arbitrary-precision Python formulas truncated to 64 bits. To reproduce from a built checkout run the following commands.
+
+```sh
+git worktree add --detach ../FastHs-before 6be1fca
+make -C ../FastHs-before bin/fhs rt/fastrt.o rt/parallel.o
+python3 bench/compare_parallel.py ../FastHs-before
+python3 bench/compare_parallel.py ../FastHs-before --repeat 25
+```
+
+## December 12, 2026 initial parallel runtime (`6be1fca`)
 
 Linux x86-64 VM, Intel Xeon Platinum 8573C, 9 logical CPUs available, Debian Clang 19.1.7 and FastHs `-O2`. Run `RUNS=9 python3 bench/parallel.py`. One warm-up precedes nine samples per configuration in alternating order. Medians include process startup and thread shutdown.
 

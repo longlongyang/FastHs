@@ -480,7 +480,17 @@ otherWidth :: FPWidth -> FPWidth
 otherWidth F32 = F64
 otherWidth F64 = F32
 
-data ParMode = ParRange | ParChannel
+data ParMode = ParRange | ParChannel | ParMap | ParMapSum | ParRangeSum
+
+parReadsList :: ParMode -> Bool
+parReadsList ParMap = True
+parReadsList ParMapSum = True
+parReadsList _ = False
+
+parReduces :: ParMode -> Bool
+parReduces ParMapSum = True
+parReduces ParRangeSum = True
+parReduces _ = False
 
 data MTy
   = MInt

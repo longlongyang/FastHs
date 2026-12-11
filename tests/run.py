@@ -1126,10 +1126,58 @@ def fhsls_test(tmp):
 
 def parallel_runtime_test(tmp):
     exe = tmp / ("parallel_runtime" + EXT)
-    flags = ["-fms-runtime-lib=dll"] if WIN else ["-pthread"]
+    flags = ["-fms-runtime-lib=dll", "-Wl,/nodefaultlib:libcmt"] if WIN else ["-pthread"]
     checked([CLANG, "-O2", *flags, TESTS / "parallel_runtime.c", "-o", exe])
     out = checked([exe], timeout=45)
     check("native worker overlap, exact coverage, FIFO and cursor wrap", out.strip() == b"parallel runtime OK", out)
+
+
+def simd_test(tmp):
+    src = TESTS / "ok" / "parallel_simd.hs"
+    exe = tmp / ("ok_parallel_simd_O2" + EXT)
+    expected = src.with_suffix(".out").read_bytes()
+    ir = exe.with_suffix(".ll").read_text(encoding="utf-8")
+    check("packed Int/Float/Double SIMD and scalar tails",
+          " = fmul <" in ir and " x float> " in ir and " x double> " in ir and
+          " = mul <" in ir and "label %tail" in ir)
+    check("guarded sum fusion and bounded-degree reduction",
+          "call i64 @fast_rt_sum(" in ir and "call i64 @fast_rt_series(" in ir and
+          "call i64 @llvm.vector.reduce.add." in ir)
+    for cap in ("baseline", "avx2"):
+        actual = checked([exe], env=dict(ENV, FASTHS_SIMD=cap), timeout=45)
+        check(f"SIMD capability ceiling {cap}", actual == expected, actual)
+    for flag in ("-march=invalid", "-march=native -march=x86-64"):
+        proc = run([FHS, *flag.split(), "-S", src, "-o", tmp / "bad.ll"])
+        check(f"reject {flag}", proc.returncode != 0 and b"CPU target" in proc.stderr)
+    # Compile for all supported ISAs but never run an unsupported binary.
+    native = tmp / ("native_simd" + EXT)
+    checked([FHS, "-O2", "-march=native", src, "-o", native])
+    check("native CPU SIMD", checked([native], timeout=45) == expected)
+    guard = tmp / "packed.hs"
+    guard.write_text(
+        "module Main where\nimport Control.Concurrent\n"
+        "main :: IO ()\nmain = withRegion 65536 $ do\n"
+        "  n <- readInt\n  let xs = parGenerate 1 n (\\i -> i+1)\n"
+        "  printInt (sum (parMap 3 (\\x -> x*x+3) xs))\n", encoding="utf-8")
+    path = tmp / "packed.ll"
+    checked([FHS, "-O2", "-S", guard, "-o", path])
+    code = path.read_text(encoding="utf-8")
+    check("packed fusion borrows input and eliminates map allocation and element checks",
+          code.count("call %fast.list @fh_list_alloc(") == 1 and
+          "call ptr @fh_packed_at(" not in code and "call i64 @fast_rt_sum(" in code and
+          "call i64 @fast_rt_series(" not in code)
+    if "call ptr @fast_rt_select" in ir:
+        check("portable dispatch covers v3/v4", "+avx2" in ir and "+avx512dq" in ir)
+        for arch in ("x86-64", "x86-64-v3", "x86-64-v4"):
+            app = tmp / (arch + EXT)
+            checked([FHS, "-O2", f"-march={arch}", guard, "-o", app])
+            check(f"static {arch} compiles with no dispatcher",
+                  "call ptr @fast_rt_select" not in app.with_suffix(".ll").read_text(encoding="utf-8"))
+    for setting, value in (("FASTHS_AFFINITY", "compact"), ("FASTHS_AFFINITY", "spread"),
+                           ("FASTHS_STEAL", "rtm"), ("FASTHS_WAIT", "umwait")):
+        args = dict(ENV, **{setting: value})
+        check(f"{setting}={value} or CPU fallback", checked([tmp / ("parallel_runtime" + EXT)],
+              env=args, timeout=45).strip() == b"parallel runtime OK")
 
 
 def suite(tmp):
@@ -1150,6 +1198,7 @@ def suite(tmp):
                     program(src, opt, tmp)
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
                     check(f"{src.name} (-{opt})", False, e)
+    simd_test(tmp)
     ffi_test(tmp)
     fhsi_test(tmp)
     fhsfmt_test(tmp)

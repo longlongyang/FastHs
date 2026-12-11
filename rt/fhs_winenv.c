@@ -201,3 +201,15 @@ void fhs_ensure_msvc_env(void) {
 #else
 void fhs_ensure_msvc_env(void) {}
 #endif
+
+/* Distinguish Intel and Apple Silicon without embedding the build host in
+   the bootstrap seed. This helper is linked only into the compiler. */
+#include <stdint.h>
+int64_t fhs_target_x64(int64_t unused) {
+    (void)unused;
+#if defined(__x86_64__) || defined(_M_X64)
+    return 1;
+#else
+    return 0;
+#endif
+}

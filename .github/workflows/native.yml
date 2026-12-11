@@ -22,13 +22,11 @@ jobs:
         run: |
           $env:CLANG = "$env:ProgramFiles\LLVM\bin\clang.exe"
           .\bootstrap\build.ps1 -Check -Test
-      - name: Stress scoped workers under sanitizers
+      - name: Check worker queues and generated SIMD under sanitizers
         if: runner.os == 'Linux'
         run: |
-          for sanitizer in address,undefined thread; do
-            clang -O1 -g -pthread -fno-omit-frame-pointer -fsanitize="$sanitizer" -fno-sanitize-recover=all tests/parallel_runtime.c -o build/par-check
-            timeout 60s build/par-check
-          done
+          sh tests/sanitize_parallel.sh
+          python3 tests/check_series.py
       - name: Measure standard native workloads against C
         shell: bash
         env:

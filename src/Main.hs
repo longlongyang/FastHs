@@ -33,7 +33,7 @@ defaultOpts :: Opts
 defaultOpts = Opts [] [] [] Nothing 2 False 65536 Nothing False False False False False False False ReplNone [] 268435456 Nothing
 
 usage :: Str
-usage = "usage: fhs [-iDIR]... [-DNAME[=VAL]]... [-lLIB]... [-LDIR]... [-o OUT] [-O0|-O1|-O2] [-S] [-Wall] [--max-frame=N] [--pool=BYTES] [--dump-tokens|--dump-ast|--dump-core|--dump-first|--dump-mir] [--selftest-mircheck] FILE.hs|FILE.lhs|Module [EXTRA.c|EXTRA.o]..."
+usage = "usage: fhs [-iDIR]... [-DNAME[=VAL]]... [-lLIB]... [-LDIR]... [-o OUT] [-O0|-O1|-O2] [-march=native|x86-64|x86-64-v3|x86-64-v4] [-S] [-Wall] [--max-frame=N] [--pool=BYTES] [--dump-tokens|--dump-ast|--dump-core|--dump-first|--dump-mir] [--selftest-mircheck] FILE.hs|FILE.lhs|Module [EXTRA.c|EXTRA.o]..."
 
 isLinkExtraFile :: Str -> Bool
 isLinkExtraFile s =
@@ -83,6 +83,11 @@ parseArgs (a : rest) o@(Opts incs defs extras out lvl onlyLL mf pool dTok dAst d
     let d = strDrop 2 a
     in if strNull d then parseArgs rest o
        else parseArgs rest (Opts incs (defs ++ [parseDefArg d]) extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+  else if strStartsWith "-march=" a then
+    if not (elemStr a ["-march=native","-march=x86-64","-march=x86-64-v3","-march=x86-64-v4"])
+       then die (strAppend "unsupported CPU target: " a)
+    else if any (strStartsWith "-march=") extras then die "multiple CPU targets"
+    else parseArgs rest (Opts incs defs (a : extras) out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
   else if strStartsWith "-l" a || strStartsWith "-L" a || strStartsWith "-Wl," a then
     parseArgs rest (Opts incs defs (extras ++ [a]) out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
   else if strStartsWith "-o" a then
@@ -161,6 +166,7 @@ winAutoLibs mprog =
       needBcr = mprogHasFfiSym "BCryptGenRandom" mprog
   in (if needWs2 then ["-lws2_32"] else []) ++ (if needBcr then ["-lbcrypt"] else [])
 
+foreign import ccall "fhs_target_x64" fhsTargetX64 :: Int -> Int
 foreign import ccall "fhs_ensure_msvc_env" fhsEnsureMsvcEnv :: IO ()
 
 discoverFastHsDir :: Bool -> IO Str
@@ -181,7 +187,16 @@ linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
   let outArg = case out of { Just p -> path p; Nothing -> if windows then "a.exe" else "a.out" }
       path = hostPath windows
       (llPath, binPath) = outputPaths windows outArg
-  emitLLVMToFile rtDir llPath mprog
+      x64 = fhsTargetX64 0 == 1
+      width = if lvl < 2 then 0
+              else if elemStr "-march=x86-64-v4" extras then 8
+              else if elemStr "-march=x86-64-v3" extras then 4
+              else if elemStr "-march=x86-64" extras || not x64 then 2
+              else if elemStr "-march=native" extras then 4
+              else 1
+  when (not x64 && any (strStartsWith "-march=x86-64") extras) $
+    die "x86-64 target requires an x86-64 host"
+  emitLLVMToFile width rtDir llPath mprog
   if not onlyLL then do
     cc <- getEnv "CLANG"
     let rtSrc = pathJoin rtDir "fastrt.c"
