@@ -4,9 +4,22 @@
 
 # FastHs Benchmarks
 
+## December 12, 2026 parallel hardware defaults
+
+On the same Xeon Platinum 8573C VM as the next comparison, each workload was compiled once. Three runtime configurations rotated on the same binary. Each cell is the whole-process median in milliseconds over 21 runs after one warm-up. Every checksum was verified. Compute cases used eight participants.
+
+| Workload | New defaults | Pinning, UMWAIT and RTM off | `FASTHS_HW=off` |
+|---|---:|---:|---:|
+| 64-bit hash, 100M inputs | 9.007 | 11.129 | 31.792 |
+| Packed, sum of squares plus offset, 4M × 25 | 24.176 | 23.991 | 28.424 |
+| Range, XOR, 4M × 25 | 9.319 | 9.544 | 20.810 |
+| Channel, 1M messages | 10.502 | 29.141 | 33.551 |
+
+The first two columns both allowed automatic AVX-512 dispatch. The second used `FASTHS_AFFINITY=off FASTHS_WAIT=off FASTHS_STEAL=off` to match the previous policy. The last also capped SIMD at baseline. Compared with the previous policy, channel throughput reached 2.77× and the packed sum took 0.8% longer. These figures measure the combined settings and depend on workload and scheduling.
+
 ## December 12, 2026 work stealing, SIMD and loop fusion
 
-Compared `6be1fca` and this version. Each checkout used its own compiler, standard library and runtime to build identical sources at the default `-O2`. Linux x86-64 VM, Intel Xeon Platinum 8573C, 9 available logical CPUs, Clang 19.1.7. Compute cases request 8 participants. The channel has one producer and one consumer. The harness shuffles cases, alternates which version runs first and checks every checksum. Each median covers nine whole-process timings after one warm-up, including startup, input preparation and exit. Compilation is excluded. Pinning, RTM and UMWAIT were off.
+Compared `6be1fca` and `4d370c8`. Each checkout used its own compiler, standard library and runtime to build identical sources at the default `-O2`. Linux x86-64 VM, Intel Xeon Platinum 8573C, 9 available logical CPUs, Clang 19.1.7. Compute cases request 8 participants. The channel has one producer and one consumer. The harness shuffles cases, alternates which version runs first and checks every checksum. Each median covers nine whole-process timings after one warm-up, including startup, input preparation and exit. Compilation is excluded. Pinning, RTM and UMWAIT were off.
 
 | Workload | Inputs | Prior ms | Current ms | Speedup |
 |---|---:|---:|---:|---:|
@@ -23,13 +36,16 @@ Compared `6be1fca` and this version. Each checkout used its own compiler, standa
 
 The quadratic progression exceeds 100× at the larger size because a proven finite-difference identity eliminates both traversal and allocation. Process startup matters more for smaller sizes. The packed case must read real inputs. The XOR case rules out the shortcut and still visits every index. Hash and channel sizes are identical across both runs and show scheduling variability. A speedup on a progression does not predict speedups for arbitrary code.
 
-The [fusion benchmark](../bench/fasths/fused.hs) changes an offset on every iteration and initializes the packed input once. The harness also checks the quadratic cases using arbitrary-precision Python formulas truncated to 64 bits. To reproduce from a built checkout run the following commands.
+The [fusion benchmark](../bench/fasths/fused.hs) changes an offset on every iteration and initializes the packed input once. The harness also checks the quadratic cases using arbitrary-precision Python formulas truncated to 64 bits. Use the following commands in a built checkout to match the runtime settings of this comparison. Omit the export to measure the new defaults.
 
 ```sh
 git worktree add --detach ../FastHs-before 6be1fca
 make -C ../FastHs-before bin/fhs rt/fastrt.o rt/parallel.o
-python3 bench/compare_parallel.py ../FastHs-before
-python3 bench/compare_parallel.py ../FastHs-before --repeat 25
+(
+  export FASTHS_AFFINITY=off FASTHS_WAIT=off FASTHS_STEAL=off
+  python3 bench/compare_parallel.py ../FastHs-before
+  python3 bench/compare_parallel.py ../FastHs-before --repeat 25
+)
 ```
 
 ## December 12, 2026 initial parallel runtime (`6be1fca`)

@@ -89,18 +89,21 @@ static void topology_and_masks(void) {
     assert(lane_count(all, all, 6) == 4);
     assert(lane_count(all, all & ~(1u<<17), 230) == 4);
     assert(lane_count(all, all, 230) == 8);
-    for (int policy = 1; policy <= 2; ++policy) {
-        pin_policy = policy;
+    Features none = runtime_features(0, 0, 0, 0, 0);
+    assert(none.lanes == 2 && !none.rtm && !none.monitor);
+    assert(!runtime_features(all, all, all, 1u<<11, ~0ULL).rtm);
+    assert(!runtime_features(all, all & ~(1u<<11), all, 0, ~0ULL).rtm);
+    assert(!runtime_features(all, all, all & ~(1u<<5), 0, ~0ULL).monitor);
+    for (enum Affinity policy = PIN_COMPACT; policy <= PIN_SPREAD; ++policy) {
         for (unsigned n = 1; n <= 64; ++n) {
             uint64_t seen = 0;
             for (unsigned i = 0; i < n; ++i) {
-                unsigned pos = placement_index(i, n);
+                unsigned pos = placement_index(i, n, policy);
                 assert(pos < n && !(seen & (UINT64_C(1) << pos)));
                 seen |= UINT64_C(1) << pos;
             }
         }
     }
-    pin_policy = 0;
     for (unsigned i = 1; i <= 64; ++i) {
         assert(split(INT64_MAX, i, i) == INT64_MAX);
         for (unsigned j = 0; j < i; ++j)
@@ -121,12 +124,22 @@ static void series_oracle(void) {
            UINT64_C(13658501583661768262));
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     static int64_t values[8192];
     topology_and_masks();
     series_oracle();
     int64_t n = 16;
     fast_rt_parallel(2, n, uneven, &n, values, 0);
+    if (argc == 2 && strcmp(argv[1], "--policy") == 0) {
+        /* Report the policy for a fully capable CPU on every CI host.
+           The actual workload always runs with the real host's features. */
+        Features max = runtime_features(~0u, ~0u, ~0u, 0, ~0ULL);
+        assert(features.pin == max.pin && features.lanes <= max.lanes);
+        assert(features.monitor <= max.monitor && features.rtm <= max.rtm);
+        printf("%s %s %s %d\n", max.pin == PIN_OFF ? "off" :
+               max.pin == PIN_COMPACT ? "compact" : "spread",
+               max.monitor ? "umwait" : "off", max.rtm ? "rtm" : "off", max.lanes);
+    }
     assert(atomic_load(&stolen));
     for (int i = 0; i < 16; ++i) assert(atomic_exchange(&hits[i], 0) == 1);
     n = 4;

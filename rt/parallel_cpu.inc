@@ -9,12 +9,19 @@
 #define FH_X86 0
 #endif
 
-typedef struct { int lanes, monitor, rtm; } Features;
+enum Affinity { PIN_OFF, PIN_COMPACT, PIN_SPREAD };
+typedef struct {
+    int lanes, monitor, rtm;
+    enum Affinity pin;
+} Features;
 static Features features;
-static int pin_policy;
 
 static int option_is(const char *s, const char *value) {
     return s && strcmp(s, value) == 0;
+}
+
+static int disabled(const char *s) {
+    return option_is(s, "off") || option_is(s, "0") || option_is(s, "false");
 }
 
 /* Factored out so masks from CPUs and restricted VMs can be tested
@@ -27,30 +34,40 @@ static int lane_count(unsigned leaf1, unsigned leaf7, uint64_t xcr0) {
     return 4;
 }
 
+/* Options can only narrow the capabilities advertised by the host.
+   Keep policy separate from probing so tests can simulate CPUID masks. */
+static Features runtime_features(unsigned basic, unsigned b, unsigned c,
+                                 unsigned d, uint64_t state) {
+    Features f = {2, 0, 0, PIN_OFF};
+    if (disabled(getenv("FASTHS_HW"))) return f;
+    const char *policy = getenv("FASTHS_AFFINITY");
+    if (!disabled(policy)) f.pin = option_is(policy, "compact") ? PIN_COMPACT : PIN_SPREAD;
+    const char *cap = getenv("FASTHS_SIMD");
+    f.lanes = lane_count(basic, b, state);
+    if (option_is(cap, "baseline")) f.lanes = 2;
+    if (option_is(cap, "avx2") && f.lanes > 4) f.lanes = 4;
+    f.rtm = (b & (1u<<11)) && !(d & (1u<<11)) && !disabled(getenv("FASTHS_STEAL"));
+    f.monitor = (c & (1u<<5)) && !disabled(getenv("FASTHS_WAIT"));
+    return f;
+}
+
 static void detect_features(void) {
     if (features.lanes) return;
-    features.lanes = 2;
-    const char *policy = getenv("FASTHS_AFFINITY");
-    pin_policy = option_is(policy, "compact") ? 1 : option_is(policy, "spread") ? 2 : 0;
-#if FH_X86
-    unsigned a,b,c,d;
-    if (__get_cpuid_max(0, 0) < 7) return;
-    __cpuid_count(1,0,a,b,c,d);
-    unsigned basic = c;
+    unsigned basic = 0, b = 0, c = 0, d = 0;
     uint64_t state = 0;
-    if (basic & (1u<<27)) {
-        __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
-        state = ((uint64_t)d << 32) | a;
+#if FH_X86
+    if (__get_cpuid_max(0, 0) >= 7) {
+        unsigned a;
+        __cpuid_count(1,0,a,b,c,d);
+        basic = c;
+        if (basic & (1u<<27)) {
+            __asm__ volatile("xgetbv" : "=a"(a), "=d"(d) : "c"(0));
+            state = ((uint64_t)d << 32) | a;
+        }
+        __cpuid_count(7,0,a,b,c,d);
     }
-    __cpuid_count(7,0,a,b,c,d);
-    features.lanes = lane_count(basic, b, state);
-    const char *cap = getenv("FASTHS_SIMD");
-    if (option_is(cap,"baseline")) features.lanes = 2;
-    if (option_is(cap,"avx2") && features.lanes > 4) features.lanes = 4;
-    features.rtm = (b & (1u<<11)) && !(d & (1u<<11)) &&
-                   option_is(getenv("FASTHS_STEAL"), "rtm");
-    features.monitor = (c & (1u<<5)) && option_is(getenv("FASTHS_WAIT"), "umwait");
 #endif
+    features = runtime_features(basic, b, c, d, state);
 }
 
 Range fast_rt_select(Range base, Range avx2, Range wide) {
@@ -59,7 +76,7 @@ Range fast_rt_select(Range base, Range avx2, Range wide) {
 }
 
 #if FH_X86
-/* Optional TSX experiment. Only a deque-end claim is transactional.
+/* Only a deque-end claim is transactional.
    No callbacks, publication, waits or system calls inside the transaction.
    An abort (including an always-aborting VM) falls straight through to CAS. */
 __attribute__((target("rtm"),noinline))
@@ -86,9 +103,9 @@ static void monitor_slot(_Atomic uint64_t *flag, uint64_t seen) {
 
 /* Place only helpers and never widen the inherited affinity mask. Prefer
    the caller's other CPUs. Spread traverses the mask with a coprime stride. */
-static unsigned placement_index(unsigned id, unsigned count) {
+static unsigned placement_index(unsigned id, unsigned count, enum Affinity policy) {
     unsigned step = 1;
-    if (pin_policy == 2 && count > 2)
+    if (policy == PIN_SPREAD && count > 2)
         step = (count & 1) ? count / 2 : (count / 2 + ((count / 2 & 1) ? 2 : 1));
     return id * step % count;
 }
@@ -113,7 +130,7 @@ static int current_node(void) {
 
 static int caller_cpu;
 static void remember_caller(void) {
-    if (!pin_policy) return;
+    if (features.pin == PIN_OFF) return;
 #ifdef __linux__
     caller_cpu = sched_getcpu();
 #elif defined(_WIN32)
@@ -122,14 +139,14 @@ static void remember_caller(void) {
 }
 
 static void place_helper(unsigned id) {
-    if (!pin_policy) return;
+    if (features.pin == PIN_OFF) return;
 #ifdef __linux__
     cpu_set_t mask;
     if (sched_getaffinity(0, sizeof mask, &mask)) return;
     if (caller_cpu >= 0 && caller_cpu < CPU_SETSIZE) CPU_CLR(caller_cpu, &mask);
     unsigned count = CPU_COUNT(&mask);
     if (id >= count) return;
-    unsigned pick = placement_index(id, count);
+    unsigned pick = placement_index(id, count, features.pin);
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
         if (!CPU_ISSET(cpu, &mask) || pick-- != 0) continue;
         CPU_ZERO(&mask);
@@ -145,7 +162,7 @@ static void place_helper(unsigned id) {
     unsigned count = 0;
     for (DWORD_PTR bits = mask; bits; bits &= bits - 1) ++count;
     if (id >= count) return;
-    for (unsigned i = placement_index(id, count); i; --i) mask &= mask - 1;
+    for (unsigned i = placement_index(id, count, features.pin); i; --i) mask &= mask - 1;
     SetThreadAffinityMask(GetCurrentThread(), mask & (0 - mask));
 #else
     (void)id;

@@ -35,7 +35,7 @@ main = withRegion (1024 * 1024) $ do
 withChannel :: ((Int -> IO Bool) -> IO ()) -> (IO (Maybe Int) -> IO a) -> IO a
 ```
 
-A 1,024-slot FIFO supports the full 64-bit `Int` domain. Send waits for space and returns `False` on observing an early consumer exit. Success means enqueued. Receive waits for data and returns persistent `Nothing` after the producer returns and the queue drains. Stop an unbounded producer on `False`. Both sides must terminate. Waiting progresses from a short spin to yielding and sleeping. There is no asynchronous cancellation, detached `forkIO` or STM.
+A 1,024-slot FIFO supports the full 64-bit `Int` domain. Send waits for space and returns `False` on observing an early consumer exit. Success means enqueued. Receive waits for data and returns persistent `Nothing` after the producer returns and the queue drains. Stop an unbounded producer on `False`. Both sides must terminate. After a short spin, supported hosts try bounded hardware waits before yielding and sleeping. There is no asynchronous cancellation, detached `forkIO` or STM.
 
 MirCheck R11 checks the specialized call graph at every optimization level. Callbacks may borrow immutable lists, strings and ADTs. Results must be region-free, including tuples and value ADTs. Workers cannot capture even a nested `Ref`, mutate a buffer, allocate in a region, enter another scope, perform ordinary I/O or call foreign code. Channel callbacks can sequence their own endpoint operations. The owner is the only thread allowed to enter the FastHs runtime from external C code. A trap is process-fatal. Only the first reporter flushes buffered output.
 
@@ -62,11 +62,14 @@ For consecutive indices only, the compiler can prove a polynomial degree bound b
 | `-march=native` | Ask Clang to target the build CPU. Use the executable only on a compatible host. |
 | `-march=x86-64`, `-march=x86-64-v3`, `-march=x86-64-v4` | Build for one fixed x86-64 target. With `-S`, pass the same flag to the final Clang invocation. |
 | `FASTHS_SIMD=baseline` or `avx2` | Cap the portable dispatcher for diagnosis. Cannot enable unsupported instructions or downgrade a fixed-target executable. |
-| `FASTHS_AFFINITY=compact` or `spread` | Best-effort pinning for helpers on Linux and single-group Windows within the available CPU mask. The caller remains unpinned. Other platforms use OS scheduling. |
-| `FASTHS_WAIT=umwait` | Opt into bounded WAITPKG waits on x86 hosts exposing that capability. Recheck the slot after arming the monitor and on every wake. Leave unset on VMs with unreliable feature exposure. |
-| `FASTHS_STEAL=rtm` | Experimental. If the CPU exposes Intel TSX RTM without the always-abort bit, attempt a transactional steal. No user code enters the transaction. Abort falls directly back to CAS. Off by default. |
+| `FASTHS_AFFINITY=spread` (default), `compact` or `off` | Spread helpers across the allowed CPUs or pin them compactly on Linux and single-group Windows. The caller keeps its affinity. The OS schedules helpers when pinning is off, unavailable or fails. |
+| `FASTHS_WAIT=umwait` (default) or `off` | Use bounded hardware waits on x86-64 hosts exposing WAITPKG. Recheck the slot after arming the monitor and on every wake. If disabled or unavailable, spin, yield and sleep. |
+| `FASTHS_STEAL=rtm` (default) or `off` | Try a transactional steal when the CPU exposes TSX RTM without the always-abort bit. No user code enters the transaction. Stealing continues via CAS on abort or when RTM is disabled or unavailable. |
+| `FASTHS_HW=off` | Override individual settings. Disable pinning, UMWAIT and RTM and cap runtime SIMD dispatch at baseline. Threads, work stealing and compiler optimizations stay enabled. |
 
-Default affinity is OS-managed and default channel waits use spin, yield and sleep. Helpers drain the front of a per-worker deque and steal from the back, preferring workers reporting the same NUMA node on Linux and Windows. This is a scheduling hint. The runtime does not migrate pages, and missing topology information still permits stealing. Each owner has a reserved initial slice. By default, each remaining index is claimed with one CAS on the pair of deque ends. No work is pushed during a scope, and a deque is never recycled until join.
+Set environment variables before launching the program. The first kernel selection or thread pool startup caches these settings. The four switches above also accept `0` and `false` for `off`. On VMs with unreliable feature reporting, use `FASTHS_HW=off ./app`. A fixed-target binary still requires a compatible CPU. In PowerShell, set `$env:FASTHS_HW = "off"` before running the program and use `Remove-Item Env:FASTHS_HW` to restore the default.
+
+Each participant reserves its first slice, then drains the front of its own deque and steals from the back of others. On Linux and Windows it prefers workers reporting the same NUMA node. The runtime does not migrate pages, and missing topology information still permits stealing. A single atomic word holds both deque ends. No work is pushed during a scope, and a deque is never recycled until join.
 
 Inspect [regressions](../tests/ok/parallel_simd.hs) and [benchmark results](BENCHMARKS.md). On Linux run `sh tests/sanitize_parallel.sh` after a build to instrument both the scheduler and the generated machine-code inputs.
 

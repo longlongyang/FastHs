@@ -1128,8 +1128,23 @@ def parallel_runtime_test(tmp):
     exe = tmp / ("parallel_runtime" + EXT)
     flags = ["-fms-runtime-lib=dll", "-Wl,/nodefaultlib:libcmt"] if WIN else ["-pthread"]
     checked([CLANG, "-O2", *flags, TESTS / "parallel_runtime.c", "-o", exe])
-    out = checked([exe], timeout=45)
-    check("native worker overlap, exact coverage, FIFO and cursor wrap", out.strip() == b"parallel runtime OK", out)
+    env = ENV.copy()
+    for key in ("FASTHS_HW", "FASTHS_AFFINITY", "FASTHS_WAIT", "FASTHS_STEAL", "FASTHS_SIMD"):
+        env.pop(key, None)
+    explicit = dict(FASTHS_AFFINITY="spread", FASTHS_WAIT="umwait", FASTHS_STEAL="rtm")
+    for settings, policy in (
+        ({}, "spread umwait rtm 8"),
+        (explicit, "spread umwait rtm 8"),
+        (dict(FASTHS_AFFINITY="compact"), "compact umwait rtm 8"),
+        (dict(FASTHS_AFFINITY="off"), "off umwait rtm 8"),
+        (dict(FASTHS_WAIT="off"), "spread off rtm 8"),
+        (dict(FASTHS_STEAL="off"), "spread umwait off 8"),
+        (dict(FASTHS_AFFINITY="0", FASTHS_WAIT="false", FASTHS_STEAL="off"), "off off off 8"),
+        (dict(explicit, FASTHS_HW="off", FASTHS_SIMD="avx2"), "off off off 2"),
+    ):
+        out = checked([exe, "--policy"], env={**env, **settings}, timeout=45)
+        check(f"native worker overlap, coverage, FIFO and wrap with {settings or 'defaults'}",
+              out.splitlines() == [policy.encode(), b"parallel runtime OK"], out)
 
 
 def simd_test(tmp):
@@ -1146,6 +1161,8 @@ def simd_test(tmp):
     for cap in ("baseline", "avx2"):
         actual = checked([exe], env=dict(ENV, FASTHS_SIMD=cap), timeout=45)
         check(f"SIMD capability ceiling {cap}", actual == expected, actual)
+    actual = checked([exe], env=dict(ENV, FASTHS_HW="off"), timeout=45)
+    check("generated parallel kernels with hardware options disabled", actual == expected, actual)
     for flag in ("-march=invalid", "-march=native -march=x86-64"):
         proc = run([FHS, *flag.split(), "-S", src, "-o", tmp / "bad.ll"])
         check(f"reject {flag}", proc.returncode != 0 and b"CPU target" in proc.stderr)
@@ -1173,11 +1190,6 @@ def simd_test(tmp):
             checked([FHS, "-O2", f"-march={arch}", guard, "-o", app])
             check(f"static {arch} compiles with no dispatcher",
                   "call ptr @fast_rt_select" not in app.with_suffix(".ll").read_text(encoding="utf-8"))
-    for setting, value in (("FASTHS_AFFINITY", "compact"), ("FASTHS_AFFINITY", "spread"),
-                           ("FASTHS_STEAL", "rtm"), ("FASTHS_WAIT", "umwait")):
-        args = dict(ENV, **{setting: value})
-        check(f"{setting}={value} or CPU fallback", checked([tmp / ("parallel_runtime" + EXT)],
-              env=args, timeout=45).strip() == b"parallel runtime OK")
 
 
 def suite(tmp):

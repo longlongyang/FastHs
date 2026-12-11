@@ -51,8 +51,9 @@ def main():
         _, hard = resource.getrlimit(resource.RLIMIT_STACK)
         resource.setrlimit(resource.RLIMIT_STACK, (hard, hard))
     env = os.environ.copy()
-    for key in ("FASTHS_SIMD", "FASTHS_AFFINITY", "FASTHS_STEAL", "FASTHS_WAIT"):
-        env.pop(key, None)
+    options = ("FASTHS_HW", "FASTHS_SIMD", "FASTHS_AFFINITY", "FASTHS_STEAL", "FASTHS_WAIT")
+    overrides = [f"{key}={env[key]}" for key in options if key in env]
+    print("Runtime options", " ".join(overrides) or "default")
     BUILD.mkdir(exist_ok=True, parents=True)
     old = build(a.baseline.resolve(), "old", env)
     new = build(ROOT, "new", env)

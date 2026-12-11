@@ -26,6 +26,8 @@ Use `class` and `instance` for single- and multi-parameter type classes, functio
 
 On x86-64, the default `-O2` build selects parallel kernels at runtime. Use `-march=native` or an explicit x86-64 target for a fixed deployment. An `Int` sum over `parMap` can reduce directly without allocating the mapped list.
 
+The runtime automatically spreads helper threads across allowed CPUs, waits with UMWAIT and tries TSX RTM for work stealing where supported. Run `FASTHS_HW=off ./app` to use OS scheduling, software waits, CAS and baseline SIMD. Set `FASTHS_AFFINITY=off`, `FASTHS_WAIT=off` or `FASTHS_STEAL=off` to disable just one of the three new defaults. See [runtime options](docs/CONCURRENCY.md) for platform limits.
+
 ## Quick Start
 
 | Host | Build tools |
@@ -151,7 +153,7 @@ Measured on December 11, 2026 on Intel Core i7-13700 after adding linear `let`-b
 
 - FastHs **compiles all its own modules** (`src/Main.hs` and `src/Fhs/*.hs`). Stage2 and stage3 emit byte-identical LLVM IR across Linux, macOS, and Windows. The stage0 snapshot is preserved under Git tag `stage0-microhs`.
 - FastHs allocates dynamic objects from a fixed-capacity region pool. The suite audits external symbols on ELF, Mach-O and PE and checks that integer programs omit floating-point runtime functions. [Runtime design](docs/DESIGN.md)
-- **Correctness & verification suite** (241 checks on Linux x86-64 via `make test` / `.\bootstrap\build.ps1 -Test`): 16/16 `MirCheck` negative self-tests covering all rules R1–R11, `-O0` vs `-O2` bit-exact differential equivalence (including IEEE-754 non-associativity and strict divide-by-zero trap preservation under fusion), LLVM IR optimization regression guards, deterministic property-based verification (`props_verify.hs`), two-way Python `zlib`/`gzip` dynamic-Huffman interop, Windows ConPTY & POSIX PTY interactive tests, compile-time diagnostics, runtime traps, and zero-`malloc` binary audits.
+- **Correctness & verification suite** (245 checks on Linux x86-64 via `make test` / `.\bootstrap\build.ps1 -Test`): 16/16 `MirCheck` negative self-tests covering all rules R1–R11, `-O0` vs `-O2` bit-exact differential equivalence (including IEEE-754 non-associativity and strict divide-by-zero trap preservation under fusion), LLVM IR optimization regression guards, deterministic property-based verification (`props_verify.hs`), two-way Python `zlib`/`gzip` dynamic-Huffman interop, Windows ConPTY & POSIX PTY interactive tests, compile-time diagnostics, runtime traps, and zero-`malloc` binary audits.
 
 ## Known Limitations
 
