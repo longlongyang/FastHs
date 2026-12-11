@@ -18,7 +18,7 @@ flowchart LR
     Des --> Inf["Infer (SCC HM 推导)"]
     Inf --> Spec["Spec (静态特化/消闭包)"]
     Spec --> Mir["Mir (存储类/尾调用循环)"]
-    Mir --> Chk["MirCheck (R1-R10 验证)"]
+    Mir --> Chk["MirCheck (R1-R11 验证)"]
     Chk --> LL["LLVM (流式写 .ll)"]
     LL --> Clang["clang + rt/fastrt.c"]
     Clang --> Bin["原生可执行文件"]
@@ -46,10 +46,10 @@ flowchart LR
    - 对线性单次使用的 `CLet` 列表管道（位于活动区域内且严格保持求值与异常顺序）与 `map`/`filter`/`filterMap`/`mapFilter`/`reverse`/`concatMap`/`sum`/`product`/`length`/`foldl`/`foldr`/整数区间进行跨阶段零分配融合，并将 `Int`/`Char`/`Str` 基础类型类方法直接原语化；
    - 强制检查函数逃逸、区域分配合法性、区域返回值区域无关性、`Ref` 内容区域无关性以及特化上界（单头 5000、总实例 1,000,000、形状/类型深度 30）。
 7. **带存储类的 MIR（`Fhs.Mir`）**：显式区分 4 种存储类 `SReg`（标量寄存器/alloca 槽）、`SSlot`（非装箱聚合栈槽）、`SParamVal`（按值标量参数）与 `SParamRef`（按只读指针借用的聚合参数）；将标量与小型非装箱值类型 ADT（`<= 64` 字节）参数的自尾递归函数转换为 `SLoop`/`SContinue`。
-8. **MIR 静态安全验证器（`Fhs.MirCheck`）**：在 `-O0` 与 `-O2` 下均强制执行 R1–R10 规则，未通过则直接编译失败（内置 `--selftest-mircheck` **13/13** 负例自检，完整覆盖 R1–R10 全部规则，并辅以 `-O0`/`-O2` 差分位级等价测试、严格异常保留测试、LLVM IR 优化回归守卫与确定性属性验证）。
+8. **MIR 静态安全验证器（`Fhs.MirCheck`）**：在 `-O0` 与 `-O2` 下均强制执行 R1–R11 规则，未通过则直接编译失败（内置 `--selftest-mircheck` **16/16** 负例自检，完整覆盖 R1–R11 全部规则，并辅以 `-O0`/`-O2` 差分位级等价测试、严格异常保留测试、LLVM IR 优化回归守卫与确定性属性验证）。
 9. **流式 LLVM IR 生成（`Fhs.LLVM`）**：按函数逐条写入输出文件描述符（`hPutStrLn`），不在内存中拼接整模块字符串；为有参内部函数启用 `fastcc` + `nounwind`、为小型非递归叶函数标注 `inlinehint`、为 `<= 16` 字节的非装箱 ADT 启用按值寄存器返回、为 `<= 8` 字节字面量字符串比较与动态相等生成内联快路径，并通过确定性计数器与 `StrMap` + 插入顺序列表确保三平台自举不动点逐字节一致。
 
-## 2. MIR 安全规则（R1–R10）
+## 2. MIR 安全规则（R1–R11）
 
 | 规则 | 含义 |
 |---|---|
@@ -63,6 +63,7 @@ flowchart LR
 | **R8** | 区域分配指令（`RAlloc`、分配型原语、调用带 `inRegion` 标记的函数）仅允许在活动区域上下文中执行。 |
 | **R9** | `SRegion` 结果变量类型必须区域无关；`SRegion` 体内禁止 `SReturn`/`SContinue`；离开 `SRegion` 后体内定义的全部局部变量出作用域，仅结果变量存活。 |
 | **R10** | `Ref` 构造、读取与写入的元素类型必须区域无关，防止悬空引用。 |
+| **R11** | [并行任务](CONCURRENCY.zh-CN.md)只读借用输入，捕获值不得含 `Ref`。检查工作函数签名、结果区域独立性、捕获记录大小和所有可达函数的副作用。 |
 
 ## 3. 区域模型、ABI 与零堆运行时
 

@@ -18,7 +18,7 @@ flowchart LR
     Des --> Inf["Infer (SCC HM)"]
     Inf --> Spec["Spec (Closure Elim)"]
     Spec --> Mir["Mir (Storage & Loops)"]
-    Mir --> Chk["MirCheck (R1-R10)"]
+    Mir --> Chk["MirCheck (R1-R11)"]
     Chk --> LL["LLVM (Streaming .ll)"]
     LL --> Clang["clang + rt/fastrt.c"]
     Clang --> Bin["Native Executable"]
@@ -46,10 +46,10 @@ Stage responsibilities:
    - Performs linear single-use `CLet` list-pipeline fusion (inside active regions while strictly preserving evaluation and trap order) across `map`, `filter`, `filterMap`, `mapFilter`, `reverse`, `concatMap`, `sum`, `product`, `length`, `foldl`, `foldr`, and integer ranges, and lowers primitive `Int`/`Char`/`Str` class methods directly;
    - Enforces closure-escape rejection, region allocation contexts, region-free return/Ref checks, and specialization bounds (5000 per head, 1,000,000 total, shape/type depth 30).
 7. **Storage-Annotated MIR (`Fhs.Mir`)**: explicitly annotates 4 storage classes (`SReg`, `SSlot`, `SParamVal`, `SParamRef`) and lowers self-tail-recursive functions with scalar or small unboxed value-ADT (`<= 64` bytes) parameters to `SLoop`/`SContinue`.
-8. **MIR Safety Verifier (`Fhs.MirCheck`)**: unconditionally enforces rules R1–R10 at both `-O0` and `-O2`, failing compilation on any violation (verified by built-in `--selftest-mircheck` **13/13** negative suite covering all rules R1–R10, backed by `-O0`/`-O2` bit-exact differential equivalence tests, strict trap-preservation tests, LLVM IR optimization regression guards, and deterministic property checks).
+8. **MIR Safety Verifier (`Fhs.MirCheck`)**: unconditionally enforces rules R1–R11 at both `-O0` and `-O2`, failing compilation on any violation (verified by built-in `--selftest-mircheck` **16/16** negative suite covering all rules R1–R11, backed by `-O0`/`-O2` bit-exact differential equivalence tests, strict trap-preservation tests, LLVM IR optimization regression guards, and deterministic property checks).
 9. **Streaming LLVM IR Emitter (`Fhs.LLVM`)**: streams instructions function-by-function directly to the output file descriptor (`hPutStrLn`) without concatenating the whole module in memory; emits `fastcc` + `nounwind` on parameterized internal functions, `inlinehint` on tiny non-recursive leaf functions, by-value register return for unboxed ADTs `<= 16` bytes, inline `<= 8`-byte literal & pointer-equality fast paths for `strEq`, and deterministic counters + `StrMap`/insertion-order lists guaranteeing byte-identical bootstrap fixpoints across all platforms.
 
-## 2. MIR Safety Rules (R1–R10)
+## 2. MIR Safety Rules (R1–R11)
 
 | Rule | Description |
 |---|---|
@@ -63,6 +63,7 @@ Stage responsibilities:
 | **R8** | Region allocations (`RAlloc`, allocating primitives, calls to `inRegion` functions) are allowed only inside an active region. |
 | **R9** | `SRegion` result type must be region-free; `SReturn`/`SContinue` are forbidden inside `SRegion`; all inner locals go out of scope upon exiting `SRegion`, leaving only the destination variable live. |
 | **R10** | `Ref` creation, read, and write element types must be region-free, preventing dangling references. |
+| **R11** | [Parallel tasks](CONCURRENCY.md) borrow inputs read-only. Check worker signatures, region-free results, capture size, nested `Ref`s and the effects of all reachable functions. |
 
 ## 3. Regions, ABI & Zero-Heap Runtime
 

@@ -91,6 +91,9 @@ try {
     & $clang -O2 -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -fms-runtime-lib=dll -Irt -c rt/fastrt.c -o rt/fastrt.o
     if ($LASTEXITCODE -ne 0) { throw "Compiling rt/fastrt.o exited with $LASTEXITCODE" }
 
+    & $clang -O2 -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -fms-runtime-lib=dll -Irt -c rt/parallel.c -o rt/parallel.o
+    if ($LASTEXITCODE -ne 0) { throw "Compiling rt/parallel.o exited with $LASTEXITCODE" }
+
     $flags = @('-O1', '-Wno-override-module', '-fno-stack-protector', '-fno-builtin',
                '-ffunction-sections', '-fdata-sections', '-fms-runtime-lib=dll',
                '-Wl,/nodefaultlib:libcmt', '-Xlinker', '/OPT:REF', '-Xlinker', '/STACK:268435456', "-DFAST_POOL_SIZE=$($pool)ULL")

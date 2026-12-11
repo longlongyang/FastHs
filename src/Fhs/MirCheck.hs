@@ -3,26 +3,30 @@ import Fhs.Util
 import Fhs.StrMap
 import Fhs.Types
 import Fhs.Mir
+import Fhs.Spec (FExport(..))
 
 -- =========================================================================
--- MIR Verifier (Rules R1 - R10; runs at both -O0 and -O2)
+-- MIR Verifier (Rules R1 - R11; runs at both -O0 and -O2)
 -- =========================================================================
 
 data InitState
   = Top
   | Def (StrMap MVar)
 
--- CheckCtx inLoop inRegion allowRet
-data CheckCtx = CheckCtx Bool Bool Bool
+-- CheckCtx inLoop inRegion allowRet maxFrame
+data CheckCtx = CheckCtx Bool Bool Bool Int
 
 ccInLoop :: CheckCtx -> Bool
-ccInLoop (CheckCtx l _ _) = l
+ccInLoop (CheckCtx l _ _ _) = l
 
 ccInRegion :: CheckCtx -> Bool
-ccInRegion (CheckCtx _ r _) = r
+ccInRegion (CheckCtx _ r _ _) = r
 
 ccAllowRet :: CheckCtx -> Bool
-ccAllowRet (CheckCtx _ _ a) = a
+ccAllowRet (CheckCtx _ _ a _) = a
+
+ccFrame :: CheckCtx -> Int
+ccFrame (CheckCtx _ _ _ n) = n
 
 isMirAllocPrim :: Str -> Bool
 isMirAllocPrim p =
@@ -43,14 +47,19 @@ mtyListEq (x:xs) (y:ys) = mtyEq x y && mtyListEq xs ys
 mtyListEq _      _      = False
 
 checkMirProgram :: Int -> MProg -> Either Str ()
-checkMirProgram maxFrame (MProg layouts funs mainFn _) =
+checkMirProgram maxFrame (MProg layouts funs mainFn exports) =
   let funMap = smFromList (map (\f -> (mfName f, f)) funs)
   in case checkLayouts layouts (zipIdx layouts) of
        Left err -> Left err
        Right () ->
          case smLookup mainFn funMap of
            Nothing -> Left (strConcat ["internal error: MIR verification failed: entry function '", mainFn, "' not found"])
-           Just _  -> checkAllFuns maxFrame layouts funMap funs
+           Just _  ->
+             case checkAllFuns maxFrame layouts funMap funs of
+               Left err -> Left err
+               Right () ->
+                 let roots = mainFn : map (\(FExport _ fn _ _ _) -> fn) exports
+                 in checkEffects Nothing funMap roots
 
 checkLayouts :: [Layout] -> [(Int, Layout)] -> Either Str ()
 checkLayouts _       []       = Right ()
@@ -110,7 +119,7 @@ checkFun maxFrame layouts funMap fn@(MFun fnName params ret inReg body) =
                                         " bytes, which exceeds the stack frame limit ", showInt maxFrame])
                   else
                     let init0 = Def (smFromList (map (\p -> (mvName p, p)) params))
-                        ctx0  = CheckCtx False inReg True
+                        ctx0  = CheckCtx False inReg True maxFrame
                     in case checkStmts fnName layouts funMap ret ctx0 init0 body of
                          Left err      -> Left err
                          Right Top     -> Right ()
@@ -266,7 +275,7 @@ checkStmt fnName layouts funMap retTy ctx env stmt =
                    Right defSt -> checkSwitchAlts fnName layouts funMap retTy ctx env alts defSt
 
     SLoop body ->
-      let loopCtx = CheckCtx True (ccInRegion ctx) (ccAllowRet ctx)
+      let loopCtx = CheckCtx True (ccInRegion ctx) (ccAllowRet ctx) (ccFrame ctx)
       in case checkStmts fnName layouts funMap retTy loopCtx (Def env) body of
            Left err      -> Left err
            Right Top     -> Right Top
@@ -296,7 +305,7 @@ checkStmt fnName layouts funMap retTy ctx env stmt =
                         if not (isRegionFree layouts (mvTy dst))
                         then failInFun fnName (strConcat ["value of type ", showMTy (mvTy dst), " escapes region"])
                         else
-                          let bodyCtx = CheckCtx False True False
+                          let bodyCtx = CheckCtx False True False (ccFrame ctx)
                           in case checkStmts fnName layouts funMap retTy bodyCtx (Def env) body of
                                Left err  -> Left err
                                Right Top -> Right Top
@@ -354,6 +363,28 @@ checkRhs fnName layouts funMap ctx dst rhs =
       if isMirAllocPrim p && not (ccInRegion ctx)
       then failInFun fnName (strConcat ["allocation outside of any region in primitive '", p, "'"])
       else checkPrimRhs fnName layouts dst p (map operandMTy ops)
+
+    RParallel mode callee w n captures ->
+      case (smLookup callee funMap, mvTy dst) of
+        (Just worker, MList i) ->
+          let args = map operandMTy captures
+              -- Bound the launch wrapper's stack record as well as MIR locals.
+              capSize t = if passByVal layouts t then max 8 (mtySize layouts t) else 8
+              validSize = case (mode, w, n) of
+                            (ParChannel, OInt 2, OInt 2) -> True
+                            (ParChannel, _, _) -> False
+                            _ -> mtyEq (operandMTy w) MInt && mtyEq (operandMTy n) MInt
+              retOK = case listElement (nth layouts i) of
+                        Just t -> mtyEq t (mfRet worker)
+                        _ -> False
+          in if not (ccInRegion ctx) then failInFun fnName "parallel allocation outside of any region"
+             else if not validSize || not retOK || not (mtyListEq (MInt : args) (map mvTy (mfParams worker)))
+                  then failInFun fnName "parallel worker signature mismatch"
+             else if not (isRegionFree layouts (mfRet worker)) then Left "parallel worker result must be region-free"
+             else if any (containsRef layouts []) args then Left "parallel worker cannot capture Ref"
+             else if sum (map capSize args) > ccFrame ctx then Left "parallel captures exceed the stack frame limit"
+             else checkEffects (Just mode) funMap [callee]
+        _ -> failInFun fnName "unknown worker or invalid parallel result"
 
     RCall callee ops ->
       case smLookup callee funMap of
@@ -446,6 +477,75 @@ checkRhs fnName layouts funMap ctx dst rhs =
             if not (mtyEq (mvTy dst) MInt) then failInFun fnName "RTag destination must be i64" else Right ()
           else failInFun fnName "RTag invalid layout"
         _ -> failInFun fnName "RTag scrutinee must be MData or MBox"
+
+-- R11. Borrow immutable data until join, including recursive structures.
+-- Reject Ref even inside a tuple, list or recursive constructor.
+containsRef :: [Layout] -> [Int] -> MTy -> Bool
+containsRef layouts seen ty =
+  let fields i = not (elem i seen) &&
+                 any (\(_, ts) -> any (containsRef layouts (i : seen)) ts) (lyCons (nth layouts i))
+  in case ty of
+       MRef _ -> True
+       MData i -> fields i
+       MBox i -> fields i
+       MList i -> fields i
+       _ -> False
+
+-- Fail closed. Even a pure signature may hide an FFI call or a destructive
+-- builder. The error flag is read-only during a scope (IO sequencing).
+channelPrim :: Str -> Bool
+channelPrim p = strEq p "fast.channelSend" || strEq p "fast.channelReceive" || strEq p "fast.channelReceived"
+
+workerPrim :: ParMode -> Str -> Bool
+workerPrim mode p =
+  elemStr p ["+", "-", "*", "quot", "rem", "neg", "==", "/=", "<", "<=", ">", ">=",
+             "fast.andI", "fast.orI", "fast.xorI", "fast.shlI", "fast.shrI", "fast.ashrI",
+             "fast.uquot", "fast.urem", "fast.ult", "fast.ule", "fast.ugt", "fast.uge",
+             "fast.f32.toBits", "fast.f32.fromBits", "fast.f64.toBits", "fast.f64.fromBits",
+             "fast.strLen", "fast.strAt", "fast.strSlice", "fast.strEq", "fast.strCmp",
+             "fast.listSpan", "fast.packedAt", "fast.listSlice", "fast.decimalBits",
+             "fast.ioHasErr", "fast.ioZero", "fast.zeroVal"] ||
+  (case mode of
+     ParChannel -> channelPrim p
+     ParRange -> False) ||
+  (case floatPrim p of
+     Just (_, FPRead) -> False
+     Just (_, FPPrint) -> False
+     Just (_, FPShow) -> False
+     Just _ -> True
+     Nothing -> False)
+
+-- Walk the specialized call graph, including mutually recursive helpers.
+-- No path may enter the shared allocator or write through a captured value.
+-- Nothing denotes the owner, including all foreign export roots. Even
+-- hand-written _primitive declarations must not bypass channel scoping.
+checkEffects :: Maybe ParMode -> StrMap MFun -> [Str] -> Either Str ()
+checkEffects mode funMap roots =
+  let worker = case mode of { Just _ -> True; Nothing -> False }
+      allowed p = case mode of { Just m -> workerPrim m p; Nothing -> not (channelPrim p) }
+      bad fn p = if worker then Left (strConcat ["unsafe parallel worker: ", p, " in ", fn])
+                 else Left (strConcat ["channel operation outside withChannel in ", fn])
+      visit _ [] = Right ()
+      visit seen (fn:todo) =
+        if smMember fn seen then visit seen todo
+        else case smLookup fn funMap of
+               Nothing -> failInFun fn "unknown callee during effect checking"
+               Just f -> if worker && mfInRegion f then bad fn "region access"
+                         else walk fn (smInsert fn () seen) todo (mfBody f)
+      walk _ seen todo [] = visit seen todo
+      walk fn seen todo (s:ss) =
+        case s of
+          SSet _ (RCall g _) -> walk fn seen (g : todo) ss
+          SSet _ (RPrim p _) | not (allowed p) -> bad fn p
+          SSet _ (RParallel _ _ _ _ _) | worker -> bad fn "nested parallelism"
+          SSet _ (RAlloc _ _ _) | worker -> bad fn "allocation"
+          SRegion _ _ bs -> if worker then bad fn "withRegion" else walk fn seen todo (bs ++ ss)
+          SExit _ | worker -> bad fn "exit"
+          SIf _ t e -> walk fn seen todo (t ++ e ++ ss)
+          SSwitch _ as d -> walk fn seen todo (concatMap snd as ++ d ++ ss)
+          SLoop bs -> walk fn seen todo (bs ++ ss)
+          _ -> walk fn seen todo ss
+  in visit smEmpty roots
 
 checkPrimRhs :: Str -> [Layout] -> MVar -> Str -> [MTy] -> Either Str ()
 checkPrimRhs fnName layouts dst p argTys =
@@ -623,6 +723,8 @@ primSig p =
   else if strEq p "fast.strPoke"    then Just ([MStr, MInt, MInt], MStr)
   else if strEq p "fast.strCopy"    then Just ([MStr, MInt, MStr], MStr)
   else if strEq p "fast.printInt"   then Just ([MInt, MUnit], MUnit)
+  else if strEq p "fast.channelSend" then Just ([MInt, MUnit], MInt)
+  else if strEq p "fast.channelReceive" || strEq p "fast.channelReceived" then Just ([MUnit], MInt)
   else if strEq p "fast.readInt"    then Just ([MUnit], MInt)
   else if strEq p "fast.putStr"     then Just ([MInt, MStr, MUnit], MUnit)
   else if strEq p "fast.putInt"     then Just ([MInt, MInt, MUnit], MUnit)
@@ -666,7 +768,7 @@ primSig p =
          Nothing      -> Nothing
 
 -- =========================================================================
--- Built-in Self-Test for --selftest-mircheck (13 negative cases, Rules R1-R10)
+-- Built-in Self-Test for --selftest-mircheck (16 negative cases, Rules R1-R11)
 -- =========================================================================
 
 runOneSelfTest :: (Str, Either Str (), Str) -> IO ()
@@ -743,6 +845,21 @@ selfTestMirCheck = do
                     , SReturn (OInt 0)
                     ]] "bad_r10" []
 
+      parList = Layout "[Int]" [("[]", []), (":", [MInt, MList 0])] True
+      parDst = MVar "ys" (MList 0) SReg
+      entry mode w = MFun "launch" [] MInt True
+                     [ SSet parDst (RParallel mode "worker" (OInt w) (OInt 2) [])
+                     , SReturn (OInt 0)
+                     ]
+      hidden = MFun "hidden" [] MInt False
+                 [SSet x0 (RPrim "fast.readInt" [OUnit]), SReturn (OVar x0)]
+      worker = MFun "worker" [p0] MInt False
+                 [SSet x0 (RCall "hidden" []), SReturn (OVar x0)]
+      progR11a = MProg [parList] [entry ParRange 2, worker, hidden] "launch" []
+      progR11b = MProg [parList] [entry ParChannel 1, worker, hidden] "launch" []
+      progR11c = MProg [] [MFun "owner" [] MInt False
+                  [SSet x0 (RPrim "fast.channelReceive" [OUnit]), SReturn (OVar x0)]] "owner" []
+
       tests =
         [ ("R1 boxed-as-MData",       checkMirProgram 65536 progR1,  "MData references boxed layout")
         , ("R2 write-to-param",       checkMirProgram 65536 progR2,  "cannot write to parameter")
@@ -757,6 +874,9 @@ selfTestMirCheck = do
         , ("R8 alloc-outside",        checkMirProgram 65536 progR8,  "allocation outside of any region")
         , ("R9 region-escape",        checkMirProgram 65536 progR9,  "escapes region")
         , ("R10 ref-region-boxed",    checkMirProgram 65536 progR10, "Ref contents must be region-free")
+        , ("R11a transitive I/O",     checkMirProgram 65536 progR11a, "unsafe parallel worker: fast.readInt")
+        , ("R11b channel arity",      checkMirProgram 65536 progR11b, "parallel worker signature mismatch")
+        , ("R11c escaped endpoint",   checkMirProgram 65536 progR11c, "channel operation outside withChannel")
         ]
   mapM_ runOneSelfTest tests
-  putStrLn "mircheck selftest: 13/13 rejected as expected"
+  putStrLn "mircheck selftest: 16/16 rejected as expected"

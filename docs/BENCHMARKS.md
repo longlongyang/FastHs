@@ -4,6 +4,22 @@
 
 # FastHs Benchmarks
 
+## December 12, 2026 scoped parallelism and channel throughput
+
+Linux x86-64 VM, Intel Xeon Platinum 8573C, 9 logical CPUs available, Debian Clang 19.1.7 and FastHs `-O2`. Run `RUNS=9 python3 bench/parallel.py`. One warm-up precedes nine samples per configuration in alternating order. Medians include process startup and thread shutdown.
+
+The workload sums independent integer mixing results for 100 million indices. The reference is a serial tail loop. The parallel variant uses `parFoldMap` with grain 16,384. Every checksum was `-6675705937983193021`.
+
+| Participants | Median time | Speedup vs serial |
+|---|---:|---:|
+| Serial loop | 145.36 ms | 1.00× |
+| 1 | 144.89 ms | 1.00× |
+| 2 | 79.05 ms | 1.84× |
+| 4 | 48.57 ms | 2.99× |
+| 8 | 37.86 ms | 3.84× |
+
+`withChannel` transferred and summed one million `Int` messages in a median 60.64 ms, or 16.49 million messages/s. Results depend on placement, scheduling, task size and workload.
+
 ## December 11, 2026 Optimization Release (Core i7-13700, Linux + Windows)
 
 This release adds linear single-use `CLet` list-pipeline fusion (`map`/`filter`/`filterMap`/`mapFilter`/`reverse`/`concatMap`/`sum`/`product`/`length`/`foldl`/`foldr`/ranges with zero intermediate allocations), small value-ADT (`<= 64` B) `SLoop` tail recursion, `fastcc` + `nounwind` + leaf `inlinehint`, by-value register return for unboxed ADTs `<= 16` B, direct primitive `Int`/`Char`/`Str`/`Word`/`Int8..64` class methods, inline `<= 8` B `strEq` + pointer-equality fast path, `fast_alloc_inline` + 8-byte ASCII widening, and Windows `rt/fastrt.o` reuse.

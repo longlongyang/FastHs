@@ -30,8 +30,8 @@ def check(label, condition, detail=""):
         print("FAIL", label, detail, sep="\n  ")
 
 
-def run(cmd, *, env=ENV, cwd=TESTS, data=b""):
-    return subprocess.run(cmd, cwd=cwd, env=env, input=data, capture_output=True)
+def run(cmd, *, env=ENV, cwd=TESTS, data=b"", timeout=None):
+    return subprocess.run(cmd, cwd=cwd, env=env, input=data, capture_output=True, timeout=timeout)
 
 
 def checked(cmd, **kwargs):
@@ -42,6 +42,10 @@ def checked(cmd, **kwargs):
 
 
 def ir_checks(base, ir):
+    if base == "parallel":
+        check("parallel range uses direct specialized calls",
+              "call void @fast_rt_parallel(" in ir and "define internal void @range.worker_" in ir and
+              "call fastcc i64 @worker_" in ir and "call fastcc void @worker_" in ir)
     if base == "class":
         count = len(re.findall(r"^define .*@fh[0-9]+_ClassSupport_API_score_inst_Int\(", ir, re.M))
         check("class specialization shares reachable methods", count == 1 and
@@ -105,9 +109,12 @@ def program(src, opt, tmp):
     args = src.with_suffix(".args")
     stdin = src.with_suffix(".in")
     proc = run([exe] + (args.read_text().split() if args.exists() else []),
-               data=stdin.read_bytes() if stdin.exists() else b"")
+               data=stdin.read_bytes() if stdin.exists() else b"", timeout=45)
     if src.parent.name == "rt":
         expected = src.with_suffix(".err").read_bytes().strip()
+        if base == "parallel_trap":
+            check(label + " one panic reporter", proc.stdout == b"buffered" and proc.stderr == expected + b"\n",
+                  (proc.stdout, proc.stderr))
         check(label, proc.returncode == 1 and expected in proc.stderr,
               f"exit {proc.returncode}, expected {expected!r}, stderr {proc.stderr!r}")
     else:
@@ -141,6 +148,19 @@ def audit(tmp):
     check("allocator imports in lambda executable", symbols and not bad, bad)
     check("integer-only executable omits float runtime",
           not re.search(rb"fast_rt_(f32_|f64_|decimal_bits)", linked))
+
+    check("serial executable omits thread pool", b"fast_rt_parallel" not in linked)
+    parallel = tmp / ("ok_parallel_O2" + EXT)
+    if WIN:
+        par_imports = checked([symbol_tool("llvm-readobj"), "--coff-imports", parallel]).decode()
+        par_symbols = re.findall(r"^\s*Symbol: (\S+)", par_imports, re.M)
+    else:
+        par_symbols = [line.split()[-1] for line in checked([nm, *flags, parallel]).decode().splitlines()
+                       if line.strip()]
+        if MAC:
+            par_symbols = [s.removeprefix("_") for s in par_symbols]
+    bad = [s for s in par_symbols if alloc.search(s)]
+    check("allocator imports in parallel executable", par_symbols and not bad, bad)
 
     obj = tmp / "fastrt.o"
     flags = ["-fms-runtime-lib=dll"] if WIN else []
@@ -1104,6 +1124,14 @@ def fhsls_test(tmp):
             proc.kill()
 
 
+def parallel_runtime_test(tmp):
+    exe = tmp / ("parallel_runtime" + EXT)
+    flags = ["-fms-runtime-lib=dll"] if WIN else ["-pthread"]
+    checked([CLANG, "-O2", *flags, TESTS / "parallel_runtime.c", "-o", exe])
+    out = checked([exe], timeout=45)
+    check("native worker overlap, exact coverage, FIFO and cursor wrap", out.strip() == b"parallel runtime OK", out)
+
+
 def suite(tmp):
     ENV["TMPDIR"] = str(tmp)
     child = tmp / ("process child" + EXT)
@@ -1111,15 +1139,16 @@ def suite(tmp):
     ENV["PATH"] = str(tmp) + os.pathsep + ENV.get("PATH", "")
     checked([FHS, "process_child.hs", "-o", child])
     msg = checked([FHS, "--selftest-mircheck"])
-    check("MirCheck self-test", b"mircheck selftest: 13/13 rejected as expected" in msg, msg)
+    check("MirCheck self-test", b"mircheck selftest: 16/16 rejected as expected" in msg, msg)
     opt_ir_checks(tmp)
+    parallel_runtime_test(tmp)
     for group in ("ok", "rt"):
         srcs = sorted(list((TESTS / group).glob("*.hs")) + list((TESTS / group).glob("*.lhs")))
         for src in srcs:
             for opt in ("O0", "O2"):
                 try:
                     program(src, opt, tmp)
-                except (OSError, RuntimeError) as e:
+                except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
                     check(f"{src.name} (-{opt})", False, e)
     ffi_test(tmp)
     fhsi_test(tmp)
@@ -1130,6 +1159,10 @@ def suite(tmp):
     for src in sorted((TESTS / "err").glob("*.hs")):
         first = src.read_text(encoding="utf-8").splitlines()[0]
         flags = first[len("-- FLAGS:"):].split() if first.startswith("-- FLAGS:") else []
+        if src.stem.startswith("parallel_"):
+            proc = run([FHS, "-O0", "-S", src.relative_to(TESTS), "-o", tmp / "err.ll"])
+            check(f"{src.relative_to(TESTS)} (-O0)", proc.returncode != 0 and
+                  src.with_suffix(".err").read_bytes().strip() in proc.stderr, proc.stderr)
         proc = run([FHS, *flags, src.relative_to(TESTS), "-o", tmp / "err"])
         expected = src.with_suffix(".err").read_bytes().strip()
         check(str(src.relative_to(TESTS)), proc.returncode != 0 and expected in proc.stderr,

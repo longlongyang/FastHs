@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -194,9 +195,17 @@ void fast_rt_flush(void) {
     }
 }
 
+/* A worker trap is process-fatal. Only the first failing thread can
+   flush the owner's buffers and report the error before _exit. */
+static void begin_panic(void) {
+    static atomic_flag reporting = ATOMIC_FLAG_INIT;
+    while (atomic_flag_test_and_set_explicit(&reporting, memory_order_relaxed)) {}
+    fast_rt_flush();
+}
+
 __attribute__((noreturn))
 void fast_rt_panic(const char *msg) {
-    fast_rt_flush();
+    begin_panic();
     write_all(2, msg, cstr_len(msg));
     write_all(2, "\n", 1);
     _exit(1);
@@ -204,7 +213,7 @@ void fast_rt_panic(const char *msg) {
 
 __attribute__((noreturn))
 void fast_rt_panic_str(const char *p, int64_t len) {
-    fast_rt_flush();
+    begin_panic();
     if (len > 0) {
         write_all(2, p, (size_t)len);
     }

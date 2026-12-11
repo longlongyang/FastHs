@@ -6,7 +6,7 @@
 
 ## 1. 自举架构与种子文件
 
-FastHs 已实现**完全自举**。仓库中的确定性 LLVM IR 种子文件 `bootstrap/fhs.ll.gz` 由 stage2 的不动点产物经 `gzip -9 -n` 压缩生成，大小为 1.99 MiB（2,083,263 字节）。四个原生目标共用这一份种子。
+FastHs 已实现**完全自举**。仓库中的确定性 LLVM IR 种子文件 `bootstrap/fhs.ll.gz` 由 stage2 的不动点产物经 `gzip -9 -n` 压缩生成，大小为 2.03 MiB（2,132,039 字节）。四个原生目标共用这一份种子。
 
 三阶段自举流程：
 
@@ -27,14 +27,14 @@ Linux 和 macOS 使用 `make` 构建，`make bootstrap-check test` 验证不动�
 .\bootstrap\build.ps1 -Check -Test
 ```
 
-所有平台均从仓库根目录以相同的相对路径编译 `src/Main.hs`，并以二进制模式写入 LLVM IR。Windows 下的 `bootstrap\build.ps1` 自动发现 LLVM `clang.exe`、Visual Studio（含 Insiders/Build Tools）及 Windows SDK，并预编译 `rt/fastrt.o`，无需 MSYS2 或预先打开开发者命令行；`fhs` 也会自动从可执行文件所在目录定位 `lib/` 与 `rt/`。[平台工具链](../README.zh-CN.md#快速开始)
+所有平台均从仓库根目录以相同的相对路径编译 `src/Main.hs`，并以二进制模式写入 LLVM IR。Windows 下的 `bootstrap\build.ps1` 自动发现 LLVM `clang.exe`、Visual Studio（含 Insiders/Build Tools）及 Windows SDK，并预编译 `rt/fastrt.o` 和 `rt/parallel.o`，无需 MSYS2 或预先打开开发者命令行；`fhs` 也会自动从可执行文件所在目录定位 `lib/` 与 `rt/`。[平台工具链](../README.zh-CN.md#快速开始)
 
 ## 3. 不动点
 
-Linux x86-64、Windows x64、macOS arm64 和 macOS x86-64 均将解压后的种子、`bin/fhs.ll` 和 `build/fhs-stage3.ll` 逐字节比对。三份文件各为 17,460,728 字节，SHA-256 均为
+Linux x86-64、Windows x64、macOS arm64 和 macOS x86-64 均将解压后的种子、`bin/fhs.ll` 和 `build/fhs-stage3.ll` 逐字节比对。三份文件各为 17,871,091 字节，SHA-256 均为
 
 ```text
-7b62851fe2c414c2dc4ea23ffd4459482c0d108de0bb5fc56f52b127cb6ca858
+da58d6ba9086f7ab91b3e65d3d6abc960ac80cfb0e5b839a281d36b3ca56f5b8
 ```
 
 ## 4. 修改源码后更新种子（`update-seed`）

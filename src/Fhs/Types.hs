@@ -480,6 +480,8 @@ otherWidth :: FPWidth -> FPWidth
 otherWidth F32 = F64
 otherWidth F64 = F32
 
+data ParMode = ParRange | ParChannel
+
 data MTy
   = MInt
   | MFloat FPWidth
@@ -532,6 +534,9 @@ boxedLayoutIndex t = die (strAppend "expected a boxed layout: " (showMTy t))
 isScalarMTy :: MTy -> Bool
 isScalarMTy (MData _) = False
 isScalarMTy _         = True
+
+passByVal :: [Layout] -> MTy -> Bool
+passByVal ls ty = isScalarMTy ty || mtySize ls ty <= 128
 
 isRegionFree :: [Layout] -> MTy -> Bool
 isRegionFree _  MInt      = True

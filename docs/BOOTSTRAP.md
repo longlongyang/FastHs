@@ -6,7 +6,7 @@
 
 ## 1. Bootstrap Architecture & Seed
 
-FastHs is **fully self-hosted**. The repository includes a deterministic LLVM IR seed at `bootstrap/fhs.ll.gz` (1.99 MiB / 2,083,263 bytes after compressing the stage2 fixpoint with `gzip -9 -n`). All four native targets use the same seed.
+FastHs is **fully self-hosted**. The repository includes a deterministic LLVM IR seed at `bootstrap/fhs.ll.gz` (2.03 MiB / 2,132,039 bytes after compressing the stage2 fixpoint with `gzip -9 -n`). All four native targets use the same seed.
 
 Three-stage bootstrap pipeline:
 
@@ -27,14 +27,14 @@ On Linux and macOS, `make` builds the compiler and `make bootstrap-check test` v
 .\bootstrap\build.ps1 -Check -Test
 ```
 
-Every host compiles `src/Main.hs` from the checkout using the same relative paths and writes the LLVM IR in binary mode. On Windows, `bootstrap\build.ps1` automatically discovers LLVM `clang.exe`, Visual Studio (including Insiders / Build Tools), and the Windows SDK, and precompiles `rt/fastrt.o` with zero MSYS2 required; `fhs` also auto-discovers `lib/` and `rt/` from its executable directory. [Platform prerequisites](../README.md#quick-start)
+Every host compiles `src/Main.hs` from the checkout using the same relative paths and writes the LLVM IR in binary mode. On Windows, `bootstrap\build.ps1` automatically discovers LLVM `clang.exe`, Visual Studio (including Insiders / Build Tools), and the Windows SDK, and precompiles `rt/fastrt.o` and `rt/parallel.o` with zero MSYS2 required; `fhs` also auto-discovers `lib/` and `rt/` from its executable directory. [Platform prerequisites](../README.md#quick-start)
 
 ## 3. Verified fixpoint
 
-Linux x86-64, Windows x64, macOS arm64 and macOS x86-64 compare the decompressed seed, `bin/fhs.ll` and `build/fhs-stage3.ll` byte for byte. Each file is 17,460,728 bytes and has SHA-256
+Linux x86-64, Windows x64, macOS arm64 and macOS x86-64 compare the decompressed seed, `bin/fhs.ll` and `build/fhs-stage3.ll` byte for byte. Each file is 17,871,091 bytes and has SHA-256
 
 ```text
-7b62851fe2c414c2dc4ea23ffd4459482c0d108de0bb5fc56f52b127cb6ca858
+da58d6ba9086f7ab91b3e65d3d6abc960ac80cfb0e5b839a281d36b3ca56f5b8
 ```
 
 ## 4. Updating the Seed (`update-seed`)

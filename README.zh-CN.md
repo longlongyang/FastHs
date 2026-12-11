@@ -6,19 +6,23 @@
 
 **FastHs** 是一门**严格求值、无通用堆分配（no-`malloc`）、无追踪 GC（no-GC）**的 Haskell 方言及其**完全自举（self-hosted）**原生编译器。它将源代码经由带类型与存储信息的中间表示（MIR）编译为 LLVM IR，并通过 `clang` 生成原生可执行文件。
 
-FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型、可静态特化的高阶函数与捕获局部变量的 lambda。所有闭包都在编译期消除，动态对象由显式 LIFO 区域（`withRegion`）管理，在 `-O0` 下也会执行完整的静态安全检查（MirCheck R1–R10）。
+FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型、可静态特化的高阶函数与捕获局部变量的 lambda。所有闭包都在编译期消除，动态对象由显式 LIFO 区域（`withRegion`）管理，在 `-O0` 下也会执行完整的静态安全检查（MirCheck R1–R11）。
 
 用 `class` 与 `instance` 声明单参数与多参数类型类，支持函数依赖（`| a -> b`）、类型等式约束（`a ~ b`）、高阶类型（HKT）与 Kind 推导/检查、灵活上下文与灵活实例、Rank-2 CPS `newtype`、内置 CPP 预处理（`-D`）、以及完整的 `Semigroup`/`Monoid`/`Functor`/`Applicative`/`Alternative`/`Monad`/`MonadFail`/`MonadPlus`/`Foldable`/`Traversable` 层次。现已可直接编译真实上游 Hackage 库 `dlist-1.0`、`filepath-1.4.2.2`、`transformers-0.6.1.1` 与 `parsec-3.1.18.0`。[类型类与高阶类型](docs/LANGUAGE.zh-CN.md#类型类高阶类型与-monad)
 
 `data` 和 `newtype` 可以用 `deriving (Eq, Ord, Show, Read, Enum, Bounded)` 自动派生结构化实例。所有 `newtype` 均为统一的标称类型且运行时零开销。[自动派生实例](docs/LANGUAGE.zh-CN.md#自动派生实例)
 
-`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算，提供完整的 `Num`/`Real`/`Integral`/`Fractional`/`RealFrac` 以及零 `libm` 依赖的纯 IEEE-754 `Floating` 数学函数。`lib/` 下不仅提供完整 31/31 Haskell 2010 标准库，还直接**开箱即用内置了日常开发常用库**（共 **122 个模块**，全部零 `malloc`、零 GC、跨 Linux/macOS/Windows 原生运行，可在 `fhsi` 中 Tab 自动补全）：
+`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算，提供完整的 `Num`/`Real`/`Integral`/`Fractional`/`RealFrac` 以及零 `libm` 依赖的纯 IEEE-754 `Floating` 数学函数。`lib/` 下不仅提供完整 31/31 Haskell 2010 标准库，还直接**开箱即用内置了日常开发常用库**（共 **123 个模块**，全部零 `malloc`、零 GC、跨 Linux/macOS/Windows 原生运行，可在 `fhsi` 中 Tab 自动补全）：
 
 - **容器、算法与 Monad Transformers**：`Data.Map`、`Data.Set`、`Data.IntMap`、`Data.Sequence`、`Data.DList`、`Data.Heap`（左偏优先队列与堆排序）、`Data.Graph`（BFS/DFS/拓扑排序/Kosaraju SCC/Dijkstra）、`Data.Trie`（前缀树与最长前缀匹配）、`System.FilePath`、`Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
 - **解析、文本与格式化**：`Text.Parsec`（零分配 Rank-2 CPS 组合子）、`Text.Regex`、`Text.Pretty`（Wadler-Leijen 排版组合子）、`Data.CSV`、`Data.TOML`（TOML v1.0 解析与序列化）
 - **JSON、压缩与编解码**：`Data.Aeson` / `Data.JSON`（完整 RFC 8259 与 `ToJSON`/`FromJSON`）、`Codec.Compression.Zlib`（纯 FastHs RFC 1951 Deflate/Inflate 含动态 Huffman、RFC 1950 Zlib 与 RFC 1952 Gzip）、`Data.Digest.CRC32`（CRC-32 IEEE / CRC-32C / Adler-32）、`Data.UUID`（RFC 9562 v4/v5/v7）、`Data.Base64`、`Data.Hex`
 - **密码学与哈希（NIST/RFC 标准测试向量验证）**：`Crypto.Hash.{SHA256,SHA512,MD5}`、`Crypto.MAC.HMAC`、`Crypto.KDF.PBKDF2`、`Crypto.Cipher.{AES,ChaCha20}`（含 ChaCha20-Poly1305 AEAD）、`Crypto.Random`（POSIX `/dev/urandom` / Windows CNG `BCryptGenRandom`）
 - **网络、日历与工具**：`Network.URI`、`Network.Socket`（原生 POSIX / WinSock2 TCP）、`Network.HTTP`（HTTP/1.1 客户端与服务端）、`System.Time`（POSIX `clock_gettime` / Windows QPC）、`Data.Time.Calendar`（O(1) 公历算法与 ISO-8601/RFC 3339）、`System.Console.GetOpt`。[浮点数与数值层次](docs/LANGUAGE.zh-CN.md#浮点数与数值推导)
+
+## 多线程与通道
+
+[`Control.Concurrent`](docs/CONCURRENCY.zh-CN.md) 通过可复用的原生线程池提供 `parGenerate`、`parMap`、`parPair`、`parFoldMap` 和有界 `withChannel`。任务可以借用只读输入，调用返回前全部结束。编译器检查回调及其调用的函数，拒绝共享写入、捕获 `Ref`、区域分配和 FFI。运行 `python3 bench/parallel.py` 可测量多核加速比与通道吞吐量。
 
 ## 快速开始
 
@@ -124,6 +128,7 @@ Windows PowerShell（无需手动设置 `FASTHS_DIR`）
 | 项目总览 | [README.zh-CN.md](README.zh-CN.md) | [README.md](README.md) |
 | 语言规范（方言 v0.2） | [docs/LANGUAGE.zh-CN.md](docs/LANGUAGE.zh-CN.md) | [docs/LANGUAGE.md](docs/LANGUAGE.md) |
 | 编译器与运行时设计 | [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) | [docs/DESIGN.md](docs/DESIGN.md) |
+| 多线程与通道 | [docs/CONCURRENCY.zh-CN.md](docs/CONCURRENCY.zh-CN.md) | [docs/CONCURRENCY.md](docs/CONCURRENCY.md) |
 | 自举流程与不动点 | [docs/BOOTSTRAP.zh-CN.md](docs/BOOTSTRAP.zh-CN.md) | [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) |
 | 性能基准测试 | [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) |
 
@@ -144,7 +149,7 @@ Windows PowerShell（无需手动设置 `FASTHS_DIR`）
 
 - FastHs **编译自身的所有模块**（`src/Main.hs` 和 `src/Fhs/*.hs`），stage2 与 stage3 在 Linux/macOS/Windows 上输出的 LLVM IR 逐字节完全一致。stage0 的历史快照保留在 Git 标签 `stage0-microhs`。
 - 所有 FastHs 动态对象均由定容区域池管理。测试分别检查 ELF、Mach-O 和 PE 的外部符号，并校验整数程序已剔除浮点运行时函数。[运行时设计](docs/DESIGN.zh-CN.md)
-- **正确性保障与测试套件**（185 项跨平台检查，`make test` / `.\bootstrap\build.ps1 -Test`）涵盖：`MirCheck` 13/13 负例自检（完整覆盖规则 R1–R10）、`-O0` 与 `-O2` 差分位级等价测试（含 IEEE-754 非结合性与严格求值除零异常保留）、LLVM IR 优化回归守卫（验证零分配融合与直接 `sdiv`/`srem`/`fastcc`）、确定性随机属性测试（`props_verify.hs`）、与 Python `zlib`/`gzip` 的双向动态 Huffman 互通校验、Windows ConPTY / POSIX PTY 交互式终端测试、编译期诊断、运行时陷阱与无分配符号审计。
+- **正确性保障与测试套件**（Linux 上实测 219 项检查，`make test` / `.\bootstrap\build.ps1 -Test`）涵盖：`MirCheck` 16/16 负例自检（完整覆盖规则 R1–R11）、`-O0` 与 `-O2` 差分位级等价测试（含 IEEE-754 非结合性与严格求值除零异常保留）、LLVM IR 优化回归守卫（验证零分配融合与直接 `sdiv`/`srem`/`fastcc`）、确定性随机属性测试（`props_verify.hs`）、与 Python `zlib`/`gzip` 的双向动态 Huffman 互通校验、Windows ConPTY / POSIX PTY 交互式终端测试、编译期诊断、运行时陷阱与无分配符号审计。
 
 ## 已知限制
 

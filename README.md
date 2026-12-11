@@ -6,19 +6,23 @@
 
 **FastHs** is a **strict, no-general-heap-allocation (no-`malloc`), no-tracing-GC** Haskell dialect and its **fully self-hosted** native compiler. It compiles source code through a typed, storage-annotated intermediate representation (MIR) to LLVM IR and links native executables with `clang`.
 
-FastHs supports type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO regions (`withRegion`), and full static safety verification (MirCheck R1–R10) runs unconditionally even at `-O0`.
+FastHs supports type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO regions (`withRegion`), and full static safety verification (MirCheck R1–R11) runs unconditionally even at `-O0`.
 
 Use `class` and `instance` for single- and multi-parameter type classes, functional dependencies (`| a -> b`), type equalities (`a ~ b`), higher-kinded type classes (`Semigroup`, `Monoid`, `Functor`, `Applicative`, `Alternative`, `Monad`, `MonadFail`, `MonadPlus`, `Foldable`, `Traversable` with generic `do` notation), flexible contexts/instances, Rank-2 CPS `newtype`s, built-in CPP (`-D`), and kind checking. FastHs compiles unmodified upstream Hackage packages including `dlist-1.0`, `filepath-1.4.2.2`, `transformers-0.6.1.1`, and `parsec-3.1.18.0`. [Type classes & HKT](docs/LANGUAGE.md#type-classes-higher-kinded-types--monads)
 
 `data` and `newtype` can derive structural instances with `deriving (Eq, Ord, Show, Read, Enum, Bounded)`. All `newtype` declarations are uniformly nominal with zero runtime representation overhead. [Deriving instances](docs/LANGUAGE.md#deriving-instances)
 
-`Float` and `Double` support IEEE 754 single and double precision with `Num`, `Real`, `Fractional`, `RealFrac`, and pure IEEE-754 `Floating` (zero `libm` dependency). Beyond the full 31/31 Haskell 2010 standard library, `lib/` ships **batteries-included built-in libraries** (**122 modules total**, zero `malloc`, zero GC, native across Linux, macOS, and Windows, auto-completed in `fhsi`):
+`Float` and `Double` support IEEE 754 single and double precision with `Num`, `Real`, `Fractional`, `RealFrac`, and pure IEEE-754 `Floating` (zero `libm` dependency). Beyond the full 31/31 Haskell 2010 standard library, `lib/` ships **batteries-included built-in libraries** (**123 modules total**, zero `malloc`, zero GC, native across Linux, macOS, and Windows, auto-completed in `fhsi`):
 
 - **Containers, Algorithms & Monad Transformers**: `Data.Map`, `Data.Set`, `Data.IntMap`, `Data.Sequence`, `Data.DList`, `Data.Heap` (leftist Min/Max priority queues & `heapSort`), `Data.Graph` (BFS/DFS/topSort/Kosaraju SCC/Dijkstra), `Data.Trie` (prefix tree & longest-prefix match), `System.FilePath`, `Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
 - **Parsing, Text & Pretty-Printing**: `Text.Parsec` (zero-allocation Rank-2 CPS), `Text.Regex`, `Text.Pretty` (Wadler-Leijen combinators), `Data.CSV`, `Data.TOML` (TOML v1.0 parser & serializer)
 - **JSON, Compression & Encoding**: `Data.Aeson` / `Data.JSON` (RFC 8259 + `ToJSON`/`FromJSON`), `Codec.Compression.Zlib` (pure FastHs RFC 1951 Deflate/Inflate incl. dynamic Huffman, RFC 1950 Zlib & RFC 1952 Gzip), `Data.Digest.CRC32` (CRC-32 IEEE / CRC-32C / Adler-32), `Data.UUID` (RFC 9562 v4/v5/v7), `Data.Base64`, `Data.Hex`
 - **Cryptography (NIST/RFC vector verified)**: `Crypto.Hash.{SHA256,SHA512,MD5}`, `Crypto.MAC.HMAC`, `Crypto.KDF.PBKDF2`, `Crypto.Cipher.{AES,ChaCha20}` (incl. ChaCha20-Poly1305 AEAD), `Crypto.Random` (POSIX `/dev/urandom` & Windows CNG `BCryptGenRandom`)
 - **Networking, Calendar & Utilities**: `Network.URI`, `Network.Socket` (native POSIX & WinSock2 TCP), `Network.HTTP` (HTTP/1.1 client & server), `System.Time` (POSIX `clock_gettime` & Win32 QPC), `Data.Time.Calendar` (O(1) civil calendar & ISO-8601/RFC 3339), `System.Console.GetOpt`. [Floating point and numeric hierarchy](docs/LANGUAGE.md#floating-point-and-numeric-inference)
+
+## Scoped concurrency
+
+[`Control.Concurrent`](docs/CONCURRENCY.md) offers `parGenerate`, `parMap`, `parPair`, `parFoldMap` and a bounded `withChannel` on a reusable native thread pool. Tasks can borrow read-only inputs and finish before the call returns. The compiler checks the worker call graph for mutation, `Ref` captures, region allocation and FFI. Run `python3 bench/parallel.py` to measure scaling and channel throughput.
 
 ## Quick Start
 
@@ -124,6 +128,7 @@ Windows PowerShell (no `FASTHS_DIR` needed)
 | Project Overview | [README.md](README.md) | [README.zh-CN.md](README.zh-CN.md) |
 | Language Reference (Dialect v0.2) | [docs/LANGUAGE.md](docs/LANGUAGE.md) | [docs/LANGUAGE.zh-CN.md](docs/LANGUAGE.zh-CN.md) |
 | Compiler & Runtime Design | [docs/DESIGN.md](docs/DESIGN.md) | [docs/DESIGN.zh-CN.md](docs/DESIGN.zh-CN.md) |
+| Scoped concurrency | [docs/CONCURRENCY.md](docs/CONCURRENCY.md) | [docs/CONCURRENCY.zh-CN.md](docs/CONCURRENCY.zh-CN.md) |
 | Self-Hosting & Bootstrap Fixpoint | [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) | [docs/BOOTSTRAP.zh-CN.md](docs/BOOTSTRAP.zh-CN.md) |
 | Benchmarks | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) |
 
@@ -144,7 +149,7 @@ Measured on December 11, 2026 on Intel Core i7-13700 after adding linear `let`-b
 
 - FastHs **compiles all its own modules** (`src/Main.hs` and `src/Fhs/*.hs`). Stage2 and stage3 emit byte-identical LLVM IR across Linux, macOS, and Windows. The stage0 snapshot is preserved under Git tag `stage0-microhs`.
 - FastHs allocates dynamic objects from a fixed-capacity region pool. The suite audits external symbols on ELF, Mach-O and PE and checks that integer programs omit floating-point runtime functions. [Runtime design](docs/DESIGN.md)
-- **Correctness & verification suite** (185 cross-platform checks via `make test` / `.\bootstrap\build.ps1 -Test`): 13/13 `MirCheck` negative self-tests covering all rules R1–R10, `-O0` vs `-O2` bit-exact differential equivalence (including IEEE-754 non-associativity and strict divide-by-zero trap preservation under fusion), LLVM IR optimization regression guards, deterministic property-based verification (`props_verify.hs`), two-way Python `zlib`/`gzip` dynamic-Huffman interop, Windows ConPTY & POSIX PTY interactive tests, compile-time diagnostics, runtime traps, and zero-`malloc` binary audits.
+- **Correctness & verification suite** (219 checks on Linux via `make test` / `.\bootstrap\build.ps1 -Test`): 16/16 `MirCheck` negative self-tests covering all rules R1–R11, `-O0` vs `-O2` bit-exact differential equivalence (including IEEE-754 non-associativity and strict divide-by-zero trap preservation under fusion), LLVM IR optimization regression guards, deterministic property-based verification (`props_verify.hs`), two-way Python `zlib`/`gzip` dynamic-Huffman interop, Windows ConPTY & POSIX PTY interactive tests, compile-time diagnostics, runtime traps, and zero-`malloc` binary audits.
 
 ## Known Limitations
 

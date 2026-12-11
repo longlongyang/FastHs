@@ -50,6 +50,7 @@ data MRhs
   = RAtom Operand
   | RPrim Str [Operand]
   | RCall Str [Operand]
+  | RParallel ParMode Str Operand Operand [Operand]
   | RCon Int Int [Operand]
   | RAlloc Int Int [Operand]
   | RConstCell Int Int
@@ -114,11 +115,24 @@ rhsOperands :: MRhs -> [Operand]
 rhsOperands (RAtom op)        = [op]
 rhsOperands (RPrim _ ops)     = ops
 rhsOperands (RCall _ ops)     = ops
+rhsOperands (RParallel _ _ w n ops) = w : n : ops
 rhsOperands (RCon _ _ ops)    = ops
 rhsOperands (RAlloc _ _ ops)  = ops
 rhsOperands (RConstCell _ _)  = []
 rhsOperands (RField op _ _)   = [op]
 rhsOperands (RTag op)         = [op]
+
+-- Each site has its own lifted worker, even in branches and tail loops.
+parallelSites :: [MFun] -> [(ParMode, Str)]
+parallelSites funs =
+  let sites ss = concatMap site ss
+      site (SSet _ (RParallel mode fn _ _ _)) = [(mode, fn)]
+      site (SIf _ t e) = sites t ++ sites e
+      site (SSwitch _ as d) = concatMap (\(_, bs) -> sites bs) as ++ sites d
+      site (SLoop bs) = sites bs
+      site (SRegion _ _ bs) = sites bs
+      site _ = []
+  in concatMap (\fn -> sites (mfBody fn)) funs
 
 isLocalStorage :: Storage -> Bool
 isLocalStorage SReg  = True
@@ -331,6 +345,7 @@ lowerExp loopMode retTy vmap dest fexp cnt =
     (DRet, LCons _ _ acc _, FAtom _)         -> emitConsBase retTy acc fexp vmap cnt
     (DRet, LCons _ _ acc _, FCall _ _)       -> emitConsBase retTy acc fexp vmap cnt
     (DRet, LCons _ _ acc _, FPrim _ _)       -> emitConsBase retTy acc fexp vmap cnt
+    (DRet, LCons _ _ acc _, FParallel _ _ _ _ _) -> emitConsBase retTy acc fexp vmap cnt
     (DRet, LCons _ _ acc _, FAlloc _ _ _)    -> emitConsBase retTy acc fexp vmap cnt
     (DRet, LCons _ _ acc _, FConstCell _ _)  -> emitConsBase retTy acc fexp vmap cnt
     _ ->
@@ -347,6 +362,8 @@ lowerExp loopMode retTy vmap dest fexp cnt =
                 emitTailContinue loopVars (map (lowerAtom vmap) args) cnt
               else emitRhs retTy dest (RCall fn (map (lowerAtom vmap) args)) cnt
             _ -> emitRhs retTy dest (RCall fn (map (lowerAtom vmap) args)) cnt
+        FParallel m fn w n args ->
+          emitRhs retTy dest (RParallel m fn (lowerAtom vmap w) (lowerAtom vmap n) (map (lowerAtom vmap) args)) cnt
         FPrim p args ->
           emitRhs retTy dest (RPrim p (map (lowerAtom vmap) args)) cnt
         FCon (MData layIdx) tag args ->
@@ -431,6 +448,7 @@ showOperand (OStrList _ s) = strConcat ["\"", s, "\"L"]
 showMRhs :: MRhs -> Str
 showMRhs (RAtom op)        = showOperand op
 showMRhs (RPrim p ops)     = strConcat ["prim[", p, "](", strJoin ", " (map showOperand ops), ")"]
+showMRhs (RParallel _ f w n ops) = strConcat ["parallel ", f, "(", strJoin ", " (map showOperand (w : n : ops)), ")"]
 showMRhs (RCall f ops)     = strConcat ["call ", f, "(", strJoin ", " (map showOperand ops), ")"]
 showMRhs (RCon l tag ops)  = strConcat ["con L", showInt l, "#", showInt tag, "(", strJoin ", " (map showOperand ops), ")"]
 showMRhs (RAlloc l tag ops)= strConcat ["alloc L", showInt l, "#", showInt tag, "(", strJoin ", " (map showOperand ops), ")"]

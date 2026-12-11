@@ -4,6 +4,22 @@
 
 # FastHs 性能基准
 
+## 2026-12-12 并行计算与有界通道
+
+Linux x86-64，Intel Xeon Platinum 8573C 虚拟环境，进程可用 9 个逻辑 CPU，Debian Clang 19.1.7，FastHs `-O2`。运行 `RUNS=9 python3 bench/parallel.py`，每组预热一次，之后交替正序和逆序测量，取全进程耗时中位数，包含启动和线程回收。
+
+对 1 亿个下标独立执行整数混合函数后求和。串行基线使用尾递归循环，并行版使用 `parFoldMap`，每组 16,384 个下标。所有运行的校验和均为 `-6675705937983193021`。
+
+| 参与线程数 | 耗时中位数 | 相对串行加速比 |
+|---|---:|---:|
+| 串行基线 | 145.36 ms | 1.00× |
+| 1 | 144.89 ms | 1.00× |
+| 2 | 79.05 ms | 1.84× |
+| 4 | 48.57 ms | 2.99× |
+| 8 | 37.86 ms | 3.84× |
+
+`withChannel` 传递 100 万条 `Int` 消息并在消费端求和，中位耗时 60.64 ms，约 1,649 万条/秒。结果受 CPU 放置、调度、任务粒度和负载影响。
+
 ## 2026-12-11 优化实测（Core i7-13700，Linux + Windows 双平台）
 
 本轮优化引入：线性单次使用 `CLet` 列表管道融合（`map`/`filter`/`filterMap`/`mapFilter`/`reverse`/`concatMap`/`sum`/`product`/`length`/`foldl`/`foldr`/整数区间零分配融合）、小型值类型 ADT（`<= 64` 字节）`SLoop` 尾调用循环、有参内部函数 `fastcc` + `nounwind` + 小叶函数 `inlinehint`、小型 `<= 16` 字节非装箱 ADT 寄存器按值返回、`Int`/`Char`/`Str`/`Word`/`Int8..64` 直接原语化、`<= 8` 字节内联 `strEq` + 指针相等快路径、`fast_alloc_inline` + 8 字节 ASCII 拓宽以及 Windows `rt/fastrt.o` 复用。

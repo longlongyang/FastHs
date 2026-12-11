@@ -24,6 +24,7 @@ data Atom
 data FExp
   = FAtom Atom
   | FCall Str [Atom]
+  | FParallel ParMode Str Atom Atom [Atom]
   | FPrim Str [Atom]
   | FCon MTy Int [Atom]
   | FAlloc MTy Int [Atom]
@@ -193,6 +194,7 @@ isSupportedPrim p =
   strEq p "fast.strToChars" || strEq p "fast.strFromChars" ||
   strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listSpan" || strEq p "fast.packedAt" ||
   strEq p "fast.listAppend" || strEq p "fast.listConcatN" || strEq p "fast.listConcat" || strEq p "fast.listSlice" || strEq p "fast.listAlloc" || strEq p "fast.listPoke" ||
+  strEq p "fast.channelSend" || strEq p "fast.channelReceive" || strEq p "fast.channelReceived" ||
   strEq p "fast.printInt" || strEq p "fast.readInt" ||
   strEq p "fast.putStr" || strEq p "fast.putInt" || strEq p "fast.putChar" || strEq p "fast.flush" ||
   strEq p "fast.openOut" || strEq p "fast.close" || strEq p "fast.fileExists" || strEq p "fast.readFile" ||
@@ -341,6 +343,7 @@ elimIoErrExp env e =
   in case e of
        FAtom a        -> FAtom (sa a)
        FCall f as     -> FCall f (map sa as)
+       FParallel m f w n as -> FParallel m f (sa w) (sa n) (map sa as)
        FPrim p as     -> if strEq p "fast.ioHasErr" then FAtom (ABool False) else FPrim p (map sa as)
        FCon t tag as  -> FCon t tag (map sa as)
        FAlloc t tag as -> FAlloc t tag (map sa as)
@@ -366,6 +369,7 @@ fexpCalls :: FExp -> [Str] -> [Str]
 fexpCalls e acc =
   case e of
     FCall f _       -> f : acc
+    FParallel _ f _ _ _ -> f : acc
     FLet _ rhs b    -> fexpCalls rhs (fexpCalls b acc)
     FIf _ t f       -> fexpCalls t (fexpCalls f acc)
     FCase _ alts md ->
@@ -2290,6 +2294,23 @@ applyClo inReg loc (Clo h us) vs st =
 decimalBits :: Int -> Str -> Int
 decimalBits = _primitive "fast.decimalBits"
 
+-- Lift a specialized callback with an explicit index and its read-only
+-- captures. Always produce a named entry, even for inlined lambdas/primitives.
+specParallel :: SLoc -> Ty -> ParMode -> Atom -> Atom -> Val -> SpecState -> (FExp, SpecState)
+specParallel loc ty mode workers count task st =
+  case repArrows (tblTypeEnv (spTables st)) ty of
+    (_, TCon nm [et]) | strEq nm tyConList ->
+      let (ret, st1) = mtyOf loc et st
+          (index, st2) = freshFVar "index" MInt st1
+          name = strAppend "worker_" (fst index)
+          (task1, captures, st3) = freshenVal task st2
+          (body, st4) = applyVal False loc task1 [VAtom (AVar index)] st3
+          SpecState cp ls lm ds memo hc fs nf nv ne = st4
+          fn = FFun name (index : captures) ret False body
+      in (FParallel mode name workers count (leavesVal task),
+          SpecState cp ls lm ds memo hc (fn : fs) nf nv ne)
+    _ -> dieLoc loc "parallel primitive must return a list"
+
 callClo :: Bool -> SLoc -> Head -> [Val] -> SpecState -> (FExp, SpecState)
 callClo inReg loc h vs st =
   case h of
@@ -2310,6 +2331,12 @@ callClo inReg loc h vs st =
                   _ -> dieLoc eloc "foreign import dynamic requires FunPtr as first argument"
               else
                 (FPrim (strConcat ["ffi.call:", ent, ":", retDesc, ":", strJoin "," argDescs]) cAtoms, st)
+         else if strEq p "fast.parGenerate" || strEq p "fast.parChannel" then
+           if not inReg then dieLoc eloc "parallel scope requires withRegion and cannot be nested in a worker"
+           else case vs of
+             [VAtom w, VAtom n, task] | strEq p "fast.parGenerate" -> specParallel eloc ty ParRange w n task st
+             [task] | strEq p "fast.parChannel" -> specParallel eloc ty ParChannel (AInt 2) (AInt 2) task st
+             _ -> dieLoc eloc "invalid parallel primitive arguments"
          else if strEq p "fast.withRegion" then
            case vs of
              [capV, actV, wV] ->
@@ -2737,6 +2764,7 @@ showFExp ind e =
   let pad = indentStr ind
   in case e of
        FAtom a -> showAtom a
+       FParallel _ f w n as -> strConcat ["parallel ", f, "(", strJoin ", " (map showAtom (w : n : as)), ")"]
        FCall f as -> strConcat [f, "(", strJoin ", " (map showAtom as), ")"]
        FPrim p as -> strConcat ["prim[", p, "](", strJoin ", " (map showAtom as), ")"]
        FCon t tag as -> strConcat ["con ", showMTy t, "#", showInt tag, "(", strJoin ", " (map showAtom as), ")"]

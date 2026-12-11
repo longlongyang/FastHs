@@ -191,16 +191,22 @@ linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
     useObj <- case mPool of
                 Nothing -> fileExists rtObj
                 _       -> return False
+    let threaded = not (null (parallelSites (mpFuns mprog)))
+        parObj = pathJoin rtDir "parallel.o"
+    useParObj <- if threaded then fileExists parObj else return False
     let rtPath = if useObj then rtObj else rtSrc
         poolArgs =
           case mPool of
             Just sz -> [strConcat ["-DFAST_POOL_SIZE=", showInt sz, "ULL"]]
             Nothing -> []
         autoLibs = if windows then winAutoLibs mprog else []
+        parallelArgs = if threaded then [if useParObj then parObj else pathJoin rtDir "parallel.c"] ++
+                                         (if windows then [] else ["-pthread"])
+                       else []
         mkClangArgs ccBin =
           [ccBin, strAppend "-O" (showInt lvl), "-Wno-override-module", "-fno-stack-protector", "-fno-builtin",
            "-ffunction-sections", "-fdata-sections"]
-          ++ linkFlags host mPool ++ poolArgs ++ [llPath, rtPath] ++ extras ++ autoLibs ++ ["-o", binPath]
+          ++ linkFlags host mPool ++ poolArgs ++ [llPath, rtPath] ++ parallelArgs ++ extras ++ autoLibs ++ ["-o", binPath]
         clangArgs0 = mkClangArgs clang0
     if windows then fhsEnsureMsvcEnv else return ()
     rc0 <- system clangArgs0

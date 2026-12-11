@@ -18,10 +18,13 @@ endif
 SRCS := src/Main.hs $(wildcard src/Fhs/*.hs)
 LIBS := $(wildcard lib/*.hs)
 
-all: bin/fhs rt/fastrt.o bin/fhsi bin/fhsfmt bin/fhsls
+all: bin/fhs rt/fastrt.o rt/parallel.o bin/fhsi bin/fhsfmt bin/fhsls
 
 rt/fastrt.o: rt/fastrt.c rt/float.inc rt/list.inc rt/io.inc
 	"$(CLANG)" -O2 -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -c rt/fastrt.c -o rt/fastrt.o
+
+rt/parallel.o: rt/parallel.c
+	"$(CLANG)" -O2 -pthread -fno-stack-protector -fno-builtin -ffunction-sections -fdata-sections -c $< -o $@
 
 bin/fhsi: bin/fhs rt/fastrt.o src/Fhsi.hs src/Fhs/Util.hs rt/fhsi_term.c
 	@mkdir -p bin
@@ -52,7 +55,7 @@ bootstrap-check: bin/fhs
 	$(SHA256) bin/fhs.ll build/fhs-stage3.ll
 	@echo "bootstrap fixpoint OK"
 
-test: bin/fhs rt/fastrt.o bin/fhsi bin/fhsfmt bin/fhsls
+test: bin/fhs rt/fastrt.o rt/parallel.o bin/fhsi bin/fhsfmt bin/fhsls
 	ulimit -s unlimited 2>/dev/null || true; cd tests && FHS=../bin/fhs FASTHS_DIR=.. RT_C=../rt/fastrt.c sh run.sh
 
 fmt: bin/fhsfmt
@@ -73,4 +76,4 @@ update-seed: bin/fhs
 	@echo "seed updated and fixpoint verified"
 
 clean:
-	rm -rf bin build bench/build rt/fastrt.o
+	rm -rf bin build bench/build rt/fastrt.o rt/parallel.o
