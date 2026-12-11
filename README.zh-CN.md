@@ -12,13 +12,13 @@ FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型�
 
 `data` 和 `newtype` 可以用 `deriving (Eq, Ord, Show, Read, Enum, Bounded)` 自动派生结构化实例。所有 `newtype` 均为统一的标称类型且运行时零开销。[自动派生实例](docs/LANGUAGE.zh-CN.md#自动派生实例)
 
-`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算，提供完整的 `Num`/`Real`/`Integral`/`Fractional`/`RealFrac` 以及零 `libm` 依赖的纯 IEEE-754 `Floating` 数学函数。`lib/` 下不仅提供完整 31/31 Haskell 2010 标准库，还直接**开箱即用内置了日常开发常用库**（共 113 个模块，全部零 `malloc`、零 GC、统一实现，可在 `fhsi` 中 Tab 自动补全）：
+`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算，提供完整的 `Num`/`Real`/`Integral`/`Fractional`/`RealFrac` 以及零 `libm` 依赖的纯 IEEE-754 `Floating` 数学函数。`lib/` 下不仅提供完整 31/31 Haskell 2010 标准库，还直接**开箱即用内置了日常开发常用库**（共 **122 个模块**，全部零 `malloc`、零 GC、跨 Linux/macOS/Windows 原生运行，可在 `fhsi` 中 Tab 自动补全）：
 
-- **容器与 Monad Transformers**：`Data.Map`、`Data.Set`、`Data.IntMap`、`Data.Sequence`、`Data.DList`、`System.FilePath`、`Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
-- **解析与文本**：`Text.Parsec`（零分配 Rank-2 CPS 组合子）、`Text.Regex`、`Data.CSV`
-- **JSON 与编解码**：`Data.Aeson` / `Data.JSON`（完整 RFC 8259 与 `ToJSON`/`FromJSON`）、`Data.Base64`、`Data.Hex`
-- **密码学与哈希（NIST/RFC 标准测试向量验证）**：`Crypto.Hash.{SHA256,SHA512,MD5}`、`Crypto.MAC.HMAC`、`Crypto.KDF.PBKDF2`、`Crypto.Cipher.{AES,ChaCha20}`（含 ChaCha20-Poly1305 AEAD）、`Crypto.Random`
-- **网络与工具**：`Network.URI`、`Network.Socket`（原生 TCP）、`Network.HTTP`（HTTP/1.1 客户端与服务端）、`System.Time`、`System.Console.GetOpt`。[浮点数与数值层次](docs/LANGUAGE.zh-CN.md#浮点数与数值推导)
+- **容器、算法与 Monad Transformers**：`Data.Map`、`Data.Set`、`Data.IntMap`、`Data.Sequence`、`Data.DList`、`Data.Heap`（左偏优先队列与堆排序）、`Data.Graph`（BFS/DFS/拓扑排序/Kosaraju SCC/Dijkstra）、`Data.Trie`（前缀树与最长前缀匹配）、`System.FilePath`、`Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
+- **解析、文本与格式化**：`Text.Parsec`（零分配 Rank-2 CPS 组合子）、`Text.Regex`、`Text.Pretty`（Wadler-Leijen 排版组合子）、`Data.CSV`、`Data.TOML`（TOML v1.0 解析与序列化）
+- **JSON、压缩与编解码**：`Data.Aeson` / `Data.JSON`（完整 RFC 8259 与 `ToJSON`/`FromJSON`）、`Codec.Compression.Zlib`（纯 FastHs RFC 1951 Deflate/Inflate 含动态 Huffman、RFC 1950 Zlib 与 RFC 1952 Gzip）、`Data.Digest.CRC32`（CRC-32 IEEE / CRC-32C / Adler-32）、`Data.UUID`（RFC 9562 v4/v5/v7）、`Data.Base64`、`Data.Hex`
+- **密码学与哈希（NIST/RFC 标准测试向量验证）**：`Crypto.Hash.{SHA256,SHA512,MD5}`、`Crypto.MAC.HMAC`、`Crypto.KDF.PBKDF2`、`Crypto.Cipher.{AES,ChaCha20}`（含 ChaCha20-Poly1305 AEAD）、`Crypto.Random`（POSIX `/dev/urandom` / Windows CNG `BCryptGenRandom`）
+- **网络、日历与工具**：`Network.URI`、`Network.Socket`（原生 POSIX / WinSock2 TCP）、`Network.HTTP`（HTTP/1.1 客户端与服务端）、`System.Time`（POSIX `clock_gettime` / Windows QPC）、`Data.Time.Calendar`（O(1) 公历算法与 ISO-8601/RFC 3339）、`System.Console.GetOpt`。[浮点数与数值层次](docs/LANGUAGE.zh-CN.md#浮点数与数值推导)
 
 ## 快速开始
 
@@ -38,7 +38,7 @@ cd FastHs
 make bootstrap-check test
 ```
 
-**Windows PowerShell**
+**Windows PowerShell（原生免 MSYS2，零配置自动发现工具链）**
 
 ```powershell
 git clone https://github.com/longlong921/FastHs.git
@@ -46,7 +46,7 @@ cd FastHs
 .\bootstrap\build.ps1 -Check -Test
 ```
 
-只构建编译器时执行 `make` 或 `.\bootstrap\build.ps1`。若 `clang` 未在 `PATH` 中，可将 `CLANG` 设为其可执行文件的路径。
+`bootstrap\build.ps1` 会自动发现 LLVM `clang.exe` 与 Visual Studio / Windows SDK（无需手动打开 Developer Command Prompt，也无需安装 MSYS2），并预编译 `rt/fastrt.o` 复用以加速后续所有编译。`bin/fhs.exe` 与 `bin/fhsi.exe` 也会自动定位安装目录与标准库，并在使用 `Network.Socket` / `Crypto.Random` 时自动链接 `ws2_32` / `bcrypt`。只构建编译器时执行 `make` 或 `.\bootstrap\build.ps1`。
 
 ### Hello World 示例
 
@@ -72,17 +72,16 @@ FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
 ./hello
 ```
 
-Windows PowerShell
+Windows PowerShell（无需手动设置 `FASTHS_DIR`）
 
 ```powershell
-$env:FASTHS_DIR = $PWD.Path
 .\bin\fhs.exe -O2 hello.hs -o hello
 .\hello.exe
 ```
 
 ### 交互式 Shell（`fhsi`）
 
-`make` 会同时构建完全自举的交互式环境 `bin/fhsi`（类似 `ghci`），支持表达式求值与 `it` 绑定、`let` 遮蔽与多行 `:{ ... :}`、`data`/`class`/`instance`/`import`、`:load`/`:reload`、`:type`、`:kind`、`:info`、`:browse`、`:set` 以及单次求值 `-e`：
+`make` / `bootstrap\build.ps1` 会同时构建完全自举的交互式环境 `bin/fhsi`（类似 `ghci`），**在 Linux、macOS 与原生 Windows 终端（PowerShell / Windows Terminal / cmd.exe / ConPTY，零 MSYS2）下均提供一致的原生交互体验**：支持 **Tab 自动补全**（命令、模块、文件路径、当前会话绑定与内置函数）、**上下方向键持久化历史**（`~/.fhsi_history` / `%USERPROFILE%\.fhsi_history`）、**`Ctrl+R` 增量反向历史搜索**、UTF-8/CJK 双宽字符编辑、表达式求值与 `it` 绑定、`let` 遮蔽与多行 `:{ ... :}`、`data`/`class`/`instance`/`import`、`:load`/`:reload`、`:type`、`:kind`、`:info`、`:browse`、`:set` 以及单次求值 `-e`：
 
 ```sh
 ./bin/fhsi
@@ -130,22 +129,22 @@ $env:FASTHS_DIR = $PWD.Path
 
 ## 性能实测
 
-2026-11-29 在 Linux x86-64（WSL2，Core i7-9750H）上测试了 `6ee7ac5`。下表为重负载的整进程耗时，三种编译器均使用 `-O2`，每项运行三次取最快值。
+2026-12-11 在 Intel Core i7-13700 上实测最新优化版（线性 `let` 列表管道融合、`reverse`/区间/高阶融合、小值类型 ADT 尾调用循环、内部 `fastcc` + 小结构体寄存器返回、直接原语化与 `rt/fastrt.o` 复用）。下表为 Linux x86-64（WSL2 Ubuntu 24.04，clang 18.1.3，GHC 9.4.7）重负载 5 次运行最快整进程耗时 / 峰值 RSS（全部 `-O2`）：
 
-| 基准 | 输入 | FastHs (ms) | GHC (ms) | C (ms) | GHC / FastHs |
-|---|---:|---:|---:|---:|---:|
-| fib | 38 | 109.24 | 278.90 | 120.09 | 2.55x |
-| loop | 100000000 | 106.99 | 701.09 | 108.94 | 6.55x |
-| adt | 500000 | 198.96 | 240.04 | 55.31 | 1.21x |
-| lists | 100000 | 30.97 | 60.86 | 36.36 | 1.97x |
+| 基准 | 输入 | FastHs `-O2` (ms / KiB) | GHC `-O2` (ms / KiB) | C `-O2` (ms / KiB) | GHC / FastHs | FastHs / C |
+|---|---:|---:|---:|---:|---:|---:|
+| fib | 38 | **61.83** / 1,444 | 161.40 / 6,116 | 75.05 / 1,508 | **2.61x** | **0.82x** |
+| loop | 100000000 | **53.72** / 1,448 | 211.33 / 6,280 | 59.56 / 1,512 | **3.93x** | **0.90x** |
+| adt | 500000 | **50.12** / 1,448 | 151.50 / 10,344 | 49.90 / 1,512 | **3.02x** | **1.00x** |
+| lists | 100000 | **1.43** / 1,452 | 31.53 / 15,304 | 22.81 / 8,552 | **22.10x** | **0.06x** |
 
-单独用同一份列表程序对照改动前后，十万项、40 轮的中位耗时从 102.45 ms 降至 33.63 ms（同机交替运行九次，提速 3.05 倍），峰值 RSS 从 11,880 降至 3,816 KiB。有限区间、`map` 和 `filter` 直接构建连续数组，数组上的 `reverse` 只创建反向视图。[逐次测量与四个平台的结果](docs/BENCHMARKS.zh-CN.md) · [列表存储与追加](docs/LANGUAGE.zh-CN.md#列表存储与追加)
+- 在原生 Windows x64（i7-13700，LLVM clang 23.1.7 `-O2`）上，四项核心基准全部达到或超越 C（`fib 41` 0.95x、`loop 500M` 0.91x、`adt 500k` 1.00x、`lists 200k` **0.31x** 即比 C 快 3.26x），单文件编译降至 **201–239 ms**（比优化前快约 **4x**），生成 PE 可执行文件仅 **12.8–13.8 KB**；在 4000 万元素多阶段 `let` 列表管道上实现 **0 堆分配**、纯计算 **19.04x 提速**。[完整双平台对比与历史测量](docs/BENCHMARKS.zh-CN.md) · [列表存储与追加](docs/LANGUAGE.zh-CN.md#列表存储与追加)
 
 ## 项目状态与无分配保证
 
-- FastHs **编译自身的所有模块**（`src/Main.hs` 和 `src/Fhs/*.hs`），stage2 与 stage3 输出的 LLVM IR 逐字节一致。stage0 的历史快照保留在 Git 标签 `stage0-microhs`。
+- FastHs **编译自身的所有模块**（`src/Main.hs` 和 `src/Fhs/*.hs`），stage2 与 stage3 在 Linux/macOS/Windows 上输出的 LLVM IR 逐字节完全一致。stage0 的历史快照保留在 Git 标签 `stage0-microhs`。
 - 所有 FastHs 动态对象均由定容区域池管理。测试分别检查 ELF、Mach-O 和 PE 的外部符号，并校验整数程序已剔除浮点运行时函数。[运行时设计](docs/DESIGN.zh-CN.md)
-- **测试套件**（`make test`）覆盖 MirCheck 自检、`-O0` 和 `-O2` 下的程序执行、编译期诊断、运行时陷阱、无分配符号校验，以及 LLVM IR 中实际生成的方法。
+- **正确性保障与测试套件**（185 项跨平台检查，`make test` / `.\bootstrap\build.ps1 -Test`）涵盖：`MirCheck` 13/13 负例自检（完整覆盖规则 R1–R10）、`-O0` 与 `-O2` 差分位级等价测试（含 IEEE-754 非结合性与严格求值除零异常保留）、LLVM IR 优化回归守卫（验证零分配融合与直接 `sdiv`/`srem`/`fastcc`）、确定性随机属性测试（`props_verify.hs`）、与 Python `zlib`/`gzip` 的双向动态 Huffman 互通校验、Windows ConPTY / POSIX PTY 交互式终端测试、编译期诊断、运行时陷阱与无分配符号审计。
 
 ## 已知限制
 

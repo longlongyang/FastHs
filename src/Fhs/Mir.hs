@@ -162,7 +162,7 @@ data LoopMode
 
 lowerProgram :: FProg -> MProg
 lowerProgram (FProg layouts funs mainFn exps) =
-  MProg layouts (map lowerFun funs) mainFn exps
+  MProg layouts (map (lowerFun layouts) funs) mainFn exps
 
 hasTailSelfCall :: Str -> FExp -> Bool
 hasTailSelfCall self e =
@@ -215,11 +215,12 @@ checkConsLoop self layIdx e =
     FRegion _ _ -> (False, False)
     _ -> (False, not (mentionsCall self e))
 
-lowerFun :: FFun -> MFun
-lowerFun (FFun name fparams ret inReg fbody) =
+lowerFun :: [Layout] -> FFun -> MFun
+lowerFun layouts (FFun name fparams ret inReg fbody) =
   let params = map (\(n, t) -> MVar n t (if isScalarMTy t then SParamVal else SParamRef)) fparams
       allScalar = all (\p -> isScalarMTy (mvTy p)) params
-      canTail = allScalar && hasTailSelfCall name fbody
+      allTailOk = all (\p -> isScalarMTy (mvTy p) || mtySize layouts (mvTy p) <= 64) params
+      canTail = allTailOk && hasTailSelfCall name fbody
       consLay =
         if not canTail && allScalar && inReg then
           case ret of
@@ -230,7 +231,7 @@ lowerFun (FFun name fparams ret inReg fbody) =
         else Nothing
       body =
         if canTail then
-          let loopVars  = map (\p -> MVar (strAppend "lp_" (mvName p)) (mvTy p) SReg) params
+          let loopVars  = map (\p -> MVar (strAppend "lp_" (mvName p)) (mvTy p) (localStorage (mvTy p))) params
               initStmts = map (\(lv, p) -> SSet lv (RAtom (OVar p))) (zip loopVars params)
               vmap0     = smFromList (map (\(p, lv) -> (mvName p, lv)) (zip params loopVars))
               (loopBody, _) = lowerExp (LTail name loopVars) ret vmap0 DRet fbody 0
@@ -298,7 +299,7 @@ emitTailContinue :: [MVar] -> [Operand] -> Int -> ([MStmt], Int)
 emitTailContinue loopVars ops cnt =
   let mkTmps []     c acc = (reverse acc, c)
       mkTmps (lv:r) c acc =
-        let (t, c1) = freshMVar "tco" (mvTy lv) SReg c
+        let (t, c1) = freshMVar "tco" (mvTy lv) (localStorage (mvTy lv)) c
         in mkTmps r c1 (t : acc)
       (tmps, cnt1) = mkTmps loopVars cnt []
       evalTmps   = map (\(t, op) -> SSet t (RAtom op)) (zip tmps ops)

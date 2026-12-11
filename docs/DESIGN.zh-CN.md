@@ -43,10 +43,11 @@ flowchart LR
    - 维护编译期值 `Val = VAtom Atom | VClo Clo`，采用直接风格（无嵌套递归 CPS 闭包）进行特化与记忆化（`StrMap` 索引）；
    - 将局部 lambda 与局部递归函数组（`LamGroup`）提升为顶层一阶函数，捕获变量展平为普通参数；
    - 对 `FastPrelude.$` 与 `FastPrelude.withRegion` 做语法级扁平化与 η-展开，确保 `withRegion` 内部体在 `inRegion = True` 上下文中求值；
+   - 对线性单次使用的 `CLet` 列表管道（位于活动区域内且严格保持求值与异常顺序）与 `map`/`filter`/`filterMap`/`mapFilter`/`reverse`/`concatMap`/`sum`/`product`/`length`/`foldl`/`foldr`/整数区间进行跨阶段零分配融合，并将 `Int`/`Char`/`Str` 基础类型类方法直接原语化；
    - 强制检查函数逃逸、区域分配合法性、区域返回值区域无关性、`Ref` 内容区域无关性以及特化上界（单头 5000、总实例 1,000,000、形状/类型深度 30）。
-7. **带存储类的 MIR（`Fhs.Mir`）**：显式区分 4 种存储类 `SReg`（标量寄存器/alloca 槽）、`SSlot`（非装箱聚合栈槽）、`SParamVal`（按值标量参数）与 `SParamRef`（按只读指针借用的聚合参数）；将满足纯标量参数条件的自尾递归函数转换为 `SLoop`/`SContinue`。
-8. **MIR 静态安全验证器（`Fhs.MirCheck`）**：在 `-O0` 与 `-O2` 下均强制执行 R1–R10 规则，未通过则直接编译失败（内置 `--selftest-mircheck` 7/7 负例自检）。
-9. **流式 LLVM IR 生成（`Fhs.LLVM`）**：按函数逐条写入输出文件描述符（`hPutStrLn`），不在内存中拼接整模块字符串；使用确定性计数器与 `StrMap` + 插入顺序列表确保输出完全确定性（支持自举不动点）。
+7. **带存储类的 MIR（`Fhs.Mir`）**：显式区分 4 种存储类 `SReg`（标量寄存器/alloca 槽）、`SSlot`（非装箱聚合栈槽）、`SParamVal`（按值标量参数）与 `SParamRef`（按只读指针借用的聚合参数）；将标量与小型非装箱值类型 ADT（`<= 64` 字节）参数的自尾递归函数转换为 `SLoop`/`SContinue`。
+8. **MIR 静态安全验证器（`Fhs.MirCheck`）**：在 `-O0` 与 `-O2` 下均强制执行 R1–R10 规则，未通过则直接编译失败（内置 `--selftest-mircheck` **13/13** 负例自检，完整覆盖 R1–R10 全部规则，并辅以 `-O0`/`-O2` 差分位级等价测试、严格异常保留测试、LLVM IR 优化回归守卫与确定性属性验证）。
+9. **流式 LLVM IR 生成（`Fhs.LLVM`）**：按函数逐条写入输出文件描述符（`hPutStrLn`），不在内存中拼接整模块字符串；为有参内部函数启用 `fastcc` + `nounwind`、为小型非递归叶函数标注 `inlinehint`、为 `<= 16` 字节的非装箱 ADT 启用按值寄存器返回、为 `<= 8` 字节字面量字符串比较与动态相等生成内联快路径，并通过确定性计数器与 `StrMap` + 插入顺序列表确保三平台自举不动点逐字节一致。
 
 ## 2. MIR 安全规则（R1–R10）
 
@@ -71,7 +72,8 @@ flowchart LR
 - **数据布局与 ABI**：
   - `Int` -> `i64`，`Float` -> `float`，`Double` -> `double`，`Bool` -> `i1`，`()`/`World` -> `i8`，`Str` -> `{ ptr, i64 }`，`MBox`/`MRef` -> `ptr`，非装箱 ADT -> `%Ln = type { i64, ... }`（首个字段为构造子 tag）。
   - 跨 C 运行时边界时，`Str` 拆分为 `(ptr, i64)` 传入，返回 `Str` 通过调用方提供的 `FastStr *out` 指针写回，规避平台结构体传参 ABI 差异。
-  - 非装箱聚合参数通过 `ptr` 只读借用传递，非装箱聚合返回值通过隐藏首参 `ptr %out` 写回调用方栈槽。
+  - 非装箱聚合参数在 `<= 128` 字节时按值传递（更大时通过 `ptr` 只读借用）；非装箱聚合返回值在 `<= 16` 字节时直接按值通过寄存器返回，更大时通过隐藏首参 `ptr noalias %out` 写回调用方栈槽。
+  - C 运行时中 `fast_alloc_inline` 为字符串拼接/格式化/分配提供内联 bump 指针快路径，`fast_rt_str_to_chars` 采用 8 字节 ASCII 批量拓宽快路径；在 Linux/macOS/Windows 三平台上 `fhs` 均复用预编译 `rt/fastrt.o`，避免重复编译 C 运行时。
 - **浮点数的文本转换**在编译器和运行时共用同一个十进制解析器。解析器用固定大小的栈缓冲区将输入与精确的二进制舍入中点比较。格式化选择能读回原值的最短有效数字，链接器会移除程序未使用的转换与输入输出函数。
 - **无分配安全论证**：
   - POSIX 使用文件描述符和 `fork`/`execve`/`waitpid`。Windows 使用二进制文件描述符与 `CreateProcessW`，在首次访问时将系统参数和环境各自转换并保存为进程生命周期内有效的 UTF-8 字符串。

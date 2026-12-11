@@ -12,13 +12,13 @@ Use `class` and `instance` for single- and multi-parameter type classes, functio
 
 `data` and `newtype` can derive structural instances with `deriving (Eq, Ord, Show, Read, Enum, Bounded)`. All `newtype` declarations are uniformly nominal with zero runtime representation overhead. [Deriving instances](docs/LANGUAGE.md#deriving-instances)
 
-`Float` and `Double` support IEEE 754 single and double precision with `Num`, `Real`, `Fractional`, `RealFrac`, and pure IEEE-754 `Floating` (zero `libm` dependency). Beyond the full 31/31 Haskell 2010 standard library, `lib/` ships **batteries-included built-in libraries** (113 modules total, zero `malloc`, zero GC, auto-completed in `fhsi`):
+`Float` and `Double` support IEEE 754 single and double precision with `Num`, `Real`, `Fractional`, `RealFrac`, and pure IEEE-754 `Floating` (zero `libm` dependency). Beyond the full 31/31 Haskell 2010 standard library, `lib/` ships **batteries-included built-in libraries** (**122 modules total**, zero `malloc`, zero GC, native across Linux, macOS, and Windows, auto-completed in `fhsi`):
 
-- **Containers & Monad Transformers**: `Data.Map`, `Data.Set`, `Data.IntMap`, `Data.Sequence`, `Data.DList`, `System.FilePath`, `Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
-- **Parsing & Text**: `Text.Parsec` (zero-allocation Rank-2 CPS), `Text.Regex`, `Data.CSV`
-- **JSON & Encoding**: `Data.Aeson` / `Data.JSON` (RFC 8259 + `ToJSON`/`FromJSON`), `Data.Base64`, `Data.Hex`
-- **Cryptography (NIST/RFC vector verified)**: `Crypto.Hash.{SHA256,SHA512,MD5}`, `Crypto.MAC.HMAC`, `Crypto.KDF.PBKDF2`, `Crypto.Cipher.{AES,ChaCha20}` (incl. ChaCha20-Poly1305 AEAD), `Crypto.Random`
-- **Networking & Utilities**: `Network.URI`, `Network.Socket` (native TCP), `Network.HTTP` (HTTP/1.1 client & server), `System.Time`, `System.Console.GetOpt`. [Floating point and numeric hierarchy](docs/LANGUAGE.md#floating-point-and-numeric-inference)
+- **Containers, Algorithms & Monad Transformers**: `Data.Map`, `Data.Set`, `Data.IntMap`, `Data.Sequence`, `Data.DList`, `Data.Heap` (leftist Min/Max priority queues & `heapSort`), `Data.Graph` (BFS/DFS/topSort/Kosaraju SCC/Dijkstra), `Data.Trie` (prefix tree & longest-prefix match), `System.FilePath`, `Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
+- **Parsing, Text & Pretty-Printing**: `Text.Parsec` (zero-allocation Rank-2 CPS), `Text.Regex`, `Text.Pretty` (Wadler-Leijen combinators), `Data.CSV`, `Data.TOML` (TOML v1.0 parser & serializer)
+- **JSON, Compression & Encoding**: `Data.Aeson` / `Data.JSON` (RFC 8259 + `ToJSON`/`FromJSON`), `Codec.Compression.Zlib` (pure FastHs RFC 1951 Deflate/Inflate incl. dynamic Huffman, RFC 1950 Zlib & RFC 1952 Gzip), `Data.Digest.CRC32` (CRC-32 IEEE / CRC-32C / Adler-32), `Data.UUID` (RFC 9562 v4/v5/v7), `Data.Base64`, `Data.Hex`
+- **Cryptography (NIST/RFC vector verified)**: `Crypto.Hash.{SHA256,SHA512,MD5}`, `Crypto.MAC.HMAC`, `Crypto.KDF.PBKDF2`, `Crypto.Cipher.{AES,ChaCha20}` (incl. ChaCha20-Poly1305 AEAD), `Crypto.Random` (POSIX `/dev/urandom` & Windows CNG `BCryptGenRandom`)
+- **Networking, Calendar & Utilities**: `Network.URI`, `Network.Socket` (native POSIX & WinSock2 TCP), `Network.HTTP` (HTTP/1.1 client & server), `System.Time` (POSIX `clock_gettime` & Win32 QPC), `Data.Time.Calendar` (O(1) civil calendar & ISO-8601/RFC 3339), `System.Console.GetOpt`. [Floating point and numeric hierarchy](docs/LANGUAGE.md#floating-point-and-numeric-inference)
 
 ## Quick Start
 
@@ -38,7 +38,7 @@ cd FastHs
 make bootstrap-check test
 ```
 
-**Windows PowerShell**
+**Windows PowerShell (Native, Zero MSYS2, Zero-Config Toolchain Discovery)**
 
 ```powershell
 git clone https://github.com/longlong921/FastHs.git
@@ -46,7 +46,7 @@ cd FastHs
 .\bootstrap\build.ps1 -Check -Test
 ```
 
-Building alone takes `make` or `.\bootstrap\build.ps1`. Set `CLANG` to the compiler executable path if it is outside `PATH`.
+`bootstrap\build.ps1` automatically discovers LLVM `clang.exe` and Visual Studio / Windows SDK (no Developer Command Prompt or MSYS2 required) and precompiles `rt/fastrt.o` for ~4x faster subsequent builds. `bin/fhs.exe` and `bin/fhsi.exe` also auto-locate `lib/`/`rt/` from their executable directory and auto-link `ws2_32` / `bcrypt` only when `Network.Socket` / `Crypto.Random` are used. Building alone takes `make` or `.\bootstrap\build.ps1`.
 
 ### Hello World Example
 
@@ -72,17 +72,16 @@ FASTHS_DIR=$PWD bin/fhs -O2 hello.hs -o hello
 ./hello
 ```
 
-Windows PowerShell
+Windows PowerShell (no `FASTHS_DIR` needed)
 
 ```powershell
-$env:FASTHS_DIR = $PWD.Path
 .\bin\fhs.exe -O2 hello.hs -o hello
 .\hello.exe
 ```
 
 ### Interactive Shell (`fhsi`)
 
-`make` also builds the self-hosted GHCi-style interactive shell `bin/fhsi`, supporting expression & `IO` evaluation with `it` binding, lexical `let` shadowing, multi-line `:{ ... :}`, `data`/`class`/`instance`/`import`, `:load`/`:reload`, `:type`, `:kind`, `:info`, `:browse`, `:set`, and one-shot `-e`:
+`make` / `bootstrap\build.ps1` also builds the self-hosted GHCi-style interactive shell `bin/fhsi` with **parity-or-better native terminal support across Linux, macOS, and Windows (PowerShell / Windows Terminal / cmd.exe / ConPTY — zero MSYS2)**: **Tab completion** (commands, modules, file paths, session bindings, builtins), **Up/Down persistent history** (`~/.fhsi_history` / `%USERPROFILE%\.fhsi_history`), **`Ctrl+R` incremental reverse history search**, UTF-8/CJK double-width editing, expression & `IO` evaluation with `it`, lexical `let` shadowing, multi-line `:{ ... :}`, `data`/`class`/`instance`/`import`, `:load`/`:reload`, `:type`, `:kind`, `:info`, `:browse`, `:set`, and one-shot `-e`:
 
 ```sh
 ./bin/fhsi
@@ -128,24 +127,24 @@ $env:FASTHS_DIR = $PWD.Path
 | Self-Hosting & Bootstrap Fixpoint | [docs/BOOTSTRAP.md](docs/BOOTSTRAP.md) | [docs/BOOTSTRAP.zh-CN.md](docs/BOOTSTRAP.zh-CN.md) |
 | Benchmarks | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | [docs/BENCHMARKS.zh-CN.md](docs/BENCHMARKS.zh-CN.md) |
 
-## Measured performance
+## Measured Performance
 
-The November 29, 2026 run used `6ee7ac5` on Linux x86-64 (WSL2, Core i7-9750H). These are whole-process times for the heavy workloads, fastest of three runs, all at `-O2`.
+Measured on December 11, 2026 on Intel Core i7-13700 after adding linear `let`-bound list fusion, `reverse`/range/higher-order fusion, small value-ADT `SLoop` tail recursion, `fastcc` + small-struct register return, direct primitive class methods, and Windows `rt/fastrt.o` reuse. Heavy workloads on Linux x86-64 (WSL2 Ubuntu 24.04, clang 18.1.3, GHC 9.4.7), fastest of 5 runs / max peak RSS, all at `-O2`:
 
-| Benchmark | Input | FastHs (ms) | GHC (ms) | C (ms) | GHC / FastHs |
-|---|---:|---:|---:|---:|---:|
-| fib | 38 | 109.24 | 278.90 | 120.09 | 2.55x |
-| loop | 100000000 | 106.99 | 701.09 | 108.94 | 6.55x |
-| adt | 500000 | 198.96 | 240.04 | 55.31 | 1.21x |
-| lists | 100000 | 30.97 | 60.86 | 36.36 | 1.97x |
+| Benchmark | Input | FastHs `-O2` (ms / KiB) | GHC `-O2` (ms / KiB) | C `-O2` (ms / KiB) | GHC / FastHs | FastHs / C |
+|---|---:|---:|---:|---:|---:|---:|
+| fib | 38 | **61.83** / 1,444 | 161.40 / 6,116 | 75.05 / 1,508 | **2.61x** | **0.82x** |
+| loop | 100000000 | **53.72** / 1,448 | 211.33 / 6,280 | 59.56 / 1,512 | **3.93x** | **0.90x** |
+| adt | 500000 | **50.12** / 1,448 | 151.50 / 10,344 | 49.90 / 1,512 | **3.02x** | **1.00x** |
+| lists | 100000 | **1.43** / 1,452 | 31.53 / 15,304 | 22.81 / 8,552 | **22.10x** | **0.06x** |
 
-In a separate comparison of the same 100,000-element, 40-round list program, median time fell from 102.45 ms to 33.63 ms (3.05× faster over nine interleaved runs). Peak RSS fell from 11,880 to 3,816 KiB. Finite ranges, `map` and `filter` build contiguous arrays, and `reverse` returns a view over an array. [Individual measurements and native platform results](docs/BENCHMARKS.md) · [List storage and append](docs/LANGUAGE.md#list-storage-and-append)
+- On native Windows x64 (i7-13700, LLVM clang 23.1.7 `-O2`), FastHs matches or beats C across all four core benchmarks (`fib 41` 0.95x, `loop 500M` 0.91x, `adt 500k` 1.00x, `lists 200k` **0.31x** = 3.26x faster than C), compiles single files in **201–239 ms** (~4x faster than before), emits **12.8–13.8 KB** PE binaries, and achieves **0 list allocations / 19.04x pure-compute speedup** on a 40M-element multi-stage `let` list pipeline. [Full cross-platform & historical benchmarks](docs/BENCHMARKS.md) · [List storage and append](docs/LANGUAGE.md#list-storage-and-append)
 
 ## Status & No-Allocation Guarantee
 
-- FastHs **compiles all its own modules** (`src/Main.hs` and `src/Fhs/*.hs`). Stage2 and stage3 emit byte-identical LLVM IR. The stage0 snapshot is preserved under Git tag `stage0-microhs`.
+- FastHs **compiles all its own modules** (`src/Main.hs` and `src/Fhs/*.hs`). Stage2 and stage3 emit byte-identical LLVM IR across Linux, macOS, and Windows. The stage0 snapshot is preserved under Git tag `stage0-microhs`.
 - FastHs allocates dynamic objects from a fixed-capacity region pool. The suite audits external symbols on ELF, Mach-O and PE and checks that integer programs omit floating-point runtime functions. [Runtime design](docs/DESIGN.md)
-- The **test suite** (`make test`) covers MirCheck, execution at `-O0` and `-O2`, compile-time diagnostics, runtime traps, no-allocation symbol checks, and the method definitions present in emitted LLVM IR.
+- **Correctness & verification suite** (185 cross-platform checks via `make test` / `.\bootstrap\build.ps1 -Test`): 13/13 `MirCheck` negative self-tests covering all rules R1–R10, `-O0` vs `-O2` bit-exact differential equivalence (including IEEE-754 non-associativity and strict divide-by-zero trap preservation under fusion), LLVM IR optimization regression guards, deterministic property-based verification (`props_verify.hs`), two-way Python `zlib`/`gzip` dynamic-Huffman interop, Windows ConPTY & POSIX PTY interactive tests, compile-time diagnostics, runtime traps, and zero-`malloc` binary audits.
 
 ## Known Limitations
 

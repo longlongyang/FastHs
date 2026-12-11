@@ -43,10 +43,11 @@ Stage responsibilities:
    - Tracks compile-time values `Val = VAtom Atom | VClo Clo` in direct style (zero nested recursive CPS closures) with `StrMap`-indexed memoization;
    - Lifts local lambdas and recursive lambda groups (`LamGroup`) to top-level first-order functions with captured variables flattened into ordinary parameters;
    - Syntactically flattens `FastPrelude.$` and special-cases `FastPrelude.withRegion` so region bodies evaluate with `inRegion = True`;
+   - Performs linear single-use `CLet` list-pipeline fusion (inside active regions while strictly preserving evaluation and trap order) across `map`, `filter`, `filterMap`, `mapFilter`, `reverse`, `concatMap`, `sum`, `product`, `length`, `foldl`, `foldr`, and integer ranges, and lowers primitive `Int`/`Char`/`Str` class methods directly;
    - Enforces closure-escape rejection, region allocation contexts, region-free return/Ref checks, and specialization bounds (5000 per head, 1,000,000 total, shape/type depth 30).
-7. **Storage-Annotated MIR (`Fhs.Mir`)**: explicitly annotates 4 storage classes (`SReg`, `SSlot`, `SParamVal`, `SParamRef`) and lowers scalar-parameter self-tail-recursive functions to `SLoop`/`SContinue`.
-8. **MIR Safety Verifier (`Fhs.MirCheck`)**: unconditionally enforces rules R1–R10 at both `-O0` and `-O2`, failing compilation on any violation (verified by built-in `--selftest-mircheck` 7/7 negative suite).
-9. **Streaming LLVM IR Emitter (`Fhs.LLVM`)**: streams instructions function-by-function directly to the output file descriptor (`hPutStrLn`) without concatenating the whole module in memory; deterministic counters and `StrMap` + insertion-order lists guarantee byte-identical bootstrap fixpoints.
+7. **Storage-Annotated MIR (`Fhs.Mir`)**: explicitly annotates 4 storage classes (`SReg`, `SSlot`, `SParamVal`, `SParamRef`) and lowers self-tail-recursive functions with scalar or small unboxed value-ADT (`<= 64` bytes) parameters to `SLoop`/`SContinue`.
+8. **MIR Safety Verifier (`Fhs.MirCheck`)**: unconditionally enforces rules R1–R10 at both `-O0` and `-O2`, failing compilation on any violation (verified by built-in `--selftest-mircheck` **13/13** negative suite covering all rules R1–R10, backed by `-O0`/`-O2` bit-exact differential equivalence tests, strict trap-preservation tests, LLVM IR optimization regression guards, and deterministic property checks).
+9. **Streaming LLVM IR Emitter (`Fhs.LLVM`)**: streams instructions function-by-function directly to the output file descriptor (`hPutStrLn`) without concatenating the whole module in memory; emits `fastcc` + `nounwind` on parameterized internal functions, `inlinehint` on tiny non-recursive leaf functions, by-value register return for unboxed ADTs `<= 16` bytes, inline `<= 8`-byte literal & pointer-equality fast paths for `strEq`, and deterministic counters + `StrMap`/insertion-order lists guaranteeing byte-identical bootstrap fixpoints across all platforms.
 
 ## 2. MIR Safety Rules (R1–R10)
 
@@ -71,7 +72,8 @@ Stage responsibilities:
 - **Data Layout & ABI**:
   - `Int` -> `i64`, `Float` -> `float`, `Double` -> `double`, `Bool` -> `i1`, `()`/`World` -> `i8`, `Str` -> `{ ptr, i64 }`, `MBox`/`MRef` -> `ptr`, unboxed ADTs -> `%Ln = type { i64, ... }` (leading constructor tag).
   - Across the C runtime boundary, `Str` is passed as separate `(ptr, i64)` arguments and returned via a caller-supplied `FastStr *out` pointer to avoid platform struct-ABI discrepancies.
-  - Unboxed aggregate arguments are borrowed read-only via `ptr`; unboxed aggregate returns write into a hidden first parameter `ptr %out`.
+  - Unboxed aggregate arguments `<= 128` bytes are passed by value (larger ones borrowed read-only via `ptr`); unboxed aggregate returns `<= 16` bytes return by value in registers, while larger ones write into a hidden first parameter `ptr noalias %out`.
+  - In the C runtime, `fast_alloc_inline` provides an inline bump-pointer fast path for string append/format/alloc, and `fast_rt_str_to_chars` uses an 8-byte ASCII widening fast path; `fhs` reuses precompiled `rt/fastrt.o` on Linux, macOS, and Windows to avoid recompiling the runtime on every build.
 - **Floating-point text conversion** uses the same decimal parser in the compiler and runtime. It compares decimal digits with exact binary midpoints using a fixed-size stack buffer. Formatting selects the shortest significand that rounds back to the input value. The native linker discards unused conversion and I/O routines.
 - **No-Allocation Safety Argument**:
   - POSIX hosts use file descriptors and `fork`/`execve`/`waitpid`. Windows uses binary file descriptors and `CreateProcessW`. It converts each OS argument or environment vector on first access and retains the UTF-8 snapshot for the process lifetime.

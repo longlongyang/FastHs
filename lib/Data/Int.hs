@@ -27,6 +27,10 @@ instance Eq Int8 where
 
 instance Ord Int8 where
   compare (Int8 a) (Int8 b) = compare a b
+  Int8 a <  Int8 b = a < b
+  Int8 a <= Int8 b = a <= b
+  Int8 a >  Int8 b = a > b
+  Int8 a >= Int8 b = a >= b
 
 instance Bounded Int8 where
   minBound = Int8 (-128)
@@ -92,6 +96,10 @@ instance Eq Int16 where
 
 instance Ord Int16 where
   compare (Int16 a) (Int16 b) = compare a b
+  Int16 a <  Int16 b = a < b
+  Int16 a <= Int16 b = a <= b
+  Int16 a >  Int16 b = a > b
+  Int16 a >= Int16 b = a >= b
 
 instance Bounded Int16 where
   minBound = Int16 (-32768)
@@ -157,6 +165,10 @@ instance Eq Int32 where
 
 instance Ord Int32 where
   compare (Int32 a) (Int32 b) = compare a b
+  Int32 a <  Int32 b = a < b
+  Int32 a <= Int32 b = a <= b
+  Int32 a >  Int32 b = a > b
+  Int32 a >= Int32 b = a >= b
 
 instance Bounded Int32 where
   minBound = Int32 (-2147483648)
@@ -222,6 +234,10 @@ instance Eq Int64 where
 
 instance Ord Int64 where
   compare (Int64 a) (Int64 b) = compare a b
+  Int64 a <  Int64 b = a < b
+  Int64 a <= Int64 b = a <= b
+  Int64 a >  Int64 b = a > b
+  Int64 a >= Int64 b = a >= b
 
 instance Bounded Int64 where
   minBound = Int64 minBound

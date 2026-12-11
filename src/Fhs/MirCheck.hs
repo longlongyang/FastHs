@@ -666,7 +666,7 @@ primSig p =
          Nothing      -> Nothing
 
 -- =========================================================================
--- Built-in Self-Test for --selftest-mircheck (7 negative cases)
+-- Built-in Self-Test for --selftest-mircheck (13 negative cases, Rules R1-R10)
 -- =========================================================================
 
 runOneSelfTest :: (Str, Either Str (), Str) -> IO ()
@@ -689,10 +689,17 @@ selfTestMirCheck = do
       pa = MVar "pa" (MData 0) SParamRef
       l0 = MVar "l0" (MBox 0) SReg
       l1 = MVar "l1" (MBox 0) SReg
+      r0 = MVar "r0" (MRef (MBox 0)) SReg
 
+      progR1 = MProg [listLayout]
+                 [MFun "bad_r1" [] MInt False
+                   [ SSet a0 (RCon 0 0 [])
+                   , SReturn (OInt 0)
+                   ]] "bad_r1" []
       progR2 = MProg [] [MFun "bad_r2" [p0] MInt False [SSet p0 (RAtom (OInt 1)), SReturn (OVar p0)]] "bad_r2" []
       progR3 = MProg [] [MFun "bad_r3" [] MInt False [SReturn (OVar u0)]] "bad_r3" []
       progR4 = MProg [] [MFun "bad_r4" [] MInt False [SSet x0 (RAtom (OInt 1))]] "bad_r4" []
+      progR4b = MProg [] [MFun "bad_r4b" [] MInt False [SReturn (OInt 0), SSet x0 (RAtom (OInt 1))]] "bad_r4b" []
       idAgg  = MFun "idAgg" [pa] (MData 0) False [SReturn (OVar pa)]
       badR5  = MFun "bad_r5" [] (MData 0) False
                  [ SSet a0 (RCon 0 0 [OInt 1, OInt 2])
@@ -705,6 +712,16 @@ selfTestMirCheck = do
                    [ SSet a0 (RCon 0 0 [OInt 1, OInt 2])
                    , SReturn (OVar a0)
                    ]] "bad_r6" []
+      progR7a = MProg [] [MFun "bad_r7a" [] MInt False [SContinue]] "bad_r7a" []
+      progR7b = MProg []
+                  [MFun "bad_r7b" [] MInt False
+                    [ SRegion (OInt 1024) x0 [SReturn (OInt 1)]
+                    , SReturn (OVar x0)
+                    ]] "bad_r7b" []
+      progR7c = MProg []
+                  [MFun "bad_r7c" [p0] MInt False
+                    [ SSwitch (OVar p0) [(0, [SReturn (OInt 1)]), (0, [SReturn (OInt 2)])] [SReturn (OInt 3)]
+                    ]] "bad_r7c" []
       progR8 = MProg [listLayout]
                  [MFun "bad_r8" [] (MBox 0) False
                    [ SSet l0 (RConstCell 0 0)
@@ -719,15 +736,27 @@ selfTestMirCheck = do
                        ]
                    , SReturn (OVar l1)
                    ]] "bad_r9" []
+      progR10 = MProg [listLayout]
+                  [MFun "bad_r10" [] MInt True
+                    [ SSet l0 (RConstCell 0 0)
+                    , SSet r0 (RPrim "fast.newRef" [OVar l0, OUnit])
+                    , SReturn (OInt 0)
+                    ]] "bad_r10" []
 
       tests =
-        [ ("R2 write-to-param",     checkMirProgram 65536 progR2, "cannot write to parameter")
-        , ("R3 uninitialized-read", checkMirProgram 65536 progR3, "uninitialized")
-        , ("R4 missing-return",     checkMirProgram 65536 progR4, "missing return")
-        , ("R5 aggregate-aliasing", checkMirProgram 65536 progR5, "aliases")
-        , ("R6 frame-limit",        checkMirProgram 8     progR6, "exceeds the stack frame limit")
-        , ("R8 alloc-outside",      checkMirProgram 65536 progR8, "allocation outside of any region")
-        , ("R9 region-escape",      checkMirProgram 65536 progR9, "escapes region")
+        [ ("R1 boxed-as-MData",       checkMirProgram 65536 progR1,  "MData references boxed layout")
+        , ("R2 write-to-param",       checkMirProgram 65536 progR2,  "cannot write to parameter")
+        , ("R3 uninitialized-read",   checkMirProgram 65536 progR3,  "uninitialized")
+        , ("R4 missing-return",       checkMirProgram 65536 progR4,  "missing return")
+        , ("R4b unreachable-stmt",    checkMirProgram 65536 progR4b, "unreachable statement after terminator")
+        , ("R5 aggregate-aliasing",   checkMirProgram 65536 progR5,  "aliases")
+        , ("R6 frame-limit",          checkMirProgram 8     progR6,  "exceeds the stack frame limit")
+        , ("R7a continue-no-loop",    checkMirProgram 65536 progR7a, "continue outside loop")
+        , ("R7b return-in-region",    checkMirProgram 65536 progR7b, "return is not allowed inside SRegion")
+        , ("R7c dup-switch-tags",     checkMirProgram 65536 progR7c, "SSwitch has duplicate or negative tags")
+        , ("R8 alloc-outside",        checkMirProgram 65536 progR8,  "allocation outside of any region")
+        , ("R9 region-escape",        checkMirProgram 65536 progR9,  "escapes region")
+        , ("R10 ref-region-boxed",    checkMirProgram 65536 progR10, "Ref contents must be region-free")
         ]
   mapM_ runOneSelfTest tests
-  putStrLn "mircheck selftest: 7/7 rejected as expected"
+  putStrLn "mircheck selftest: 13/13 rejected as expected"

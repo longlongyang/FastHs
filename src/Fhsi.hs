@@ -542,6 +542,12 @@ helpText = strJoin "\n"
   , "  :! <cmd>                Run an external shell command"
   , "  :help, :h, :?           Show this help message"
   , "  :quit, :q               Exit fhsi"
+  , ""
+  , "Line editing (native TTY on Linux, macOS, and Windows):"
+  , "  Tab                     Complete commands, modules, file paths, and bindings"
+  , "  Up / Down, Ctrl+P / N   Navigate persistent command history"
+  , "  Ctrl+R                  Incremental reverse history search"
+  , "  Left / Right, Ctrl+←/→  Move by character or word (Home/End, Ctrl+A/E/U/K/W/L)"
   ]
 
 readMultiLine :: Bool -> [Str] -> IO (Maybe Str)
@@ -600,6 +606,12 @@ handleSet st arg = do
     putStrLn (strAppend "unknown :set option: " arg)
     return st
 
+normWinPath :: Int -> Str -> Str
+normWinPath host p =
+  if host == 2 && strIndexOf '\\' p >= 0
+  then strFromChars (map (\c -> if c == '\\' then '/' else c) (strToChars p))
+  else p
+
 handleLoad :: ReplState -> [Str] -> IO ReplState
 handleLoad st [] = do
   let st1 = setLoads [] st
@@ -607,7 +619,8 @@ handleLoad st [] = do
   return st1
 handleLoad st files = do
   let resolveOne [] acc = return (reverse acc)
-      resolveOne (f:fs) acc = do
+      resolveOne (f0:fs) acc = do
+        let f = normWinPath (rsHost st) f0
         mn <- extractModuleName f
         resolveOne fs ((f, mn) : acc)
   pairs <- resolveOne files []
@@ -838,10 +851,11 @@ parseCli (a : rest) (CliOpts incs opt wAll q evals files) =
 discoverPaths :: Int -> IO (Str, Maybe Str)
 discoverPaths host = do
   let fhsName = if host == 2 then "fhs.exe" else "fhs"
+      norm = normWinPath host
   mFhsEnv <- getEnv "FHS"
   mDirEnv <- getEnv "FASTHS_DIR"
   arg0 <- getArg0
-  let binDir = takeDir arg0
+  let binDir = takeDir (norm arg0)
       siblingFhs = pathJoin binDir fhsName
       parentDir = takeDir binDir
   hasSib <- fileExists siblingFhs
@@ -849,12 +863,12 @@ discoverPaths host = do
   hasCwdLib <- fileExists "lib/FastPrelude.hs"
   let resolvedDir =
         case mDirEnv of
-          Just d  -> Just d
+          Just d  -> Just (norm d)
           Nothing -> if hasParentLib then Just parentDir
                      else if hasCwdLib then Just "."
                      else Nothing
   fhsBin <- case mFhsEnv of
-              Just p -> return p
+              Just p -> return (norm p)
               Nothing ->
                 if hasSib then return siblingFhs
                 else case resolvedDir of
@@ -869,7 +883,7 @@ discoverTmpDir :: Int -> IO Str
 discoverTmpDir host = do
   mTmp <- if host == 2 then getEnv "TEMP" else getEnv "TMPDIR"
   case mTmp of
-    Just d | not (strNull d) -> return d
+    Just d | not (strNull d) -> return (normWinPath host d)
     _ -> return (if host == 2 then "." else "/tmp")
 
 main :: IO ()

@@ -335,6 +335,19 @@ void *fast_rt_alloc(int64_t size) {
     return ptr;
 }
 
+static inline __attribute__((always_inline)) void *fast_alloc_inline(int64_t size) {
+    if (__builtin_expect(size >= 0, 1)) {
+        size_t req = (size == 0) ? 8u : (((size_t)size + 7u) & ~(size_t)7u);
+        unsigned char *p = fast_rt_cur_ptr;
+        unsigned char *end = fast_rt_cur_end;
+        if (__builtin_expect((size_t)(end - p) >= req, 1)) {
+            fast_rt_cur_ptr = p + req;
+            return (void *)p;
+        }
+    }
+    return fast_rt_alloc(size);
+}
+
 #include "list.inc"
 
 /* Buffered output */
@@ -658,7 +671,7 @@ int64_t fast_rt_str_cmp(const char *p1, int64_t l1, const char *p2, int64_t l2) 
 void fast_rt_str_append(FastStr *out, const char *p1, int64_t l1, const char *p2, int64_t l2) {
     if (l1 < 0 || l2 < 0) fast_rt_panic("strAppend: invalid length");
     int64_t tot = l1 + l2;
-    char *buf = (char *)fast_rt_alloc(tot);
+    char *buf = (char *)fast_alloc_inline(tot);
     if (l1 > 0) copy_bytes(buf, p1, (size_t)l1);
     if (l2 > 0) copy_bytes(buf + l1, p2, (size_t)l2);
     out->ptr = buf;
@@ -668,7 +681,7 @@ void fast_rt_str_append(FastStr *out, const char *p1, int64_t l1, const char *p2
 void fast_rt_show_int(FastStr *out, int64_t x) {
     char tmp[32];
     size_t len = format_int(x, tmp);
-    char *buf = (char *)fast_rt_alloc((int64_t)len);
+    char *buf = (char *)fast_alloc_inline((int64_t)len);
     copy_bytes(buf, tmp, len);
     out->ptr = buf;
     out->len = (int64_t)len;
@@ -676,7 +689,7 @@ void fast_rt_show_int(FastStr *out, int64_t x) {
 
 void fast_rt_str_alloc(FastStr *out, int64_t len) {
     if (len < 0) fast_rt_panic("strAlloc: negative length");
-    char *buf = (char *)fast_rt_alloc(len);
+    char *buf = (char *)fast_alloc_inline(len);
     out->ptr = buf;
     out->len = len;
 }

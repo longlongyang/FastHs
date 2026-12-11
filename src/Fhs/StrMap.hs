@@ -46,10 +46,10 @@ smInsert k v (SBin _ kx vx l r) =
       lx = strLen kx
   in if lk < lx then smBalance kx vx (smInsert k v l) r
      else if lk > lx then smBalance kx vx l (smInsert k v r)
-     else case strCmp k kx of
-            LT -> smBalance kx vx (smInsert k v l) r
-            GT -> smBalance kx vx l (smInsert k v r)
-            EQ -> smMkBin k v l r
+     else let c = primStrCmp k kx
+          in if c < 0 then smBalance kx vx (smInsert k v l) r
+             else if c > 0 then smBalance kx vx l (smInsert k v r)
+             else smMkBin k v l r
 
 smLookup :: Str -> StrMap v -> Maybe v
 smLookup _ STip = Nothing
@@ -58,10 +58,10 @@ smLookup k (SBin _ kx vx l r) =
       lx = strLen kx
   in if lk < lx then smLookup k l
      else if lk > lx then smLookup k r
-     else case strCmp k kx of
-            LT -> smLookup k l
-            GT -> smLookup k r
-            EQ -> Just vx
+     else let c = primStrCmp k kx
+          in if c < 0 then smLookup k l
+             else if c > 0 then smLookup k r
+             else Just vx
 
 smMember :: Str -> StrMap v -> Bool
 smMember k m =

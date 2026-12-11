@@ -58,6 +58,10 @@ instance Eq Word8 where
 
 instance Ord Word8 where
   compare (Word8 a) (Word8 b) = compare a b
+  Word8 a <  Word8 b = a < b
+  Word8 a <= Word8 b = a <= b
+  Word8 a >  Word8 b = a > b
+  Word8 a >= Word8 b = a >= b
 
 instance Bounded Word8 where
   minBound = Word8 0
@@ -123,6 +127,10 @@ instance Eq Word16 where
 
 instance Ord Word16 where
   compare (Word16 a) (Word16 b) = compare a b
+  Word16 a <  Word16 b = a < b
+  Word16 a <= Word16 b = a <= b
+  Word16 a >  Word16 b = a > b
+  Word16 a >= Word16 b = a >= b
 
 instance Bounded Word16 where
   minBound = Word16 0
@@ -188,6 +196,10 @@ instance Eq Word32 where
 
 instance Ord Word32 where
   compare (Word32 a) (Word32 b) = compare a b
+  Word32 a <  Word32 b = a < b
+  Word32 a <= Word32 b = a <= b
+  Word32 a >  Word32 b = a > b
+  Word32 a >= Word32 b = a >= b
 
 instance Bounded Word32 where
   minBound = Word32 0

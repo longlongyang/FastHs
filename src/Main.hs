@@ -134,6 +134,46 @@ linkFlags host pool =
           Just sz -> if host == 0 && sz >= 2147483648 then ["-mcmodel=medium", "-no-pie"] else []
           Nothing -> [])
 
+hostCppDefs :: Int -> [(Str, Str)]
+hostCppDefs host =
+  if host == 2 then [("mingw32_HOST_OS", "1"), ("_WIN32", "1")]
+  else if host == 1 then [("darwin_HOST_OS", "1"), ("__APPLE__", "1")]
+  else [("linux_HOST_OS", "1"), ("__linux__", "1")]
+
+mprogHasFfiSym :: Str -> MProg -> Bool
+mprogHasFfiSym target (MProg _ funs _ _) =
+  let prefix = strConcat ["ffi.call:", target, ":"]
+      inStmts [] = False
+      inStmts (s:ss) = inStmt s || inStmts ss
+      inStmt s =
+        case s of
+          SSet _ (RPrim p _) -> strStartsWith prefix p
+          SIf _ t e          -> inStmts t || inStmts e
+          SSwitch _ as d     -> any (\(_, bs) -> inStmts bs) as || inStmts d
+          SLoop bs           -> inStmts bs
+          SRegion _ _ bs     -> inStmts bs
+          _                  -> False
+  in any (\fn -> inStmts (mfBody fn)) funs
+
+winAutoLibs :: MProg -> [Str]
+winAutoLibs mprog =
+  let needWs2 = mprogHasFfiSym "WSAStartup" mprog || mprogHasFfiSym "closesocket" mprog
+      needBcr = mprogHasFfiSym "BCryptGenRandom" mprog
+  in (if needWs2 then ["-lws2_32"] else []) ++ (if needBcr then ["-lbcrypt"] else [])
+
+discoverFastHsDir :: Bool -> IO Str
+discoverFastHsDir windows = do
+  mDir <- getEnv "FASTHS_DIR"
+  case mDir of
+    Just d | not (strNull d) -> return (hostPath windows d)
+    _ -> do
+      arg0 <- IO (\w -> if primArgCount w > 0 then primArgAt 0 w else "")
+      let p0 = hostPath windows arg0
+          parent = takeDir (takeDir p0)
+      hasParent <- if strNull p0 || strEq parent "." then return False
+                   else fileExists (pathJoin parent "lib/FastPrelude.hs")
+      if hasParent then return parent else return "."
+
 linkAndEmit :: Int -> Bool -> Str -> Str -> Int -> Bool -> Maybe Int -> [Str] -> Maybe Str -> MProg -> IO Str
 linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
   let outArg = case out of { Just p -> path p; Nothing -> if windows then "a.exe" else "a.out" }
@@ -144,20 +184,32 @@ linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
     cc <- getEnv "CLANG"
     let rtSrc = pathJoin rtDir "fastrt.c"
         rtObj = pathJoin rtDir "fastrt.o"
-        clang = case cc of { Just c -> c; Nothing -> "clang" }
+        winDefaultClang = "C:/Program Files/LLVM/bin/clang.exe"
+        clang0 = case cc of { Just c -> c; Nothing -> "clang" }
     useObj <- case mPool of
-                Nothing | host /= 2 -> fileExists rtObj
-                _                   -> return False
+                Nothing -> fileExists rtObj
+                _       -> return False
     let rtPath = if useObj then rtObj else rtSrc
         poolArgs =
           case mPool of
             Just sz -> [strConcat ["-DFAST_POOL_SIZE=", showInt sz, "ULL"]]
             Nothing -> []
-        clangArgs =
-          [clang, strAppend "-O" (showInt lvl), "-Wno-override-module", "-fno-stack-protector", "-fno-builtin",
+        autoLibs = if windows then winAutoLibs mprog else []
+        mkClangArgs ccBin =
+          [ccBin, strAppend "-O" (showInt lvl), "-Wno-override-module", "-fno-stack-protector", "-fno-builtin",
            "-ffunction-sections", "-fdata-sections"]
-          ++ linkFlags host mPool ++ poolArgs ++ [llPath, rtPath] ++ extras ++ ["-o", binPath]
-    rc <- system clangArgs
+          ++ linkFlags host mPool ++ poolArgs ++ [llPath, rtPath] ++ extras ++ autoLibs ++ ["-o", binPath]
+        clangArgs0 = mkClangArgs clang0
+    rc0 <- system clangArgs0
+    (rc, clangArgs) <-
+      if rc0 == 127 && windows && (case cc of { Nothing -> True; _ -> False }) then do
+        hasWinClang <- fileExists winDefaultClang
+        if hasWinClang then do
+          let ca1 = mkClangArgs winDefaultClang
+          rc1 <- system ca1
+          return (rc1, ca1)
+        else return (rc0, clangArgs0)
+      else return (rc0, clangArgs0)
     if rc /= 0 then
       die (strConcat ["clang failed with exit code ", showInt rc, ": ", strJoin " " clangArgs])
     else return binPath
@@ -169,7 +221,7 @@ compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore d
   let windows = host == 2
       path = hostPath windows
       target = path input
-      cppDefs = initCppDefs defs
+      cppDefs = initCppDefs (hostCppDefs host ++ defs)
   if dTok || dAst then do
     rawSrc0 <- readFile target
     let rawSrc = if strEndsWith ".lhs" target then unlitSource target rawSrc0 else rawSrc0
@@ -178,9 +230,8 @@ compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore d
     if dTok then mapM_ (\t -> putStrLn (showToken t)) toks else return ()
     if dAst then putStrLn (showModuleSummary (parseModule toks)) else return ()
   else do
-    mDir <- getEnv "FASTHS_DIR"
-    let fastHsDir = case mDir of { Just d -> path d; Nothing -> "." }
-        libPrefix = strAppend (pathJoin fastHsDir "lib") "/"
+    fastHsDir <- discoverFastHsDir windows
+    let libPrefix = strAppend (pathJoin fastHsDir "lib") "/"
         rtDir = pathJoin fastHsDir "rt"
     case rMode of
       ReplNone -> do

@@ -803,8 +803,8 @@ instance Bounded Int where
   maxBound = 9223372036854775807
 
 instance Enum Int where
-  fromEnum x = x
-  toEnum x = x
+  fromEnum = _primitive "fast.intIdentity"
+  toEnum = _primitive "fast.intIdentity"
 
 instance Num Int where
   (+) = _primitive "+"
@@ -819,8 +819,8 @@ instance Real Int where
   toRational x = Ratio (fromInt x) (Integer False (singleLimb 1))
 
 instance Integral Int where
-  quot = primQuotInt
-  rem = primRemInt
+  quot = _primitive "quot"
+  rem = _primitive "rem"
   toInteger = fromInt
 
 instance Show Int where
@@ -837,10 +837,15 @@ chr :: Int -> Char
 chr n = if n < 0 || n > 1114111 then panic "chr: out of range" else primChr n
 
 instance Eq Char where
-  a == b = ord a == ord b
+  (==) = _primitive "=="
+  (/=) = _primitive "/="
 
 instance Ord Char where
-  compare a b = compare (ord a) (ord b)
+  (<)  = _primitive "<"
+  (<=) = _primitive "<="
+  (>)  = _primitive ">"
+  (>=) = _primitive ">="
+  compare a b = if a < b then LT else if a > b then GT else EQ
 
 instance Enum Char where
   fromEnum = ord
@@ -1772,6 +1777,10 @@ instance Eq Str where
 
 instance Ord Str where
   compare = strCmp
+  a <  b = primStrCmp a b < 0
+  a <= b = primStrCmp a b <= 0
+  a >  b = primStrCmp a b > 0
+  a >= b = primStrCmp a b >= 0
 
 instance Show Str where
   showsPrec _ s rest =
@@ -2386,6 +2395,67 @@ filterMap p f xs =
                      else go (i + 1) j b
        in go 0 0 buf
      else foldl (\acc x -> if p x then snoc acc (f x) else acc) [] xs
+
+mapFilter :: (a -> b) -> (b -> Bool) -> [a] -> [b]
+mapFilter f p xs =
+  let n = abs (primListSpan xs)
+  in if n /= 0 then
+       let buf = primListAlloc n
+           go i j b =
+             if i == n then primListSlice b 0 j
+             else let y = f (primPackedAt xs i)
+                  in if p y then go (i + 1) (j + 1) (primListPoke b j y)
+                     else go (i + 1) j b
+       in go 0 0 buf
+     else foldl (\acc x -> let y = f x in if p y then snoc acc y else acc) [] xs
+
+mapRangeInt :: (Int -> b) -> Int -> Int -> [b]
+mapRangeInt f lo hi =
+  if hi < lo then []
+  else
+    let n = hi - lo + 1
+        buf = primListAlloc n
+        go i b = if i >= n then b else go (i + 1) (primListPoke b i (f (lo + i)))
+    in go 0 buf
+
+filterRangeInt :: (Int -> Bool) -> Int -> Int -> [Int]
+filterRangeInt p lo hi =
+  if hi < lo then []
+  else
+    let n = hi - lo + 1
+        buf = primListAlloc n
+        go i j b =
+          if i >= n then primListSlice b 0 j
+          else let x = lo + i
+               in if p x then go (i + 1) (j + 1) (primListPoke b j x)
+                  else go (i + 1) j b
+    in go 0 0 buf
+
+filterMapRangeInt :: (Int -> Bool) -> (Int -> b) -> Int -> Int -> [b]
+filterMapRangeInt p f lo hi =
+  if hi < lo then []
+  else
+    let n = hi - lo + 1
+        buf = primListAlloc n
+        go i j b =
+          if i >= n then primListSlice b 0 j
+          else let x = lo + i
+               in if p x then go (i + 1) (j + 1) (primListPoke b j (f x))
+                  else go (i + 1) j b
+    in go 0 0 buf
+
+mapFilterRangeInt :: (Int -> b) -> (b -> Bool) -> Int -> Int -> [b]
+mapFilterRangeInt f p lo hi =
+  if hi < lo then []
+  else
+    let n = hi - lo + 1
+        buf = primListAlloc n
+        go i j b =
+          if i >= n then primListSlice b 0 j
+          else let y = f (lo + i)
+               in if p y then go (i + 1) (j + 1) (primListPoke b j y)
+                  else go (i + 1) j b
+    in go 0 0 buf
 
 listFoldl :: (b -> a -> b) -> b -> [a] -> b
 listFoldl f z xs =

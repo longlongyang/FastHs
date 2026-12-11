@@ -2,9 +2,42 @@
 
 > **Note:** The Chinese version is authoritative; if the versions differ, the Chinese version prevails.
 
-# FastHs benchmarks
+# FastHs Benchmarks
 
-## Linux rerun
+## December 11, 2026 Optimization Release (Core i7-13700, Linux + Windows)
+
+This release adds linear single-use `CLet` list-pipeline fusion (`map`/`filter`/`filterMap`/`mapFilter`/`reverse`/`concatMap`/`sum`/`product`/`length`/`foldl`/`foldr`/ranges with zero intermediate allocations), small value-ADT (`<= 64` B) `SLoop` tail recursion, `fastcc` + `nounwind` + leaf `inlinehint`, by-value register return for unboxed ADTs `<= 16` B, direct primitive `Int`/`Char`/`Str`/`Word`/`Int8..64` class methods, inline `<= 8` B `strEq` + pointer-equality fast path, `fast_alloc_inline` + 8-byte ASCII widening, and Windows `rt/fastrt.o` reuse.
+
+### Linux x86-64 Heavy Workloads (WSL2 Ubuntu 24.04, i7-13700, clang 18.1.3, GHC 9.4.7, fastest of 5 / max peak RSS)
+
+| Benchmark | Input | FastHs `-O2` (ms / KiB) | FastHs `-O0` (ms / KiB) | GHC `-O2` (ms / KiB) | C `-O2` (ms / KiB) | GHC / FastHs | FastHs / C |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| fib | 38 | **61.83** / 1,444 | 170.53 / 1,444 | 161.40 / 6,116 | 75.05 / 1,508 | **2.61x** | **0.82x** |
+| loop | 100000000 | **53.72** / 1,448 | 202.73 / 1,468 | 211.33 / 6,280 | 59.56 / 1,512 | **3.93x** | **0.90x** |
+| adt | 500000 | **50.12** / 1,448 | 257.48 / 1,452 | 151.50 / 10,344 | 49.90 / 1,512 | **3.02x** | **1.00x** |
+| lists | 100000 | **1.43** / 1,452 | 8.85 / 1,452 | 31.53 / 15,304 | 22.81 / 8,552 | **22.10x** | **0.06x** |
+
+- Linux single-file compilation (`adt.hs`): FastHs `-O2` **91.6 ms** vs GHC `-O2` 347.8 ms (**3.80x faster**) vs GHC `-O0` 306.4 ms (**3.34x faster**); self-compiling `src/Main.hs` (`-O1 -S`) takes **1288.6 ms**.
+- On `lists 100k`, zero-allocation fusion makes FastHs `-O2` (`1.43 ms / 1,452 KiB`) **22.10x faster than GHC `-O2`** at **1/10.5th peak RSS** and **16.0x faster than C**; even FastHs `-O0` (`8.85 ms`) is **3.56x faster than GHC `-O2`**.
+
+### Native Windows x64 Heavy Workloads & Compile Time (i7-13700, LLVM clang 23.1.7 `-O2`, 7 interleaved runs)
+
+| Benchmark | Input | FastHs `-O2` min / med (ms) | C `-O2` min / med (ms) | FastHs / C | C / FastHs |
+|---|---:|---:|---:|---:|---:|
+| fib | 38 | **92.30** / 95.41 | 95.76 / 98.58 | **0.96x** | 1.04x |
+| fib | 41 | **318.23** / 319.72 | 334.89 / 336.21 | **0.95x** | 1.05x |
+| loop | 100000000 | **73.56** / 75.59 | 80.02 / 83.40 | **0.92x** | 1.09x |
+| loop | 500000000 | **283.30** / 285.58 | 312.36 / 317.25 | **0.91x** | 1.10x |
+| adt | 500000 | **71.96** / 72.75 | 71.71 / 72.18 | **1.00x** | 1.00x |
+| adt | 2000000 | 253.09 / 254.05 | 247.30 / 248.22 | 1.02x | 0.98x |
+| lists | 100000 | **19.67** / 20.63 | 43.68 / 45.42 | **0.45x** | **2.22x** |
+| lists | 200000 | **20.54** / 21.22 | 67.04 / 70.65 | **0.31x** | **3.26x** |
+| lists | 1000000 | **25.18** / 29.19 | — (exceeds C arena) | — | — |
+
+- **Windows compile time & binary size**: reusing precompiled `rt/fastrt.o` cuts single-file `-O2` build time from `867–892 ms` to **201.4–239.0 ms** (**~4.2x faster**, on par with C `clang -O2` at `181–268 ms`), emitting **12,800–13,824 B** PE executables.
+- **Multi-stage `let` list pipeline before/after (40 rounds × 1M elements with `map`/`filter`/`xorI`/`sum`)**: baseline `fhs0` took `237.15 ms` wall (`217.6 ms` compute after ~19.5 ms Win32 startup, needing 1.5 GiB region); optimized `fhs` emits **0 list allocations**, dropping to **30.93 ms** wall (**7.67x faster**) and **11.4 ms** compute (**19.04x faster**).
+
+## Historical Linux Rerun (November 29, 2026, Core i7-9750H)
 
 The November 29, 2026 measurements used an Intel Core i7-9750H running WSL2 Linux x86-64, Ubuntu clang 18.1.3 and GHC 9.12.4.20261102.
 

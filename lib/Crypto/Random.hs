@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 module Crypto.Random
   ( StdGen
   , mkStdGen
@@ -11,16 +12,21 @@ module Crypto.Random
 
 import FastPrelude
 import Data.Word
-import Foreign.Ptr (Ptr, ptrToAddr, addrToPtr)
-import Foreign.C.Types (CChar, CInt, CSize, CLong)
+import Foreign.Ptr (Ptr, ptrToAddr, addrToPtr, nullPtr)
+import Foreign.C.Types (CChar, CInt, CSize, CLong, CUInt)
 import Foreign.C.String (withCString)
 import Foreign.Marshal.Alloc (allocaBytes)
 
+#ifdef mingw32_HOST_OS
+-- Windows CNG CSPRNG (auto-linked with -lbcrypt by fhs)
+foreign import ccall "BCryptGenRandom" cBCryptGenRandom :: Ptr CChar -> Ptr CChar -> CUInt -> CUInt -> IO CInt
+#else
 foreign import ccall "open"  cOpenUrand  :: Ptr CChar -> CInt -> IO CInt
 foreign import ccall "read"  cReadUrand  :: CInt -> Ptr CChar -> CSize -> IO CLong
 foreign import ccall "close" cCloseUrand :: CInt -> IO CInt
+#endif
 
--- Fast SplitMix64 deterministic PRNG + OS CSPRNG (/dev/urandom).
+-- Fast SplitMix64 deterministic PRNG + OS CSPRNG (/dev/urandom on POSIX, BCryptGenRandom on Windows).
 
 newtype StdGen = StdGen Int deriving (Eq, Show)
 
@@ -67,31 +73,48 @@ randomBytes n0 g0
           (acc1, remK) = takeB k 8 v acc
       in go remK g1 acc1
 
--- Read cryptographically secure raw binary bytes from OS CSPRNG (/dev/urandom).
+-- Read cryptographically secure raw binary bytes from OS CSPRNG.
 getRandomBytes :: Int -> IO [Word8]
 getRandomBytes n
   | n <= 0 = return []
-  | otherwise = do
-      fd <- withCString "/dev/urandom" (\p -> cOpenUrand p 0)
-      if fd < 0 then panic "Crypto.Random.getRandomBytes: failed to open /dev/urandom"
-      else allocaBytes n $ \buf -> do
-        let base = ptrToAddr buf
-            fillLoop off =
-              if off >= n then return ()
-              else do
-                r <- cReadUrand fd (addrToPtr (base + off)) (fromIntegral (n - off))
-                let got = fromIntegral r :: Int
-                if got <= 0 then panic "Crypto.Random.getRandomBytes: short read from /dev/urandom"
-                else fillLoop (off + got)
-        fillLoop 0
-        _ <- cCloseUrand fd
-        let arr0 = primListAlloc n
-            extract i arr =
-              if i >= n then return arr
-              else do
-                b <- IO (\w -> primPeekU8 (base + i) w)
-                extract (i + 1) (primListPoke arr i (fromIntegral b))
-        extract 0 arr0
+  | otherwise =
+#ifdef mingw32_HOST_OS
+      allocaBytes n $ \buf -> do
+        -- BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002
+        st <- cBCryptGenRandom nullPtr buf (fromIntegral n) 2
+        if st /= 0 then panic "Crypto.Random.getRandomBytes: BCryptGenRandom failed"
+        else do
+          let base = ptrToAddr buf
+              arr0 = primListAlloc n
+              extract i arr =
+                if i >= n then return arr
+                else do
+                  b <- IO (\w -> primPeekU8 (base + i) w)
+                  extract (i + 1) (primListPoke arr i (fromIntegral b))
+          extract 0 arr0
+#else
+      do
+        fd <- withCString "/dev/urandom" (\p -> cOpenUrand p 0)
+        if fd < 0 then panic "Crypto.Random.getRandomBytes: failed to open /dev/urandom"
+        else allocaBytes n $ \buf -> do
+          let base = ptrToAddr buf
+              fillLoop off =
+                if off >= n then return ()
+                else do
+                  r <- cReadUrand fd (addrToPtr (base + off)) (fromIntegral (n - off))
+                  let got = fromIntegral r :: Int
+                  if got <= 0 then panic "Crypto.Random.getRandomBytes: short read from /dev/urandom"
+                  else fillLoop (off + got)
+          fillLoop 0
+          _ <- cCloseUrand fd
+          let arr0 = primListAlloc n
+              extract i arr =
+                if i >= n then return arr
+                else do
+                  b <- IO (\w -> primPeekU8 (base + i) w)
+                  extract (i + 1) (primListPoke arr i (fromIntegral b))
+          extract 0 arr0
+#endif
 
 getRandomWord64 :: IO Word64
 getRandomWord64 = do

@@ -399,7 +399,25 @@ void fast_rt_str_to_chars(FastList *out, const char *p, int64_t len) {
     int64_t *dst = (int64_t *)data;
     const unsigned char *up = (const unsigned char *)p;
     int64_t cnt = 0;
-    for (int64_t i = 0; i < len; ) {
+    int64_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w = ((const FastU64U *)(up + i))->v;
+        if (__builtin_expect((w & 0x8080808080808080ULL) == 0, 1)) {
+            dst[cnt]     = (int64_t)up[i];
+            dst[cnt + 1] = (int64_t)up[i + 1];
+            dst[cnt + 2] = (int64_t)up[i + 2];
+            dst[cnt + 3] = (int64_t)up[i + 3];
+            dst[cnt + 4] = (int64_t)up[i + 4];
+            dst[cnt + 5] = (int64_t)up[i + 5];
+            dst[cnt + 6] = (int64_t)up[i + 6];
+            dst[cnt + 7] = (int64_t)up[i + 7];
+            cnt += 8;
+            i += 8;
+        } else {
+            break;
+        }
+    }
+    while (i < len) {
         unsigned char b = up[i];
         if (__builtin_expect(b < 0x80u, 1)) {
             dst[cnt++] = (int64_t)b;
@@ -445,7 +463,7 @@ void fast_rt_str_from_chars(FastStr *out, const FastList *input) {
             else bytes++;
         }
     }
-    char *buf = (char *)fast_rt_alloc(bytes);
+    char *buf = (char *)fast_alloc_inline(bytes);
     int64_t idx = 0;
     if (__builtin_expect(!non_ascii, 1)) {
         while (xs.data && xs.span == 0) {

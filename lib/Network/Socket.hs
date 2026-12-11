@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP #-}
 module Network.Socket
   ( Socket
   , socketFd
@@ -15,28 +16,55 @@ module Network.Socket
 import FastPrelude
 import Data.Word
 import Foreign.Ptr (Ptr, ptrToAddr, addrToPtr, nullPtr)
-import Foreign.C.Types (CChar, CInt, CSize, CLong, CUInt)
+import Foreign.C.Types (CChar, CInt, CSize, CLong, CUInt, CUShort)
 import Foreign.C.String (withCString)
 import Foreign.Marshal.Alloc (allocaBytes)
 
--- Native TCP IPv4 sockets via Haskell 2010 C FFI to POSIX libc (zero malloc,
--- zero changes to rt/fastrt.c, works out-of-the-box on Linux & macOS).
+-- Native TCP IPv4 sockets via Haskell 2010 C FFI (zero malloc, zero changes to rt/fastrt.c):
+--   - Linux / macOS: POSIX libc sockets
+--   - Windows: native WinSock2 (auto-linked with -lws2_32 by fhs, zero MSYS2)
 
 primHostPlatform :: World -> Int
 primHostPlatform = _primitive "fast.hostPlatform"
 
-foreign import ccall "socket"       cSocket      :: CInt -> CInt -> CInt -> IO CInt
-foreign import ccall "connect"      cConnect     :: CInt -> Ptr CChar -> CUInt -> IO CInt
-foreign import ccall "bind"         cBind        :: CInt -> Ptr CChar -> CUInt -> IO CInt
-foreign import ccall "listen"       cListen      :: CInt -> CInt -> IO CInt
-foreign import ccall "accept"       cAccept      :: CInt -> Ptr CChar -> Ptr CUInt -> IO CInt
-foreign import ccall "send"         cSend        :: CInt -> Ptr CChar -> CSize -> CInt -> IO CLong
-foreign import ccall "recv"         cRecv        :: CInt -> Ptr CChar -> CSize -> CInt -> IO CLong
-foreign import ccall "setsockopt"   cSetSockOpt  :: CInt -> CInt -> CInt -> Ptr CChar -> CUInt -> IO CInt
-foreign import ccall "shutdown"     cShutdown    :: CInt -> CInt -> IO CInt
-foreign import ccall "close"        cCloseSock   :: CInt -> IO CInt
-foreign import ccall "getaddrinfo"  cGetAddrInfo :: Ptr CChar -> Ptr CChar -> Ptr CChar -> Ptr (Ptr CChar) -> IO CInt
+#ifdef mingw32_HOST_OS
+foreign import ccall "WSAStartup"   cWSAStartup   :: CUShort -> Ptr CChar -> IO CInt
+foreign import ccall "socket"       cSocket       :: CInt -> CInt -> CInt -> IO CSize
+foreign import ccall "connect"      cConnect      :: CSize -> Ptr CChar -> CInt -> IO CInt
+foreign import ccall "bind"         cBind         :: CSize -> Ptr CChar -> CInt -> IO CInt
+foreign import ccall "listen"       cListen       :: CSize -> CInt -> IO CInt
+foreign import ccall "accept"       cAccept       :: CSize -> Ptr CChar -> Ptr CInt -> IO CSize
+foreign import ccall "send"         cSend         :: CSize -> Ptr CChar -> CInt -> CInt -> IO CInt
+foreign import ccall "recv"         cRecv         :: CSize -> Ptr CChar -> CInt -> CInt -> IO CInt
+foreign import ccall "setsockopt"   cSetSockOpt   :: CSize -> CInt -> CInt -> Ptr CChar -> CInt -> IO CInt
+foreign import ccall "shutdown"     cShutdown     :: CSize -> CInt -> IO CInt
+foreign import ccall "closesocket"  cCloseSock    :: CSize -> IO CInt
+foreign import ccall "getaddrinfo"  cGetAddrInfo  :: Ptr CChar -> Ptr CChar -> Ptr CChar -> Ptr (Ptr CChar) -> IO CInt
 foreign import ccall "freeaddrinfo" cFreeAddrInfo :: Ptr CChar -> IO ()
+
+ensureWinSock :: IO Bool
+ensureWinSock =
+  allocaBytes 512 $ \wsa -> do
+    -- MAKEWORD(2, 2) = 0x0202 = 514; WSAStartup is reference-counted and idempotent
+    rc <- cWSAStartup 514 wsa
+    return (rc == 0)
+#else
+foreign import ccall "socket"       cSocket       :: CInt -> CInt -> CInt -> IO CInt
+foreign import ccall "connect"      cConnect      :: CInt -> Ptr CChar -> CUInt -> IO CInt
+foreign import ccall "bind"         cBind         :: CInt -> Ptr CChar -> CUInt -> IO CInt
+foreign import ccall "listen"       cListen       :: CInt -> CInt -> IO CInt
+foreign import ccall "accept"       cAccept       :: CInt -> Ptr CChar -> Ptr CUInt -> IO CInt
+foreign import ccall "send"         cSend         :: CInt -> Ptr CChar -> CSize -> CInt -> IO CLong
+foreign import ccall "recv"         cRecv         :: CInt -> Ptr CChar -> CSize -> CInt -> IO CLong
+foreign import ccall "setsockopt"   cSetSockOpt   :: CInt -> CInt -> CInt -> Ptr CChar -> CUInt -> IO CInt
+foreign import ccall "shutdown"     cShutdown     :: CInt -> CInt -> IO CInt
+foreign import ccall "close"        cCloseSock    :: CInt -> IO CInt
+foreign import ccall "getaddrinfo"  cGetAddrInfo  :: Ptr CChar -> Ptr CChar -> Ptr CChar -> Ptr (Ptr CChar) -> IO CInt
+foreign import ccall "freeaddrinfo" cFreeAddrInfo :: Ptr CChar -> IO ()
+
+ensureWinSock :: IO Bool
+ensureWinSock = return True
+#endif
 
 newtype Socket = Socket Int deriving (Eq, Show)
 
@@ -71,7 +99,7 @@ fillSockAddrIn host ptr port (a, b, c, d) = do
     pokeB 0 16
     pokeB 1 2
   else do
-    -- Linux: uint16 sin_family = AF_INET (2) little-endian
+    -- Linux & Windows: uint16 sin_family = AF_INET (2) little-endian
     pokeB 0 2
     pokeB 1 0
   pokeB 2 (andI (shrI port 8) 255)
@@ -115,8 +143,8 @@ resolveHostIPv4 host name =
             aiAddrVal <- IO (\w -> primPeekI64 rBase w)
             if aiAddrVal == 0 then return (Left ("Network.Socket: no address found for " ++ name))
             else do
-              -- struct addrinfo.ai_addr offset: 24 on Linux x86_64, 32 on macOS 64-bit
-              let saOff = if host == 1 then 32 else 24
+              -- struct addrinfo.ai_addr offset: 24 on Linux x86_64, 32 on macOS & Windows x64
+              let saOff = if host == 1 || host == 2 then 32 else 24
               saPtrVal <- IO (\w -> primPeekI64 (aiAddrVal + saOff) w)
               a <- IO (\w -> primPeekU8 (saPtrVal + 4) w)
               b <- IO (\w -> primPeekU8 (saPtrVal + 5) w)
@@ -127,60 +155,70 @@ resolveHostIPv4 host name =
 
 tcpConnect :: String -> Int -> IO (Either String Socket)
 tcpConnect hostName port = do
-  host <- IO primHostPlatform
-  eip <- resolveHostIPv4 host hostName
-  case eip of
-    Left err -> return (Left err)
-    Right ip -> do
-      fd <- cSocket 2 1 0
-      if fd < 0 then return (Left "Network.Socket.tcpConnect: socket() failed")
-      else allocaBytes 16 $ \sa -> do
-        fillSockAddrIn host sa port ip
-        rc <- cConnect fd sa 16
-        if rc /= 0 then do
-          _ <- cCloseSock fd
-          return (Left ("Network.Socket.tcpConnect: connect() failed to " ++ hostName ++ ":" ++ show port))
-        else return (Right (Socket (fromIntegral fd)))
+  wsaOk <- ensureWinSock
+  if not wsaOk then return (Left "Network.Socket.tcpConnect: WSAStartup failed")
+  else do
+    host <- IO primHostPlatform
+    eip <- resolveHostIPv4 host hostName
+    case eip of
+      Left err -> return (Left err)
+      Right ip -> do
+        fd <- cSocket 2 1 0
+        let fdInt = fromIntegral fd :: Int
+        if fdInt == (-1) || (host /= 2 && fdInt < 0) then return (Left "Network.Socket.tcpConnect: socket() failed")
+        else allocaBytes 16 $ \sa -> do
+          fillSockAddrIn host sa port ip
+          rc <- cConnect fd sa 16
+          if rc /= 0 then do
+            _ <- cCloseSock fd
+            return (Left ("Network.Socket.tcpConnect: connect() failed to " ++ hostName ++ ":" ++ show port))
+          else return (Right (Socket fdInt))
 
 tcpListen :: String -> Int -> Int -> IO (Either String Socket)
 tcpListen bindHost port backlog = do
-  host <- IO primHostPlatform
-  let ipRes = if null bindHost || bindHost == "0.0.0.0" then Just (0, 0, 0, 0) else parseIPv4 bindHost
-  case ipRes of
-    Nothing -> return (Left ("Network.Socket.tcpListen: invalid bind address: " ++ bindHost))
-    Just ip -> do
-      fd <- cSocket 2 1 0
-      if fd < 0 then return (Left "Network.Socket.tcpListen: socket() failed")
-      else do
-        allocaBytes 4 $ \optPtr -> do
-          IO (\w -> primPokeI32 (ptrToAddr optPtr) 1 w)
-          let solSock = if host == 1 then 65535 else 1
-              soReuse = if host == 1 then 4 else 2
-          _ <- cSetSockOpt fd (fromIntegral solSock) (fromIntegral soReuse) optPtr 4
-          return ()
-        allocaBytes 16 $ \sa -> do
-          fillSockAddrIn host sa port ip
-          rcB <- cBind fd sa 16
-          if rcB /= 0 then do
-            _ <- cCloseSock fd
-            return (Left ("Network.Socket.tcpListen: bind() failed on port " ++ show port))
-          else do
-            rcL <- cListen fd (fromIntegral (if backlog <= 0 then 16 else backlog))
-            if rcL /= 0 then do
+  wsaOk <- ensureWinSock
+  if not wsaOk then return (Left "Network.Socket.tcpListen: WSAStartup failed")
+  else do
+    host <- IO primHostPlatform
+    let ipRes = if null bindHost || bindHost == "0.0.0.0" then Just (0, 0, 0, 0) else parseIPv4 bindHost
+    case ipRes of
+      Nothing -> return (Left ("Network.Socket.tcpListen: invalid bind address: " ++ bindHost))
+      Just ip -> do
+        fd <- cSocket 2 1 0
+        let fdInt = fromIntegral fd :: Int
+        if fdInt == (-1) || (host /= 2 && fdInt < 0) then return (Left "Network.Socket.tcpListen: socket() failed")
+        else do
+          allocaBytes 4 $ \optPtr -> do
+            IO (\w -> primPokeI32 (ptrToAddr optPtr) 1 w)
+            let solSock = if host == 1 || host == 2 then 65535 else 1
+                soReuse = if host == 1 || host == 2 then 4 else 2
+            _ <- cSetSockOpt fd (fromIntegral solSock) (fromIntegral soReuse) optPtr 4
+            return ()
+          allocaBytes 16 $ \sa -> do
+            fillSockAddrIn host sa port ip
+            rcB <- cBind fd sa 16
+            if rcB /= 0 then do
               _ <- cCloseSock fd
-              return (Left "Network.Socket.tcpListen: listen() failed")
-            else return (Right (Socket (fromIntegral fd)))
+              return (Left ("Network.Socket.tcpListen: bind() failed on port " ++ show port))
+            else do
+              rcL <- cListen fd (fromIntegral (if backlog <= 0 then 16 else backlog))
+              if rcL /= 0 then do
+                _ <- cCloseSock fd
+                return (Left "Network.Socket.tcpListen: listen() failed")
+              else return (Right (Socket fdInt))
 
 tcpAccept :: Socket -> IO (Either String (Socket, String, Int))
-tcpAccept (Socket fd) =
+tcpAccept (Socket fd) = do
+  host <- IO primHostPlatform
   allocaBytes 16 $ \sa ->
     allocaBytes 4 $ \lenPtr -> do
       IO (\w -> primPokeI32 (ptrToAddr lenPtr) 16 w)
       cfd <- cAccept (fromIntegral fd) sa (addrToPtr (ptrToAddr lenPtr))
-      if cfd < 0 then return (Left "Network.Socket.tcpAccept: accept() failed")
+      let cfdInt = fromIntegral cfd :: Int
+      if cfdInt == (-1) || (host /= 2 && cfdInt < 0) then return (Left "Network.Socket.tcpAccept: accept() failed")
       else do
         (peerIp, peerPort) <- readSockAddrIn sa
-        return (Right (Socket (fromIntegral cfd), peerIp, peerPort))
+        return (Right (Socket cfdInt, peerIp, peerPort))
 
 sockSend :: Socket -> String -> IO Int
 sockSend (Socket fd) payload = do

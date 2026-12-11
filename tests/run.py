@@ -57,6 +57,35 @@ def ir_checks(base, ir):
               not re.search(r"call .*@fast_rt_(f(32|64)_parse|decimal_bits)\(", ir))
 
 
+def opt_ir_checks(tmp):
+    src = tmp / "opt_ir_guard.hs"
+    src.write_text(
+        "module Main where\n"
+        "main :: IO ()\n"
+        "main = withRegion (4 * 1024 * 1024) $ do\n"
+        "  let s1 =\n"
+        "        let xs = [1..1000]\n"
+        "            ys = map (\\x -> x * 3 + 1) xs\n"
+        "            zs = filter (\\x -> rem x 2 == 0) ys\n"
+        "            ws = map (\\x -> quot x 2) zs\n"
+        "        in sum ws\n"
+        "      s2 =\n"
+        "        let rs = reverse (map (\\x -> x + 5) [1..500])\n"
+        "        in foldl (\\a b -> a + b) 0 rs\n"
+        "  printInt (s1 + s2)\n",
+        encoding="utf-8",
+    )
+    ll = tmp / "opt_ir_guard.ll"
+    checked([FHS, "-O2", "-S", src, "-o", ll], cwd=tmp)
+    ir = ll.read_text(encoding="utf-8")
+    no_list_alloc = not re.search(r"fh_list_alloc|fast_rt_list_", ir)
+    direct_divrem = ("srem i64 " in ir) and ("sdiv i64 " in ir)
+    has_fastcc = ("define internal fastcc " in ir) and (" nounwind {" in ir)
+    check("LLVM IR optimization guards (zero-alloc let fusion, direct sdiv/srem, fastcc)",
+          no_list_alloc and direct_divrem and has_fastcc,
+          f"no_list_alloc={no_list_alloc} direct_divrem={direct_divrem} has_fastcc={has_fastcc}")
+
+
 def program(src, opt, tmp):
     base = src.stem
     prefix = tmp / f"{src.parent.name}_{base}_{opt}"
@@ -339,6 +368,8 @@ def fhsi_test(tmp):
             read_until(m, b"\r\n\rfhsi> ")
             os.write(m, b"myRe\t 41\r")
             o5s = read_until(m, b"42\r\n\rfhsi> ")
+            os.write(m, b"\x12myRepl\r")
+            o5r = read_until(m, b"42\r\n\rfhsi> ")
             os.write(m, b"\x1b[A\x03")
             o6 = read_until(m, b"^C\r\n\rfhsi> ")
             os.write(m, b"\x04")
@@ -357,6 +388,7 @@ def fhsi_test(tmp):
             and b"Control.Applicative" in o5m
             and b"import Control.Applicative" in o5m2
             and b"42\r\n\rfhsi> " in o5s
+            and b"42\r\n\rfhsi> " in o5r
             and b"^C\r\n\rfhsi> " in o6
         )
         m2, s2 = pty.openpty()
@@ -372,13 +404,231 @@ def fhsi_test(tmp):
         finally:
             os.close(m2)
         ok2 = p2.returncode == 0 and b"100\r\n\rfhsi> " in o7
-        check("fhsi PTY arrow-key editing, tab completion & persistent history",
+        check("fhsi PTY arrow-key editing, tab completion, Ctrl+R & persistent history",
               ok1 and ok2, f"ok1={ok1} rc1={p.returncode} ok2={ok2} rc2={p2.returncode}")
+    else:
+        win_conpty_fhsi_test(fhsi, env, tmp)
+
+
+def win_conpty_fhsi_test(fhsi, env, tmp):
+    import ctypes, ctypes.wintypes as wt, threading, time
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if not hasattr(k32, "CreatePseudoConsole"):
+        return
+
+    class COORD(ctypes.Structure):
+        _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+
+    class STARTUPINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cb", wt.DWORD), ("lpReserved", wt.LPWSTR), ("lpDesktop", wt.LPWSTR),
+            ("lpTitle", wt.LPWSTR), ("dwX", wt.DWORD), ("dwY", wt.DWORD),
+            ("dwXSize", wt.DWORD), ("dwYSize", wt.DWORD), ("dwXCountChars", wt.DWORD),
+            ("dwYCountChars", wt.DWORD), ("dwFillAttribute", wt.DWORD), ("dwFlags", wt.DWORD),
+            ("wShowWindow", wt.WORD), ("cbReserved2", wt.WORD), ("lpReserved2", ctypes.c_void_p),
+            ("hStdInput", wt.HANDLE), ("hStdOutput", wt.HANDLE), ("hStdError", wt.HANDLE),
+        ]
+
+    class STARTUPINFOEXW(ctypes.Structure):
+        _fields_ = [("StartupInfo", STARTUPINFOW), ("lpAttributeList", ctypes.c_void_p)]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("hProcess", wt.HANDLE), ("hThread", wt.HANDLE),
+            ("dwProcessId", wt.DWORD), ("dwThreadId", wt.DWORD),
+        ]
+
+    k32.CreatePipe.argtypes = [ctypes.POINTER(wt.HANDLE), ctypes.POINTER(wt.HANDLE), ctypes.c_void_p, wt.DWORD]
+    k32.CreatePseudoConsole.argtypes = [COORD, wt.HANDLE, wt.HANDLE, wt.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    k32.CreatePseudoConsole.restype = ctypes.c_long
+    k32.ClosePseudoConsole.argtypes = [ctypes.c_void_p]
+    k32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, wt.DWORD, wt.DWORD, ctypes.POINTER(ctypes.c_size_t)]
+    k32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, wt.DWORD, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p]
+    k32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    k32.CreateProcessW.argtypes = [wt.LPCWSTR, wt.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wt.BOOL, wt.DWORD, ctypes.c_void_p, wt.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(PROCESS_INFORMATION)]
+    k32.ReadFile.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+    k32.WriteFile.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+    k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+    k32.CloseHandle.argtypes = [wt.HANDLE]
+    k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
+
+    ansi_re = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+
+    def run_conpty_session(penv, steps):
+        in_r, in_w, out_r, out_w = wt.HANDLE(), wt.HANDLE(), wt.HANDLE(), wt.HANDLE()
+        assert k32.CreatePipe(ctypes.byref(in_r), ctypes.byref(in_w), None, 0)
+        assert k32.CreatePipe(ctypes.byref(out_r), ctypes.byref(out_w), None, 0)
+        hpc = ctypes.c_void_p()
+        hr = k32.CreatePseudoConsole(COORD(120, 40), in_r, out_w, 0, ctypes.byref(hpc))
+        k32.CloseHandle(in_r)
+        k32.CloseHandle(out_w)
+        assert hr == 0, f"CreatePseudoConsole hr={hr:#x}"
+
+        attr_sz = ctypes.c_size_t(0)
+        k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_sz))
+        attr_buf = ctypes.create_string_buffer(attr_sz.value)
+        assert k32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_sz))
+        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+        assert k32.UpdateProcThreadAttribute(attr_buf, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc, ctypes.sizeof(ctypes.c_void_p), None, None)
+
+        si = STARTUPINFOEXW()
+        si.StartupInfo.cb = ctypes.sizeof(STARTUPINFOEXW)
+        si.StartupInfo.dwFlags = 0x00000100  # STARTF_USESTDHANDLES with NULL handles -> attach to ConPTY
+        si.lpAttributeList = ctypes.addressof(attr_buf)
+        pi = PROCESS_INFORMATION()
+
+        env_block = "\0".join(f"{k}={v}" for k, v in penv.items()) + "\0\0"
+        env_buf = ctypes.create_unicode_buffer(env_block)
+        cmd = ctypes.create_unicode_buffer(f'"{fhsi}" -q')
+        EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+        CREATE_UNICODE_ENVIRONMENT = 0x00000400
+        ok = k32.CreateProcessW(None, cmd, None, None, False,
+                                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                                env_buf, str(tmp), ctypes.byref(si), ctypes.byref(pi))
+        k32.DeleteProcThreadAttributeList(attr_buf)
+        assert ok, f"CreateProcessW err={ctypes.get_last_error()}"
+
+        chunks = []
+        lock = threading.Lock()
+        def reader():
+            rb = ctypes.create_string_buffer(4096)
+            got = wt.DWORD(0)
+            while k32.ReadFile(out_r, rb, 4096, ctypes.byref(got), None) and got.value > 0:
+                with lock:
+                    chunks.append(rb.raw[:got.value])
+        th = threading.Thread(target=reader, daemon=True)
+        th.start()
+
+        def plain_output():
+            with lock:
+                raw = b"".join(chunks)
+            return ansi_re.sub(b"", raw)
+
+        def wait_for(needle, pos_from, timeout=12.0):
+            end = time.time() + timeout
+            while time.time() < end:
+                txt = plain_output()
+                idx = txt.find(needle, pos_from)
+                if idx >= 0:
+                    return txt, idx + len(needle)
+                time.sleep(0.03)
+            return plain_output(), pos_from
+
+        def send_bytes(data):
+            wr = wt.DWORD(0)
+            k32.WriteFile(in_w, data, len(data), ctypes.byref(wr), None)
+
+        results = []
+        cursor = 0
+        try:
+            txt, cursor = wait_for(b"fhsi>", 0)
+            for payload, expect, wait_next_prompt in steps:
+                send_bytes(payload)
+                if expect is not None:
+                    txt, new_c = wait_for(expect, cursor)
+                    ok_step = expect in txt[cursor:]
+                    if ok_step and wait_next_prompt:
+                        txt, new_c = wait_for(b"fhsi>", new_c)
+                        ok_step = b"fhsi>" in txt[cursor:]
+                    results.append((ok_step, txt[cursor:]))
+                    cursor = new_c
+            k32.WaitForSingleObject(pi.hProcess, 5000)
+            ec = wt.DWORD(99)
+            k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(ec))
+            rc = ec.value
+        finally:
+            if k32.WaitForSingleObject(pi.hProcess, 100) != 0:
+                k32.TerminateProcess(pi.hProcess, 1)
+            k32.ClosePseudoConsole(hpc)
+            k32.CloseHandle(in_w)
+            k32.CloseHandle(out_r)
+            k32.CloseHandle(pi.hProcess)
+            k32.CloseHandle(pi.hThread)
+            th.join(timeout=2.0)
+        return rc, results
+
+    hist = tmp / "fhsi_conpty_history"
+    penv = dict(env, FHSI_HISTFILE=str(hist))
+    rc1, res1 = run_conpty_session(penv, [
+        (b"10 + 5\r", b"15", True),
+        (b"\x1b[A\x7f7\r", b"17", True),
+        (b"\x1b[A\x1b[A\x1b[H100 + \r", b"115", True),
+        (b"99\x1b[A\x1b[B + 1\r", b"100", True),
+        (b":ty\tmap\r", b"map :: (a -> b) -> [a] -> [b]", True),
+        (b"import Con\t", b"Control.Applicative", True),
+        (b"Ap\t\r", b"fhsi>", False),
+        (b"let myWinFn x = x + 1\r", b"fhsi>", False),
+        (b"myWi\t 41\r", b"42", True),
+        (b"\x12myWinFn\r", b"42", True),
+        (b"\x1b[A\x03", b"^C", True),
+        (b"\x04", None, False),
+    ])
+    rc2, res2 = run_conpty_session(penv, [
+        (b"\x1b[A\x1b[A\x1b[A\x1b[A\x1b[A\r", b"100", True),
+        (b"\x04", None, False),
+    ])
+    ok1 = rc1 == 0 and all(ok for ok, _ in res1)
+    ok2 = rc2 == 0 and all(ok for ok, _ in res2)
+    check("fhsi Windows ConPTY arrow-key editing, tab completion, Ctrl+R & persistent history",
+          ok1 and ok2,
+          f"rc1={rc1} flags1={[ok for ok, _ in res1]} rc2={rc2} flags2={[ok for ok, _ in res2]}")
+
+
+def zlib_interop_test(tmp):
+    import zlib as py_zlib, gzip as py_gzip
+    src = tmp / "ZlibInterop.hs"
+    src.write_text(
+        "module Main where\n"
+        "import qualified Codec.Compression.Zlib as Z\n"
+        "import qualified Data.Hex as H\n"
+        "main :: IO ()\n"
+        "main = withRegion (16 * 1024 * 1024) $ do\n"
+        "  args <- getArgs\n"
+        "  case args of\n"
+        "    [mode, hexIn] ->\n"
+        "      case H.decodeHex (strToChars hexIn) of\n"
+        "        Left err -> panic (strFromChars err)\n"
+        "        Right bs ->\n"
+        "          if strEq mode \"cz\" then putStrLn (strFromChars (H.encodeHex (Z.compressZlib bs)))\n"
+        "          else if strEq mode \"cg\" then putStrLn (strFromChars (H.encodeHex (Z.compressGzip bs)))\n"
+        "          else if strEq mode \"dz\" then\n"
+        "            case Z.decompressZlib bs of\n"
+        "              Right out -> putStrLn (strFromChars (H.encodeHex out))\n"
+        "              Left err  -> panic (strFromChars err)\n"
+        "          else\n"
+        "            case Z.decompressGzip bs of\n"
+        "              Right out -> putStrLn (strFromChars (H.encodeHex out))\n"
+        "              Left err  -> panic (strFromChars err)\n"
+        "    _ -> panic \"usage\"\n",
+        encoding="utf-8",
+    )
+    exe = tmp / ("zlib_interop" + EXT)
+    try:
+        checked([FHS, "-O2", src, "-o", exe], cwd=tmp)
+        payload = (
+            b'{"project":"FastHs","features":["zero-malloc","zero-gc","strict-h2010","native-windows"],'
+            b'"numbers":[0,1,2,3,4,5,6,7,8,9]}' * 12 + bytes(range(256))
+        )
+        # 1. FastHs compress -> Python decompress (both Zlib and Gzip)
+        fz = bytes.fromhex(checked([exe, "cz", payload.hex()], cwd=tmp).decode().strip())
+        fg = bytes.fromhex(checked([exe, "cg", payload.hex()], cwd=tmp).decode().strip())
+        ok_f2p = (py_zlib.decompress(fz) == payload and py_gzip.decompress(fg) == payload
+                  and len(fz) < len(payload) // 2 and len(fg) < len(payload) // 2)
+        # 2. Python compress (dynamic Huffman!) -> FastHs decompress (both Zlib and Gzip)
+        pz = py_zlib.compress(payload, level=9)
+        pg = py_gzip.compress(payload, compresslevel=9)
+        oz = bytes.fromhex(checked([exe, "dz", pz.hex()], cwd=tmp).decode().strip())
+        og = bytes.fromhex(checked([exe, "dg", pg.hex()], cwd=tmp).decode().strip())
+        ok_p2f = (oz == payload and og == payload)
+        check("Codec.Compression.Zlib two-way interop with Python zlib & gzip (dynamic Huffman)",
+              ok_f2p and ok_p2f,
+              f"f2p={ok_f2p} (len {len(payload)}->{len(fz)}/{len(fg)}), p2f={ok_p2f}")
+    except (OSError, RuntimeError) as e:
+        check("Codec.Compression.Zlib two-way interop with Python zlib & gzip (dynamic Huffman)", False, e)
 
 
 def sys_net_libs_test(tmp):
-    if WIN:
-        return
     srv_src = tmp / "HttpSrvTest.hs"
     srv_src.write_text(
         "module Main where\n"
@@ -423,7 +673,7 @@ def sys_net_libs_test(tmp):
         "    _ -> panic \"usage\"\n",
         encoding="utf-8",
     )
-    exe = tmp / "http_srv_test"
+    exe = tmp / ("http_srv_test" + EXT)
     try:
         checked([FHS, "-O2", srv_src, "-o", exe], cwd=tmp)
         import socket
@@ -861,7 +1111,8 @@ def suite(tmp):
     ENV["PATH"] = str(tmp) + os.pathsep + ENV.get("PATH", "")
     checked([FHS, "process_child.hs", "-o", child])
     msg = checked([FHS, "--selftest-mircheck"])
-    check("MirCheck self-test", b"mircheck selftest: 7/7 rejected as expected" in msg, msg)
+    check("MirCheck self-test", b"mircheck selftest: 13/13 rejected as expected" in msg, msg)
+    opt_ir_checks(tmp)
     for group in ("ok", "rt"):
         srcs = sorted(list((TESTS / group).glob("*.hs")) + list((TESTS / group).glob("*.lhs")))
         for src in srcs:
@@ -875,6 +1126,7 @@ def suite(tmp):
     fhsfmt_test(tmp)
     fhsls_test(tmp)
     sys_net_libs_test(tmp)
+    zlib_interop_test(tmp)
     for src in sorted((TESTS / "err").glob("*.hs")):
         first = src.read_text(encoding="utf-8").splitlines()[0]
         flags = first[len("-- FLAGS:"):].split() if first.startswith("-- FLAGS:") else []

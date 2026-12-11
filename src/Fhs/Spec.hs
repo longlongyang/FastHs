@@ -840,9 +840,12 @@ transApp env e0@(Exp ty loc node) vs st =
                   env' = Env (zip (map fst ps) used ++ envVars env) (envOuterTys env) inReg
               in transApp env' body rest st
        CLet x e b ->
-         let (v, binds, st1) = transVal env e st
-             (res, st2)      = transApp (extendEnv x v env) b vs st1
-         in (wrapFLets binds res, st2)
+         case (if envInRegion env then tryInlineLinearListLet x e b else Nothing) of
+           Just b' -> transApp env b' vs st
+           Nothing ->
+             let (v, binds, st1) = transVal env e st
+                 (res, st2)      = transApp (extendEnv x v env) b vs st1
+             in (wrapFLets binds res, st2)
        CLetPoly uid x tvs e b ->
          let capVars = freeVarsExp e
              cap     = map (\v -> (v, lookupEnv loc v env)) (nubStr capVars)
@@ -1112,12 +1115,174 @@ peelSmallListLit lim e0 =
           _ -> Nothing
   in go lim e0 []
 
+isScalarNumFusionTy :: Ty -> Bool
+isScalarNumFusionTy (TCon c []) = strEq c "Int" || strEq c "Float" || strEq c "Double"
+isScalarNumFusionTy _           = False
+
+numLitExpForTy :: SLoc -> Ty -> Int -> Exp
+numLitExpForTy loc ty n =
+  if isIntTy ty then Exp tyInt loc (CLit n)
+  else
+    let fromIntE = Exp (TCon "FastPrelude.Integer" []) loc
+                     (CApp (Exp (TFun tyInt (TCon "FastPrelude.Integer" [])) loc (CGlobal "FastPrelude.fromInt" []))
+                           [Exp tyInt loc (CLit n)])
+    in Exp ty loc (CApp (Exp (TFun (TCon "FastPrelude.Integer" []) ty) loc (CGlobal "FastPrelude.fromInteger" [ty])) [fromIntE])
+
+isPrimScalarTy :: Ty -> Bool
+isPrimScalarTy (TCon c []) = strEq c "Int" || strEq c "Char" || strEq c "Bool" || strEq c "Float" || strEq c "Double"
+isPrimScalarTy _           = False
+
+isTotalPureScalarOp :: Str -> [Ty] -> Bool
+isTotalPureScalarOp g gts =
+  let allPrim = all isPrimScalarTy gts
+  in (allPrim &&
+      (strEq g "FastPrelude.+" || strEq g "FastPrelude.-" || strEq g "FastPrelude.*" ||
+       strEq g "FastPrelude.negate" || strEq g "FastPrelude.abs" || strEq g "FastPrelude.signum" ||
+       strEq g "FastPrelude.==" || strEq g "FastPrelude./=" ||
+       strEq g "FastPrelude.<"  || strEq g "FastPrelude.<=" ||
+       strEq g "FastPrelude.>"  || strEq g "FastPrelude.>=" ||
+       strEq g "FastPrelude.min" || strEq g "FastPrelude.max")) ||
+     strEq g "FastPrelude.&&" || strEq g "FastPrelude.||" || strEq g "FastPrelude.not" ||
+     strEq g "FastPrelude.andI" || strEq g "FastPrelude.orI" || strEq g "FastPrelude.xorI" ||
+     strEq g "FastPrelude.shlI" || strEq g "FastPrelude.shrI" || strEq g "FastPrelude.ashrI" ||
+     strEq g "FastPrelude.ord" || strEq g "FastPrelude.strLen"
+
+isTrivialPureExp :: Exp -> Bool
+isTrivialPureExp (Exp _ _ nd) =
+  case nd of
+    CVar _          -> True
+    CLocalInst _ _  -> True
+    CGlobal _ _     -> True
+    CCon _ _        -> True
+    CLit _          -> True
+    CChar _         -> True
+    CStr _          -> True
+    CLam _ _ _ _    -> True
+    CAnn _ e        -> isTrivialPureExp e
+    CApp fn args    ->
+      case stripCAnn fn of
+        Exp _ _ (CGlobal g gts) | isTotalPureScalarOp g gts -> all isTrivialPureExp args
+        Exp _ _ (CGlobal g gts) | strEq g "FastPrelude.fromInteger" && all isPrimScalarTy gts ->
+          case args of
+            [e1] ->
+              case stripCAnn e1 of
+                Exp _ _ (CApp (Exp _ _ (CGlobal g2 _)) [e2]) | strEq g2 "FastPrelude.fromInt" ->
+                  isTrivialPureExp e2
+                _ -> False
+            _ -> False
+        _ -> False
+    _               -> False
+
+countFreeVar :: Str -> Exp -> Int
+countFreeVar target (Exp _ _ nd) =
+  case nd of
+    CVar x -> if strEq x target then 1 else 0
+    CLocalInst x _ -> if strEq x target then 1 else 0
+    CApp f as -> countFreeVar target f + sum (map (countFreeVar target) as)
+    CLam _ _ ps b -> if any (\(p, _) -> strEq p target) ps then 0 else countFreeVar target b
+    CLet x e b -> countFreeVar target e + (if strEq x target then 0 else countFreeVar target b)
+    CLetPoly _ x _ e b -> countFreeVar target e + (if strEq x target then 0 else countFreeVar target b)
+    CLetRec _ bs b ->
+      if any (\(n, _) -> strEq n target) bs then 0
+      else sum (map (\(_, e) -> countFreeVar target e) bs) + countFreeVar target b
+    CLetRecPoly _ bs b ->
+      if any (\(n, _, _) -> strEq n target) bs then 0
+      else sum (map (\(_, _, e) -> countFreeVar target e) bs) + countFreeVar target b
+    CIf c t f -> countFreeVar target c + countFreeVar target t + countFreeVar target f
+    CCase sc sv alts md ->
+      let scCnt = countFreeVar target sc
+          altCnt (_, fvs, b) =
+            if strEq sv target || any (\(fn, _) -> strEq fn target) fvs then 0 else countFreeVar target b
+          defCnt = case md of
+                     Just d  -> if strEq sv target then 0 else countFreeVar target d
+                     Nothing -> 0
+      in scCnt + sum (map altCnt alts) + defCnt
+    CAnn _ e -> countFreeVar target e
+    CAnnPoly _ _ _ e -> countFreeVar target e
+    _ -> 0
+
+isListTransformerHead :: Exp -> Bool
+isListTransformerHead fn =
+  case stripCAnn fn of
+    Exp _ _ (CGlobal g _) ->
+      strEq g "FastPrelude.map" || strEq g "FastPrelude.filter" ||
+      strEq g "FastPrelude.filterMap" || strEq g "FastPrelude.mapFilter" ||
+      strEq g "FastPrelude.concatMap" || strEq g "FastPrelude.reverse"
+    _ -> False
+
+isTransformedListExp :: Exp -> Bool
+isTransformedListExp e =
+  case stripCAnn e of
+    Exp _ _ (CApp fn _) -> isListTransformerHead fn
+    _                   -> False
+
+isFusableListConsumerHead :: Bool -> Exp -> Bool
+isFusableListConsumerHead allowSink fn =
+  if isListTransformerHead fn then True
+  else if not allowSink then False
+  else
+    case stripCAnn fn of
+      Exp _ _ (CGlobal g gts) ->
+        isListFoldlFn g gts || isListFoldrFn g gts ||
+        isListLengthFn g gts ||
+        strEq g "FastPrelude.sum" || strEq g "FastPrelude.listSum" ||
+        strEq g "FastPrelude.product" || strEq g "FastPrelude.listProduct"
+      _ -> False
+
+substLinearListUse :: Bool -> Str -> [Str] -> Exp -> Exp -> Maybe Exp
+substLinearListUse allowSink x fvE repl e0@(Exp ty loc nd) =
+  case nd of
+    CAnn t inner ->
+      case substLinearListUse allowSink x fvE repl inner of
+        Just inner' -> Just (Exp ty loc (CAnn t inner'))
+        Nothing     -> Nothing
+    CLet y rhs body ->
+      let cRhs = countFreeVar x rhs
+      in if cRhs == 1 then
+           case substLinearListUse allowSink x fvE repl rhs of
+             Just rhs' -> Just (Exp ty loc (CLet y rhs' body))
+             Nothing   -> Nothing
+         else if cRhs == 0 && isTrivialPureExp rhs && not (strEq y x) && not (elemStr y fvE) then
+           case substLinearListUse allowSink x fvE repl body of
+             Just body' -> Just (Exp ty loc (CLet y rhs body'))
+             Nothing    -> Nothing
+         else Nothing
+    CApp fn args ->
+      if not (isTrivialPureExp fn) || countFreeVar x fn /= 0 then Nothing
+      else
+        let goArgs [] _ = Nothing
+            goArgs (a : rest) seen =
+              let ca = countFreeVar x a
+              in if ca == 0 then
+                   if isTrivialPureExp a then goArgs rest (a : seen) else Nothing
+                 else if ca == 1 then
+                   case stripCAnn a of
+                     Exp _ _ (CVar v) | strEq v x ->
+                       if isFusableListConsumerHead allowSink fn
+                       then Just (Exp ty loc (CApp fn (reverse seen ++ (repl : rest))))
+                       else Nothing
+                     _ ->
+                       case substLinearListUse allowSink x fvE repl a of
+                         Just a' -> Just (Exp ty loc (CApp fn (reverse seen ++ (a' : rest))))
+                         Nothing -> Nothing
+                 else Nothing
+        in goArgs args []
+    _ -> Nothing
+
+tryInlineLinearListLet :: Str -> Exp -> Exp -> Maybe Exp
+tryInlineLinearListLet x e b =
+  if not (isFusableListProducer e) then Nothing
+  else if countFreeVar x b /= 1 then Nothing
+  else substLinearListUse (isTransformedListExp e) x (freeVarsExp e) e b
+
 isFusableListProducer :: Exp -> Bool
 isFusableListProducer e =
   case stripCAnn e of
-    Exp _ _ (CApp (Exp _ _ (CGlobal g gts)) _) ->
+    Exp _ _ (CApp (Exp _ _ (CGlobal g gts)) args) ->
       strEq g "FastPrelude.map" || strEq g "FastPrelude.filter" ||
-      strEq g "FastPrelude.filterMap" || strEq g "FastPrelude.concatMap" ||
+      strEq g "FastPrelude.filterMap" || strEq g "FastPrelude.mapFilter" ||
+      strEq g "FastPrelude.concatMap" ||
+      (strEq g "FastPrelude.reverse" && case args of { [inner] -> isFusableListProducer inner; _ -> False }) ||
       (strEq g "FastPrelude.enumFromTo" && isIntTyList gts)
     _ -> case peelSmallListLit 8 e of { Just _ -> True; Nothing -> False }
 
@@ -1137,16 +1302,42 @@ isListFoldrFn g gts =
   strEq g "FastPrelude.listFoldr" ||
   ((strEq g "FastPrelude.foldr" || strEq g "FastPrelude.foldr'") && isListFirstTy gts)
 
-isListSumIntFn :: Ty -> Str -> [Ty] -> Bool
-isListSumIntFn ty g gts =
-  isIntTy ty &&
-  ((strEq g "FastPrelude.listSum" && isIntTyList gts) ||
+isListLengthFn :: Str -> [Ty] -> Bool
+isListLengthFn g gts =
+  strEq g "FastPrelude.listLength" ||
+  (strEq g "FastPrelude.length" && isListFirstTy gts)
+
+isListSumNumFn :: Ty -> Str -> [Ty] -> Bool
+isListSumNumFn ty g gts =
+  isScalarNumFusionTy ty &&
+  ((strEq g "FastPrelude.listSum" && length gts == 1 && isScalarNumFusionTy (nth gts 0)) ||
    (strEq g "FastPrelude.sum" &&
-    case gts of { [t0, t1] -> isListFirstTy [t0] && isIntTy t1; _ -> False }))
+    case gts of { [t0, t1] -> isListFirstTy [t0] && isScalarNumFusionTy t1; _ -> False }))
+
+isListProductNumFn :: Ty -> Str -> [Ty] -> Bool
+isListProductNumFn ty g gts =
+  isScalarNumFusionTy ty &&
+  ((strEq g "FastPrelude.listProduct" && length gts == 1 && isScalarNumFusionTy (nth gts 0)) ||
+   (strEq g "FastPrelude.product" &&
+    case gts of { [t0, t1] -> isListFirstTy [t0] && isScalarNumFusionTy t1; _ -> False }))
+
+listElemTyFromExp :: Exp -> Maybe Ty
+listElemTyFromExp e =
+  case eTy (stripCAnn e) of
+    TCon c [et] | strEq c tyConList -> Just et
+    _ -> Nothing
 
 fuseListCall :: SLoc -> Ty -> Str -> [Ty] -> [Exp] -> SpecState -> Maybe (Exp, SpecState)
 fuseListCall loc ty g gts args st =
-  if strEq g "FastPrelude.map" then
+  if strEq g "FastPrelude.reverse" then
+    case args of
+      [xs0] ->
+        case stripCAnn xs0 of
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 _)) [innerXs]) | strEq g2 "FastPrelude.reverse" ->
+            Just (innerXs, st)
+          _ -> Nothing
+      _ -> Nothing
+  else if strEq g "FastPrelude.map" then
     case (gts, args) of
       ([tyA, tyB], [fExp, xs0]) ->
         case stripCAnn xs0 of
@@ -1177,6 +1368,28 @@ fuseListCall loc ty g gts args st =
                           (CGlobal "FastPrelude.map" [tyX, tyB])
                 call = Exp ty loc (CApp mp [lam, innerXs])
             in Just (Exp ty loc (CLet fNm fExp (Exp ty loc (CLet gNm gExp call))), st1)
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 [tyX, _])) [pExp, gExp, innerXs]) | strEq g2 "FastPrelude.filterMap" ->
+            let (uid, st1) = freshEtaUid st
+                s = showInt (negate uid)
+                fNm = strAppend "$mfmf_" s
+                pNm = strAppend "$mfmp_" s
+                gNm = strAppend "$mfmg_" s
+                xNm = strAppend "$mfmx_" s
+                fv  = Exp (eTy fExp) loc (CVar fNm)
+                pv  = Exp (eTy pExp) loc (CVar pNm)
+                gv  = Exp (eTy gExp) loc (CVar gNm)
+                xv  = Exp tyX loc (CVar xNm)
+                gx  = Exp tyA loc (CApp gv [xv])
+                fgx = Exp tyB loc (CApp fv [gx])
+                lam = Exp (TFun tyX tyB) loc (CLam loc uid [(xNm, tyX)] fgx)
+                fm  = Exp (TFun (TFun tyX tyBool) (TFun (TFun tyX tyB) (TFun (TCon tyConList [tyX]) ty))) loc
+                          (CGlobal "FastPrelude.filterMap" [tyX, tyB])
+                call = Exp ty loc (CApp fm [pv, lam, innerXs])
+            in Just (Exp ty loc (CLet fNm fExp (Exp ty loc (CLet pNm pExp (Exp ty loc (CLet gNm gExp call))))), st1)
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 gts2)) [loExp, hiExp]) | strEq g2 "FastPrelude.enumFromTo" && isIntTyList gts2 ->
+            let mr = Exp (TFun (TFun tyInt tyB) (TFun tyInt (TFun tyInt ty))) loc
+                         (CGlobal "FastPrelude.mapRangeInt" [tyB])
+            in Just (Exp ty loc (CApp mr [fExp, loExp, hiExp]), st)
           _ -> Nothing
       _ -> Nothing
   else if strEq g "FastPrelude.filter" then
@@ -1200,16 +1413,83 @@ fuseListCall loc ty g gts args st =
                           (CGlobal "FastPrelude.filter" [tyA])
                 call = Exp ty loc (CApp fl [lam, innerXs])
             in Just (Exp ty loc (CLet pNm pExp (Exp ty loc (CLet qNm qExp call))), st1)
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 [tyX, _])) [fExp, innerXs]) | strEq g2 "FastPrelude.map" ->
+            let (uid, st1) = freshEtaUid st
+                s = showInt (negate uid)
+                pNm = strAppend "$fmp2_" s
+                fNm = strAppend "$fmf2_" s
+                pv  = Exp (eTy pExp) loc (CVar pNm)
+                fv  = Exp (eTy fExp) loc (CVar fNm)
+                mf  = Exp (TFun (TFun tyX tyA) (TFun (TFun tyA tyBool) (TFun (TCon tyConList [tyX]) ty))) loc
+                          (CGlobal "FastPrelude.mapFilter" [tyX, tyA])
+                call = Exp ty loc (CApp mf [fv, pv, innerXs])
+            in Just (Exp ty loc (CLet pNm pExp (Exp ty loc (CLet fNm fExp call))), st1)
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 gts2)) [loExp, hiExp]) | strEq g2 "FastPrelude.enumFromTo" && isIntTyList gts2 ->
+            let fr = Exp (TFun (TFun tyInt tyBool) (TFun tyInt (TFun tyInt ty))) loc
+                         (CGlobal "FastPrelude.filterRangeInt" [])
+            in Just (Exp ty loc (CApp fr [pExp, loExp, hiExp]), st)
           _ -> Nothing
       _ -> Nothing
-  else if isListSumIntFn ty g gts then
+  else if strEq g "FastPrelude.filterMap" then
+    case (gts, args) of
+      ([_, tyB], [pExp, fExp, xs0]) ->
+        case stripCAnn xs0 of
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 gts2)) [loExp, hiExp]) | strEq g2 "FastPrelude.enumFromTo" && isIntTyList gts2 ->
+            let fmr = Exp (TFun (TFun tyInt tyBool) (TFun (TFun tyInt tyB) (TFun tyInt (TFun tyInt ty)))) loc
+                          (CGlobal "FastPrelude.filterMapRangeInt" [tyB])
+            in Just (Exp ty loc (CApp fmr [pExp, fExp, loExp, hiExp]), st)
+          _ -> Nothing
+      _ -> Nothing
+  else if strEq g "FastPrelude.mapFilter" then
+    case (gts, args) of
+      ([_, tyB], [fExp, pExp, xs0]) ->
+        case stripCAnn xs0 of
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 gts2)) [loExp, hiExp]) | strEq g2 "FastPrelude.enumFromTo" && isIntTyList gts2 ->
+            let mfr = Exp (TFun (TFun tyInt tyB) (TFun (TFun tyB tyBool) (TFun tyInt (TFun tyInt ty)))) loc
+                          (CGlobal "FastPrelude.mapFilterRangeInt" [tyB])
+            in Just (Exp ty loc (CApp mfr [fExp, pExp, loExp, hiExp]), st)
+          _ -> Nothing
+      _ -> Nothing
+  else if isListSumNumFn ty g gts then
     case args of
       [xs0] | isFusableListProducer xs0 ->
-        let addG = Exp (TFun tyInt (TFun tyInt tyInt)) loc (CGlobal "FastPrelude.+" [tyInt])
-            zeroE = Exp tyInt loc (CLit 0)
-            fl = Exp (TFun (TFun tyInt (TFun tyInt tyInt)) (TFun tyInt (TFun (TCon tyConList [tyInt]) tyInt))) loc
-                     (CGlobal "FastPrelude.listFoldl" [tyInt, tyInt])
-        in Just (Exp tyInt loc (CApp fl [addG, zeroE, xs0]), st)
+        let addG = Exp (TFun ty (TFun ty ty)) loc (CGlobal "FastPrelude.+" [ty])
+            zeroE = numLitExpForTy loc ty 0
+            fl = Exp (TFun (TFun ty (TFun ty ty)) (TFun ty (TFun (TCon tyConList [ty]) ty))) loc
+                     (CGlobal "FastPrelude.listFoldl" [ty, ty])
+        in Just (Exp ty loc (CApp fl [addG, zeroE, xs0]), st)
+      _ -> Nothing
+  else if isListProductNumFn ty g gts then
+    case args of
+      [xs0] | isFusableListProducer xs0 ->
+        let mulG = Exp (TFun ty (TFun ty ty)) loc (CGlobal "FastPrelude.*" [ty])
+            oneE = numLitExpForTy loc ty 1
+            fl = Exp (TFun (TFun ty (TFun ty ty)) (TFun ty (TFun (TCon tyConList [ty]) ty))) loc
+                     (CGlobal "FastPrelude.listFoldl" [ty, ty])
+        in Just (Exp ty loc (CApp fl [mulG, oneE, xs0]), st)
+      _ -> Nothing
+  else if isListLengthFn g gts then
+    case args of
+      [xs0] | isFusableListProducer xs0 ->
+        case stripCAnn xs0 of
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 [tyX])) [innerXs]) | strEq g2 "FastPrelude.reverse" && isFusableListProducer innerXs ->
+            let ll = Exp (TFun (TCon tyConList [tyX]) tyInt) loc (CGlobal "FastPrelude.listLength" [tyX])
+            in Just (Exp tyInt loc (CApp ll [innerXs]), st)
+          _ ->
+            case listElemTyFromExp xs0 of
+              Just tyX ->
+                let (uid, st1) = freshEtaUid st
+                    s = showInt (negate uid)
+                    aNm = strAppend "$lena_" s
+                    xNm = strAppend "$lenx_" s
+                    av  = Exp tyInt loc (CVar aNm)
+                    addG = Exp (TFun tyInt (TFun tyInt tyInt)) loc (CGlobal "FastPrelude.+" [tyInt])
+                    inc = Exp tyInt loc (CApp addG [av, Exp tyInt loc (CLit 1)])
+                    lam = Exp (TFun tyInt (TFun tyX tyInt)) loc (CLam loc uid [(aNm, tyInt), (xNm, tyX)] inc)
+                    fl  = Exp (TFun (TFun tyInt (TFun tyX tyInt)) (TFun tyInt (TFun (TCon tyConList [tyX]) tyInt))) loc
+                              (CGlobal "FastPrelude.listFoldl" [tyInt, tyX])
+                in Just (Exp tyInt loc (CApp fl [lam, Exp tyInt loc (CLit 0), xs0]), st1)
+              Nothing -> Nothing
       _ -> Nothing
   else if isListFoldlFn g gts then
     case args of
@@ -1226,6 +1506,49 @@ fuseListCall loc ty g gts args st =
                            (CGlobal g gts)
                 call = Exp ty loc (CApp fl [opV, zV, vBody])
             in Just (Exp ty loc (CLet opNm opExp (Exp ty loc (CLet zNm zExp (Exp ty loc (CLet vNm vRhs call))))), st1)
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 [tyX])) [innerXs]) | strEq g2 "FastPrelude.reverse" && isFusableListProducer innerXs ->
+            let (uid, st1) = freshEtaUid st
+                s = showInt (negate uid)
+                opNm = strAppend "$flro_" s
+                zNm  = strAppend "$flrz_" s
+                xNm  = strAppend "$flrx_" s
+                aNm  = strAppend "$flra_" s
+                opV = Exp (eTy opExp) loc (CVar opNm)
+                zV  = Exp (eTy zExp)  loc (CVar zNm)
+                xv  = Exp tyX loc (CVar xNm)
+                av  = Exp ty loc (CVar aNm)
+                body = Exp ty loc (CApp opV [av, xv])
+                lam = Exp (TFun tyX (TFun ty ty)) loc (CLam loc uid [(xNm, tyX), (aNm, ty)] body)
+                fr  = Exp (TFun (TFun tyX (TFun ty ty)) (TFun ty (TFun (TCon tyConList [tyX]) ty))) loc
+                          (CGlobal "FastPrelude.listFoldr" [tyX, ty])
+                call = Exp ty loc (CApp fr [lam, zV, innerXs])
+            in Just (Exp ty loc (CLet opNm opExp (Exp ty loc (CLet zNm zExp call))), st1)
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 [tyX, tyB])) [fExp, pExp, innerXs]) | strEq g2 "FastPrelude.mapFilter" ->
+            let (uid, st1) = freshEtaUid st
+                s = showInt (negate uid)
+                opNm = strAppend "$flmfo_" s
+                zNm  = strAppend "$flmfz_" s
+                fNm  = strAppend "$flmff_" s
+                pNm  = strAppend "$flmfp_" s
+                aNm  = strAppend "$flmfa_" s
+                xNm  = strAppend "$flmfx_" s
+                yNm  = strAppend "$flmfy_" s
+                opV = Exp (eTy opExp) loc (CVar opNm)
+                zV  = Exp (eTy zExp)  loc (CVar zNm)
+                fV  = Exp (eTy fExp)  loc (CVar fNm)
+                pV  = Exp (eTy pExp)  loc (CVar pNm)
+                av  = Exp ty loc (CVar aNm)
+                xv  = Exp tyX loc (CVar xNm)
+                yv  = Exp tyB loc (CVar yNm)
+                fx  = Exp tyB loc (CApp fV [xv])
+                py  = Exp tyBool loc (CApp pV [yv])
+                step = Exp ty loc (CApp opV [av, yv])
+                body = Exp ty loc (CLet yNm fx (Exp ty loc (CIf py step av)))
+                lam = Exp (TFun ty (TFun tyX ty)) loc (CLam loc uid [(aNm, ty), (xNm, tyX)] body)
+                fl  = Exp (TFun (TFun ty (TFun tyX ty)) (TFun ty (TFun (TCon tyConList [tyX]) ty))) loc
+                          (CGlobal "FastPrelude.listFoldl" [ty, tyX])
+                call = Exp ty loc (CApp fl [lam, zV, innerXs])
+            in Just (Exp ty loc (CLet opNm opExp (Exp ty loc (CLet zNm zExp (Exp ty loc (CLet fNm fExp (Exp ty loc (CLet pNm pExp call))))))), st1)
           Exp _ _ (CApp (Exp _ _ (CGlobal g2 [tyX, tyA])) [fExp, innerXs]) | strEq g2 "FastPrelude.map" ->
             let (uid, st1) = freshEtaUid st
                 s = showInt (negate uid)
@@ -1361,6 +1684,49 @@ fuseListCall loc ty g gts args st =
                            (CGlobal g gts)
                 call = Exp ty loc (CApp fr [opV, zV, vBody])
             in Just (Exp ty loc (CLet opNm opExp (Exp ty loc (CLet zNm zExp (Exp ty loc (CLet vNm vRhs call))))), st1)
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 [tyX])) [innerXs]) | strEq g2 "FastPrelude.reverse" && isFusableListProducer innerXs ->
+            let (uid, st1) = freshEtaUid st
+                s = showInt (negate uid)
+                opNm = strAppend "$frro_" s
+                zNm  = strAppend "$frrz_" s
+                aNm  = strAppend "$frra_" s
+                xNm  = strAppend "$frrx_" s
+                opV = Exp (eTy opExp) loc (CVar opNm)
+                zV  = Exp (eTy zExp)  loc (CVar zNm)
+                av  = Exp ty loc (CVar aNm)
+                xv  = Exp tyX loc (CVar xNm)
+                body = Exp ty loc (CApp opV [xv, av])
+                lam = Exp (TFun ty (TFun tyX ty)) loc (CLam loc uid [(aNm, ty), (xNm, tyX)] body)
+                fl  = Exp (TFun (TFun ty (TFun tyX ty)) (TFun ty (TFun (TCon tyConList [tyX]) ty))) loc
+                          (CGlobal "FastPrelude.listFoldl" [ty, tyX])
+                call = Exp ty loc (CApp fl [lam, zV, innerXs])
+            in Just (Exp ty loc (CLet opNm opExp (Exp ty loc (CLet zNm zExp call))), st1)
+          Exp _ _ (CApp (Exp _ _ (CGlobal g2 [tyX, tyB])) [fExp, pExp, innerXs]) | strEq g2 "FastPrelude.mapFilter" ->
+            let (uid, st1) = freshEtaUid st
+                s = showInt (negate uid)
+                opNm = strAppend "$frmfo_" s
+                zNm  = strAppend "$frmfz_" s
+                fNm  = strAppend "$frmff_" s
+                pNm  = strAppend "$frmfp_" s
+                xNm  = strAppend "$frmfx_" s
+                aNm  = strAppend "$frmfa_" s
+                yNm  = strAppend "$frmfy_" s
+                opV = Exp (eTy opExp) loc (CVar opNm)
+                zV  = Exp (eTy zExp)  loc (CVar zNm)
+                fV  = Exp (eTy fExp)  loc (CVar fNm)
+                pV  = Exp (eTy pExp)  loc (CVar pNm)
+                xv  = Exp tyX loc (CVar xNm)
+                av  = Exp ty loc (CVar aNm)
+                yv  = Exp tyB loc (CVar yNm)
+                fx  = Exp tyB loc (CApp fV [xv])
+                py  = Exp tyBool loc (CApp pV [yv])
+                step = Exp ty loc (CApp opV [yv, av])
+                body = Exp ty loc (CLet yNm fx (Exp ty loc (CIf py step av)))
+                lam = Exp (TFun tyX (TFun ty ty)) loc (CLam loc uid [(xNm, tyX), (aNm, ty)] body)
+                fr  = Exp (TFun (TFun tyX (TFun ty ty)) (TFun ty (TFun (TCon tyConList [tyX]) ty))) loc
+                          (CGlobal "FastPrelude.listFoldr" [tyX, ty])
+                call = Exp ty loc (CApp fr [lam, zV, innerXs])
+            in Just (Exp ty loc (CLet opNm opExp (Exp ty loc (CLet zNm zExp (Exp ty loc (CLet fNm fExp (Exp ty loc (CLet pNm pExp call))))))), st1)
           Exp _ _ (CApp (Exp _ _ (CGlobal g2 [tyX, tyA])) [fExp, innerXs]) | strEq g2 "FastPrelude.map" ->
             let (uid, st1) = freshEtaUid st
                 s = showInt (negate uid)
