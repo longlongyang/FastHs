@@ -187,6 +187,15 @@ class DriverTests(unittest.TestCase):
         bad = self.profile(*args, stack=size - 1, status="failed")
         self.assertEqual(bad["native_stack"]["status"], "failed")
 
+    def test_separate_reports_bind_the_same_image(self):
+        hashes = set()
+        for entry in ("qa_step", "qa_update"):
+            props = self.profile(HERE / "zero.hs", "--entry", entry, "--no-alloc")
+            self.assertIn(entry, props["native_stack"]["frames"])
+            self.assertTrue(props["zero_allocation"]["value"])
+            hashes.add(json.loads(self.report.read_text())["artifact_sha256"])
+        self.assertEqual(len(hashes), 1)
+
     def test_tail_loop(self):
         for level in ("-O0", "-O1", "-O2"):
             props = self.profile(LOOP, level, "--entry", "go", "--no-alloc")

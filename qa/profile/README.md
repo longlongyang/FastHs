@@ -19,6 +19,9 @@ includes runtime initialization and flushing. A named scalar C export such
 as `qa_step` covers one call with any ABI-valid arguments, with the runtime
 initialized and no active regions. Running the executable starts its ordinary
 main. An exported entry needs a separate caller for dynamic testing.
+The image retains all public exports. Repeat the command with
+`--entry qa_update` and a different report file to check the other replay
+kernel. Require identical artifact digests before combining their evidence.
 
 - `--no-alloc` forbids all reachable dynamic allocation and region reservations,
   even zero-sized ones. It allows fixed stack storage. The Linux runtime pool

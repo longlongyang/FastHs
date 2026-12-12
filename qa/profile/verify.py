@@ -62,6 +62,8 @@ def analyze(args, work, report):
     clang = os.environ.get("CLANG", "clang")
     opt = os.environ.get("OPT", "opt")
     objdump = os.environ.get("OBJDUMP", "objdump")
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise NotImplementedError("native stack host is Linux x86-64")
     report["source_commit"] = run(["git", "rev-parse", "HEAD"])
     report["source_dirty"] = bool(run(["git", "status", "--porcelain", "--untracked-files=all",
                                        "--", "src", "lib", "rt", "qa/profile", "qa/ffi",
@@ -71,8 +73,7 @@ def analyze(args, work, report):
     report["compiler_sha256"] = sha(COMPILER)
     report["target"] = run([clang, "-dumpmachine"])
     report["llvm_version"] = run([clang, "--version"]).partition("\n")[0]
-    if (platform.system() != "Linux" or platform.machine() != "x86_64" or
-            not re.fullmatch(r"x86_64-.*linux-gnu", report["target"])):
+    if not re.fullmatch(r"x86_64-.*linux-gnu", report["target"]):
         raise NotImplementedError("native stack target is Linux x86-64 SysV GNU")
     report["tools"] = {tool: run([tool, "--version"]).partition("\n")[0] for tool in [opt, objdump]}
     if not report["tools"][objdump].startswith("GNU objdump"):
@@ -157,7 +158,11 @@ join:
               "-fno-stack-protector", "-Wno-override-module"]
     opts["app"] = [level, *common]
     opts["runtime"] = ["-O1", "-fno-inline", f"-DFAST_POOL_SIZE={effects.POOL}ULL", *common]
-    opts["link"] = ["-Wl,--gc-sections", "-Wl,-u," + args.entry]
+    # Keep every public root, in stable order, so per-entry evidence for
+    # the same source and options can cover one identical final image.
+    roots = sorted(m[2] for line in ir.splitlines()
+                   if (m := effects.DEF.fullmatch(line)) and not m[1])
+    opts["link"] = ["-Wl,--gc-sections"] + ["-Wl,-u," + name for name in roots]
     run([clang, *opts["app"], "-c", "app.ll", "-o", "app.o"], work)
     run([clang, *opts["runtime"], "-c", rt, "-o", "rt.o"], work)
     run([clang, *opts["link"], "app.o", "rt.o", "-o", "image"], work)
