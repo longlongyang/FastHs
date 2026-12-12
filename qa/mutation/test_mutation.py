@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from mutants import CRITICAL
-from run import ROOT, classify, controls_passed, status
+from run import ROOT, classify, controls_passed, require_unchanged, status
 from translation import check_alive, instruction_stream
 
 GOOD = ("mircheck selftest: 20/20 rejected as expected\n"
@@ -51,6 +51,14 @@ class MutantTests(unittest.TestCase):
         self.assertFalse(controls_passed(result(out=GOOD.replace("20/20", "19/20"))))
         self.assertFalse(controls_passed(result(out=GOOD.replace("20/20", "19/19"))))
         self.assertFalse(controls_passed(result(out=GOOD, err="runtime error")))
+
+    def test_mid_campaign_rebuild_fails_closed(self):
+        report = {"compiler_sha256": "one", "mutants": [{"module": "Mir.hs", "original_sha256": "two"}]}
+        with patch("run.digest", side_effect=["one", "two"]):
+            require_unchanged(report)
+        for changed in (["other"], ["one", "different"]):
+            with patch("run.digest", side_effect=changed), self.assertRaises(ValueError):
+                require_unchanged(report)
 
     def test_incomplete_checks(self):
         report = {"critical": 1, "detected": 1, "control": {"status": "dynamically_tested"},

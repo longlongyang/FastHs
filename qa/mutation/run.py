@@ -101,6 +101,16 @@ def status(report):
     return "dynamically_tested"
 
 
+def require_unchanged(report):
+    if digest(FHS) != report["compiler_sha256"]:
+        raise ValueError("compiler changed during mutation campaign")
+    for item in report["mutants"]:
+        if "original_sha256" in item:
+            path = ROOT / "src/Fhs" / item["module"]
+            if digest(path) != item["original_sha256"]:
+                raise ValueError(f"{item['module']} changed during mutation campaign")
+
+
 def main():
     from translation import verify
     parser = argparse.ArgumentParser(description=__doc__)
@@ -118,6 +128,7 @@ def main():
             report["compiler_sha256"] = digest(FHS)
             report.update(campaign(work))
             report.update(verify(work, FHS, execute))
+            require_unchanged(report)
             report["status"] = status(report)
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         report.update(status="failed", error=str(exc))
