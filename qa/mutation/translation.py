@@ -112,6 +112,28 @@ def check_alive(work, execute):
             "verifier_sha256": hashlib.sha256(Path(tv).read_bytes()).hexdigest()}
 
 
+def undef_control(work, execute):
+    """Only undef distinguishes the two directions. Concrete i4 doubles coincide."""
+    tv = shutil.which(os.environ.get("ALIVE_TV", "alive-tv"))
+    if not tv:
+        return {"status": "pending", "reason": "alive-tv unavailable"}
+    result = {"status": "failed", "checks": {}, "options": ["--always-verify"],
+              "verifier_sha256": hashlib.sha256(Path(tv).read_bytes()).hexdigest()}
+    for op, rhs in (("add", "%x"), ("mul", "2")):
+        (work / (op + ".ll")).write_text(
+            f"define i4 @double(i4 %x) {{\n  %d = {op} i4 %x, {rhs}\n  ret i4 %d\n}}\n", encoding="utf-8")
+    for src, tgt, expected in (("add", "mul", (1, 0, 0, 0)), ("mul", "add", (0, 1, 0, 0))):
+        proc = execute(work, [tv, *result["options"], src + ".ll", tgt + ".ll"], timeout=60)
+        rows = SUMMARY.findall(proc.stdout)
+        result["checks"][src] = dict(exit_code=proc.returncode, summary=rows, detail=proc.stdout[-2000:],
+                                      stderr=proc.stderr[-2000:])
+        if (proc.returncode or proc.stderr or len(rows) != 1 or tuple(map(int, rows[0])) != expected
+                or (src == "mul" and "i4 %x = undef" not in proc.stdout)):
+            return result
+    result["status"] = "dynamically_tested"
+    return result
+
+
 def llvm_tool(name):
     config = os.environ.get(name.upper().replace("-", "_"))
     if config:
@@ -182,4 +204,8 @@ def verify(work, fhs, execute):
         else:
             status = "pending"
         summary[checker] = {"status": status, "kernels": checks}
+    control = undef_control(work, execute)
+    summary["alive2"]["undef_control"] = control
+    if control["status"] != "dynamically_tested" and summary["alive2"]["status"] == "formally_proven":
+        summary["alive2"]["status"] = "failed"
     return summary

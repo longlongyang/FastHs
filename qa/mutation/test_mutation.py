@@ -2,12 +2,13 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
 from mutants import CRITICAL
 from run import ROOT, classify, controls_passed, require_unchanged, status
-from translation import check_alive, instruction_stream
+from translation import check_alive, instruction_stream, undef_control
 
 GOOD = ("mircheck selftest: 20/20 rejected as expected\n"
         "mutation controls passed\n")
@@ -83,6 +84,17 @@ class TranslationTests(unittest.TestCase):
                       IR.replace("i64 %x,", "i64 noundef %x,"), IR.replace("i64", "i32")):
             with self.assertRaises(ValueError):
                 instruction_stream(other, "Arithmetic_mix")
+
+    def test_undef_control_requires_a_real_undef_witness(self):
+        good = "Summary:\n  1 correct transformations\n  0 incorrect transformations\n" \
+               "  0 failed-to-prove transformations\n  0 Alive2 errors\n"
+        wrong = good.replace("1 correct", "0 correct").replace("0 incorrect", "1 incorrect")
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {"ALIVE_TV": sys.executable}):
+            for verdict, expected in ((good, "failed"), (wrong, "failed"),
+                                      ("i4 %x = undef\n" + wrong, "dynamically_tested")):
+                calls = iter([result(out=good), result(out=verdict)])
+                report = undef_control(Path(directory), lambda *a, **kw: next(calls))
+                self.assertEqual(report["status"], expected)
 
     def test_alive2_uses_summary_and_control(self):
         def summary(ok, bad, unknown=0):

@@ -304,6 +304,15 @@ def mutation(data, compiler, alive):
                 and re.fullmatch(r"fh\d+_" + re.escape(name), ir["function"])
                 and set(hashes) == {"before", "after", "wrong"} and all(map(digest, hashes.values()))
                 and hashes["wrong"] != hashes["before"], "unbound kernel " + name)
+    if alive:
+        control = data["alive2"].get("undef_control", {})
+        checks = control.get("checks", {})
+        require(control.get("status") == DYNAMIC and control.get("options") == ["--always-verify"]
+                and set(checks) == {"add", "mul"}
+                and all(v["exit_code"] == 0 and v["stderr"] == "" for v in checks.values())
+                and checks["add"]["summary"] == [["1", "0", "0", "0"]]
+                and checks["mul"]["summary"] == [["0", "1", "0", "0"]]
+                and "i4 %x = undef" in checks["mul"]["detail"], "incomplete Alive2 undef control")
     for tool in (["z3", "alive2"] if alive else ["z3"]):
         kernels = data[tool]["kernels"]
         require(tool in data["required_provers"] and data[tool]["status"] == PROVEN and set(kernels) == names
@@ -315,7 +324,7 @@ def mutation(data, compiler, alive):
                         {"before": "unsat", "after": "unsat", "wrong": "sat"}, "missing solver control")
             else:
                 checks = kernel["checks"]
-                require(digest(kernel["verifier_sha256"])
+                require(digest(kernel["verifier_sha256"]) and kernel["verifier_sha256"] == control["verifier_sha256"]
                         and checks["after"]["exit_code"] == checks["wrong"]["exit_code"] == 0
                         and checks["after"]["summary"] == [["1", "0", "0", "0"]]
                         and checks["wrong"]["summary"] == [["0", "1", "0", "0"]], "missing Alive2 control")
