@@ -27,6 +27,11 @@ extern char **environ;
 #define FAST_POOL_SIZE (1024ULL * 1024ULL * 1024ULL)
 #endif
 
+/* Pool offsets, differences, and the extra bytes for rounding must fit
+   the 64-bit target ABI. Neither a zero pool nor a wrapped -D is valid. */
+_Static_assert(sizeof(size_t) == 8 && sizeof(void *) == 8, "64-bit target required");
+_Static_assert(FAST_POOL_SIZE > 0 && FAST_POOL_SIZE <= PTRDIFF_MAX, "invalid FAST_POOL_SIZE");
+
 #define MAX_REGION_DEPTH 256
 #define MAX_FD_SLOTS     64
 #define FD_BUF_SIZE      65536
@@ -61,7 +66,7 @@ typedef struct {
 #if defined(_WIN32) || (defined(__APPLE__) && FAST_POOL_SIZE >= 2147483648ULL)
 static unsigned char *fast_pool;
 #else
-static unsigned char fast_pool[FAST_POOL_SIZE];
+_Alignas(8) static unsigned char fast_pool[FAST_POOL_SIZE];
 #endif
 static FastRegion reg_stack[MAX_REGION_DEPTH];
 int64_t fast_rt_region_depth = 0;
@@ -94,7 +99,7 @@ static size_t cstr_len(const char *s) {
     return n;
 }
 
-typedef struct __attribute__((packed)) { uint64_t v; } FastU64U;
+typedef struct __attribute__((packed, may_alias)) { uint64_t v; } FastU64U;
 
 static void copy_bytes(char *dst, const char *src, size_t n) {
     size_t i = 0;
@@ -106,8 +111,33 @@ static void copy_bytes(char *dst, const char *src, size_t n) {
     }
 }
 
+static void move_bytes(char *dst, const char *src, size_t n) {
+    if (dst == src || !n) return;
+    if ((uintptr_t)dst > (uintptr_t)src && (uintptr_t)dst - (uintptr_t)src < n) {
+        while (n) { n--; dst[n] = src[n]; }
+    } else if ((uintptr_t)src > (uintptr_t)dst && (uintptr_t)src - (uintptr_t)dst < n) {
+        for (size_t i = 0; i < n; i++) dst[i] = src[i];
+    } else {
+        copy_bytes(dst, src, n);
+    }
+}
+
 extern int fast_main(int32_t argc, char **argv);
 __attribute__((noreturn)) void fast_rt_panic(const char *msg);
+
+#ifdef FAST_RT_TRACK
+/* Diagnostic builds pair this C runtime with qa/runtime/instrument.py.
+   No allocator, I/O hook, sanitizer runtime or counter in normal builds. */
+static void tracked_finish(int error);
+#else
+#define tracked_finish(error) ((void)0)
+#endif
+
+static int run_main(int32_t argc, char **argv) {
+    int result = fast_main(argc, argv);
+    tracked_finish(0);
+    return result;
+}
 
 #ifdef _WIN32
 #include "windows.inc"
@@ -119,7 +149,7 @@ __attribute__((noreturn)) void fast_rt_panic(const char *msg);
 typedef char PathChar;
 
 int main(int argc, char **argv) {
-    return fast_main(argc, argv);
+    return run_main(argc, argv);
 }
 #endif
 
@@ -201,6 +231,7 @@ static void begin_panic(void) {
     static atomic_flag reporting = ATOMIC_FLAG_INIT;
     while (atomic_flag_test_and_set_explicit(&reporting, memory_order_relaxed)) {}
     fast_rt_flush();
+    tracked_finish(1);
 }
 
 __attribute__((noreturn))
@@ -224,10 +255,68 @@ void fast_rt_panic_str(const char *p, int64_t len) {
 __attribute__((noreturn))
 void fast_rt_exit(int64_t code) {
     fast_rt_flush();
+    tracked_finish(0);
     _exit((int)code);
 }
 
+#ifdef FAST_RT_TRACK
+#if defined(FAST_RT_ASAN)
+#include <sanitizer/asan_interface.h>
+_Static_assert(FAST_POOL_SIZE % 8 == 0, "ASan tracking needs whole shadow granules");
+#elif defined(FAST_RT_MSAN)
+#include <sanitizer/msan_interface.h>
+#endif
+
+static struct {
+    int64_t allocations, inline_allocations, peak, depth, stack_sample;
+    uintptr_t initial_sp;
+} stats;
+
+/* Owner-thread samples at region and allocator boundaries only. No claim
+   about unsampled calls, worker stacks, or native stack upper bounds. */
+static __attribute__((noinline)) void sample_stack(void) {
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
+    uintptr_t delta = sp > stats.initial_sp ? sp - stats.initial_sp : stats.initial_sp - sp;
+    if (delta > (uintptr_t)stats.stack_sample) stats.stack_sample = (int64_t)delta;
+}
+
+static void track_alloc(void *base, int64_t size) {
+    sample_stack();
+    if (stats.allocations == INT64_MAX) fast_rt_panic("allocation counter overflow");
+    stats.allocations++;
+    int64_t pos = fast_rt_cur_ptr - fast_pool;
+    if (pos > stats.peak) stats.peak = pos;
+#if defined(FAST_RT_ASAN)
+    __asan_unpoison_memory_region(base, size ? (size_t)size : 8u);
+#elif defined(FAST_RT_MSAN)
+    __msan_allocated_memory(base, size ? (size_t)size : 8u);
+#else
+    (void)base; (void)size;
+#endif
+}
+
+/* Called only on the successful LLVM fast path. The fallback is already
+   counted in fast_rt_alloc. Reconcile both paths against the active region. */
+void fast_rt_track_inline(void *base, int64_t size) {
+    if (!fast_rt_region_depth || size < 0) fast_rt_panic("invalid tracked allocation");
+    FastRegion *r = &reg_stack[fast_rt_region_depth - 1];
+    uintptr_t pos = (uintptr_t)base - (uintptr_t)fast_pool;
+    size_t req = size ? ((size_t)size + 7u) & ~(size_t)7u : 8u;
+    if ((pos & 7u) || pos < r->start || pos > r->limit || req > r->limit - pos ||
+        fast_rt_cur_ptr != fast_pool + pos + req)
+        fast_rt_panic("invalid tracked allocation");
+    track_alloc(base, size);
+    stats.inline_allocations++;
+}
+#else
+#define track_alloc(base, size) ((void)0)
+#endif
+
 void fast_rt_init(int32_t argc, char **argv) {
+#ifdef FAST_RT_TRACK
+    stats.allocations = stats.inline_allocations = stats.peak = stats.depth = stats.stack_sample = 0;
+    stats.initial_sp = (uintptr_t)__builtin_frame_address(0);
+#endif
     g_argc = argc;
     g_argv = argv;
     fast_rt_region_depth = 0;
@@ -303,12 +392,27 @@ void fast_rt_region_enter(int64_t cap) {
     reg_stack[fast_rt_region_depth].limit = start + (size_t)cap;
     fast_rt_region_depth++;
     sync_region_ptrs();
+#ifdef FAST_RT_TRACK
+    sample_stack();
+    if (fast_rt_region_depth > stats.depth) stats.depth = fast_rt_region_depth;
+#ifdef FAST_RT_ASAN
+    /* Unallocated bytes (including alignment padding) stay inaccessible.
+       Only the allocations below and the LLVM hook unpoison live payloads. */
+    if (fast_rt_region_depth == 1 && !stats.allocations)
+        __asan_poison_memory_region(fast_pool, FAST_POOL_SIZE);
+#endif
+#endif
 }
 
 void fast_rt_region_exit(void) {
     if (fast_rt_region_depth <= 0) {
         fast_rt_panic("region stack underflow");
     }
+#if defined(FAST_RT_TRACK) && defined(FAST_RT_ASAN)
+    size_t start = reg_stack[fast_rt_region_depth - 1].start;
+    size_t end = ((size_t)(fast_rt_cur_ptr - fast_pool) + 7u) & ~(size_t)7u;
+    __asan_poison_memory_region(fast_pool + start, end - start);
+#endif
     fast_rt_region_depth--;
     sync_region_ptrs();
 }
@@ -341,6 +445,7 @@ void *fast_rt_alloc(int64_t size) {
     if (avail < next_aligned) avail = next_aligned;
     fast_rt_cur_end = fast_pool + avail;
 #endif
+    track_alloc(ptr, size);
     return ptr;
 }
 
@@ -349,8 +454,9 @@ static inline __attribute__((always_inline)) void *fast_alloc_inline(int64_t siz
         size_t req = (size == 0) ? 8u : (((size_t)size + 7u) & ~(size_t)7u);
         unsigned char *p = fast_rt_cur_ptr;
         unsigned char *end = fast_rt_cur_end;
-        if (__builtin_expect((size_t)(end - p) >= req, 1)) {
+        if (__builtin_expect(p && (size_t)(end - p) >= req, 1)) {
             fast_rt_cur_ptr = p + req;
+            track_alloc(p, size);
             return (void *)p;
         }
     }
@@ -427,6 +533,28 @@ static size_t format_int(int64_t x, char *out) {
     copy_bytes(out, p, len);
     return len;
 }
+
+#ifdef FAST_RT_TRACK
+static void tracked_finish(int error) {
+    char line[384];
+    size_t len = 0;
+#define FIELD(key, val) do { \
+    copy_bytes(line + len, key, sizeof(key) - 1); \
+    len += sizeof(key) - 1; \
+    len += format_int(val, line + len); \
+} while (0)
+    FIELD("FASTHS_METRICS {\"allocations\":", stats.allocations);
+    FIELD(",\"inline_allocations\":", stats.inline_allocations);
+    FIELD(",\"region_peak_bytes\":", stats.peak);
+    FIELD(",\"region_max_depth\":", stats.depth);
+    FIELD(",\"stack_sample_bytes\":", stats.stack_sample);
+    FIELD(",\"errors\":", error);
+#undef FIELD
+    line[len++] = '}';
+    line[len++] = '\n';
+    write_all(2, line, len);
+}
+#endif
 
 void fast_rt_put_str(int64_t fd, const char *p, int64_t len) {
     if (len > 0) {
@@ -560,7 +688,10 @@ int64_t fast_rt_open_out(const char *p, int64_t len) {
     if (fd < 0) {
         fast_rt_panic("openOut: cannot open file for writing");
     }
-    find_or_alloc_slot(fd);
+    if (!find_or_alloc_slot(fd)) {
+        os_close(fd);
+        fast_rt_panic("openOut: handle capacity exceeded");
+    }
     return (int64_t)fd;
 }
 
@@ -641,6 +772,7 @@ void fast_rt_str_slice(FastStr *out, const char *p, int64_t len, int64_t off, in
 }
 
 int8_t fast_rt_str_eq(const char *p1, int64_t l1, const char *p2, int64_t l2) {
+    if (l1 < 0 || l2 < 0) fast_rt_panic("strEq: invalid length");
     if (l1 != l2) return 0;
     if (p1 == p2) return 1;
     size_t n = (size_t)l1, i = 0;
@@ -654,6 +786,7 @@ int8_t fast_rt_str_eq(const char *p1, int64_t l1, const char *p2, int64_t l2) {
 }
 
 int64_t fast_rt_str_cmp(const char *p1, int64_t l1, const char *p2, int64_t l2) {
+    if (l1 < 0 || l2 < 0) fast_rt_panic("strCmp: invalid length");
     if (p1 == p2) return (l1 < l2) ? -1 : (l1 > l2 ? 1 : 0);
     size_t n = (size_t)((l1 < l2) ? l1 : l2), i = 0;
     for (; i + 8u <= n; i += 8u) {
@@ -679,6 +812,7 @@ int64_t fast_rt_str_cmp(const char *p1, int64_t l1, const char *p2, int64_t l2) 
 
 void fast_rt_str_append(FastStr *out, const char *p1, int64_t l1, const char *p2, int64_t l2) {
     if (l1 < 0 || l2 < 0) fast_rt_panic("strAppend: invalid length");
+    if (l2 > INT64_MAX - l1) fast_rt_panic("strAppend: length overflow");
     int64_t tot = l1 + l2;
     char *buf = (char *)fast_alloc_inline(tot);
     if (l1 > 0) copy_bytes(buf, p1, (size_t)l1);
@@ -703,10 +837,20 @@ void fast_rt_str_alloc(FastStr *out, int64_t len) {
     out->len = len;
 }
 
+/* A checked Str can be a slice of a live outer-region allocation. Bounds
+   come from the Str itself. Raw external addresses are not Str builders. */
+static void check_writable_str(const char *p, int64_t len) {
+    uintptr_t offset = (uintptr_t)p - (uintptr_t)fast_pool;
+    if (!fast_rt_region_depth || offset > (uintptr_t)(fast_rt_cur_ptr - fast_pool) ||
+        (uint64_t)len > (uintptr_t)(fast_rt_cur_ptr - fast_pool) - offset)
+        fast_rt_panic("Str destination outside active regions");
+}
+
 void fast_rt_str_poke(const char *p, int64_t len, int64_t idx, int64_t ch) {
     if (idx < 0 || idx >= len) {
         fast_rt_panic("strPoke: index out of bounds");
     }
+    check_writable_str(p, len);
     ((char *)p)[idx] = (char)(ch & 0xFF);
 }
 
@@ -715,7 +859,8 @@ void fast_rt_str_copy(const char *dp, int64_t dlen, int64_t off, const char *sp,
         fast_rt_panic("strCopy: bounds out of range");
     }
     if (slen > 0) {
-        copy_bytes((char *)dp + off, sp, (size_t)slen);
+        check_writable_str(dp, dlen);
+        move_bytes((char *)dp + off, sp, (size_t)slen);
     }
 }
 

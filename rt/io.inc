@@ -66,13 +66,16 @@ int64_t fast_rt_open_mode(const char *p, int64_t len, int64_t mode) {
     int fd = os_open_mode(path, (int)mode);
     if (fd < 0) return -1;
     FdSlot *s = find_or_alloc_slot(fd);
-    if (s) {
-        s->mode = (int)mode;
-        s->buf_mode = 2; /* BlockBuffering */
-        s->buf_size = 0;
-        s->unget_ch = -1;
-        s->eof_flag = 0;
+    if (!s) {
+        os_close(fd);
+        errno = EMFILE;
+        return -1;
     }
+    s->mode = (int)mode;
+    s->buf_mode = 2; /* BlockBuffering */
+    s->buf_size = 0;
+    s->unget_ch = -1;
+    s->eof_flag = 0;
     return (int64_t)fd;
 }
 
@@ -124,6 +127,15 @@ int8_t fast_rt_h_is_eof(int64_t fd64) {
     return 0;
 }
 
+static char *grow_buffer(char *buf, int64_t len, int64_t *capacity) {
+    if (*capacity <= 0 || *capacity > INT64_MAX / 2 || len < 0 || len > *capacity)
+        fast_rt_panic("input buffer capacity exceeded");
+    *capacity *= 2;
+    char *next = (char *)fast_rt_alloc(*capacity);
+    copy_bytes(next, buf, (size_t)len);
+    return next;
+}
+
 void fast_rt_h_get_line(FastStr *out, int64_t fd64) {
     int fd = (int)fd64;
     int64_t cap = 128;
@@ -141,11 +153,7 @@ void fast_rt_h_get_line(FastStr *out, int64_t fd64) {
         }
         if (b == '\n') break;
         if (len >= cap) {
-            int64_t ncap = cap * 2;
-            char *nbuf = (char *)fast_rt_alloc(ncap);
-            copy_bytes(nbuf, buf, (size_t)len);
-            buf = nbuf;
-            cap = ncap;
+            buf = grow_buffer(buf, len, &cap);
         }
         buf[len++] = (char)b;
     }
@@ -163,11 +171,7 @@ void fast_rt_h_get_contents(FastStr *out, int64_t fd64) {
     if (fd == 0) {
         while (in_pos < in_len) {
             if (len >= cap) {
-                int64_t ncap = cap * 2;
-                char *nbuf = (char *)fast_rt_alloc(ncap);
-                copy_bytes(nbuf, buf, (size_t)len);
-                buf = nbuf;
-                cap = ncap;
+                buf = grow_buffer(buf, len, &cap);
             }
             buf[len++] = in_buf[in_pos++];
         }
@@ -181,11 +185,7 @@ void fast_rt_h_get_contents(FastStr *out, int64_t fd64) {
     }
     while (1) {
         if (len >= cap) {
-            int64_t ncap = cap * 2;
-            char *nbuf = (char *)fast_rt_alloc(ncap);
-            copy_bytes(nbuf, buf, (size_t)len);
-            buf = nbuf;
-            cap = ncap;
+            buf = grow_buffer(buf, len, &cap);
         }
         int64_t r;
         do {
@@ -304,6 +304,7 @@ void fast_rt_io_raise(int64_t kind, int64_t h,
                       const char *file, int64_t fLen) {
     if (io_try_depth <= 0) {
         fast_rt_flush();
+        tracked_finish(1);
         if (lLen > 0) { write_all(2, loc, (size_t)lLen); write_all(2, ": ", 2); }
         if (fLen > 0) { write_all(2, file, (size_t)fLen); write_all(2, ": ", 2); }
         if (mLen > 0) write_all(2, msg, (size_t)mLen);
@@ -326,22 +327,25 @@ void fast_rt_io_err_msg(FastStr *out)  { out->ptr = io_err_msg;  out->len = io_e
 void fast_rt_io_err_file(FastStr *out) { out->ptr = io_err_file; out->len = io_err_file_len; }
 
 /* Raw FFI memory helpers (zero libc dependencies) */
+static void check_memory_range(int64_t addr, int64_t n) {
+    /* Raw pointers require a trusted live object and extent. Reject cases
+       that cannot denote any valid range, even on that assumption. */
+    if (n < 0 || (n && (!addr || (uint64_t)n > UINTPTR_MAX - (uintptr_t)addr)))
+        fast_rt_panic("invalid FFI memory range");
+}
+
 void fast_rt_copy_mem(int64_t dst, int64_t src, int64_t n) {
-    if (n > 0) copy_bytes((char *)(uintptr_t)dst, (const char *)(uintptr_t)src, (size_t)n);
+    check_memory_range(dst, n);
+    check_memory_range(src, n);
+    move_bytes((char *)(uintptr_t)dst, (const char *)(uintptr_t)src, (size_t)n);
 }
 
 void fast_rt_move_mem(int64_t dst, int64_t src, int64_t n) {
-    if (n <= 0 || dst == src) return;
-    unsigned char *d = (unsigned char *)(uintptr_t)dst;
-    const unsigned char *s = (const unsigned char *)(uintptr_t)src;
-    if ((uintptr_t)d < (uintptr_t)s) {
-        for (int64_t i = 0; i < n; i++) d[i] = s[i];
-    } else {
-        for (int64_t i = n - 1; i >= 0; i--) d[i] = s[i];
-    }
+    fast_rt_copy_mem(dst, src, n);
 }
 
 void fast_rt_fill_mem(int64_t dst, int64_t byte_val, int64_t n) {
+    check_memory_range(dst, n);
     unsigned char *d = (unsigned char *)(uintptr_t)dst;
     unsigned char v = (unsigned char)(byte_val & 0xFF);
     for (int64_t i = 0; i < n; i++) d[i] = v;

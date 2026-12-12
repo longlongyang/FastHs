@@ -29,7 +29,7 @@ static inline __attribute__((always_inline)) int64_t list_count(FastList xs, siz
 }
 
 static inline __attribute__((always_inline)) char *list_storage(int64_t capacity, size_t stride) {
-    if (__builtin_expect(capacity < 1 || capacity > INT64_MAX / 2, 0))
+    if (__builtin_expect(capacity < 1 || capacity > INT64_MAX / 2 || !stride, 0))
         fast_rt_panic("region capacity exceeded");
     size_t bytes;
     if (__builtin_expect((uint64_t)capacity <= 0x10000000ULL && stride <= 0x100000ULL, 1)) {
@@ -39,16 +39,7 @@ static inline __attribute__((always_inline)) char *list_storage(int64_t capacity
             fast_rt_panic("region capacity exceeded");
         bytes = sizeof(ListArray) + (size_t)capacity * stride;
     }
-    size_t req = (bytes + 7u) & ~(size_t)7u;
-    unsigned char *p = fast_rt_cur_ptr;
-    unsigned char *end = fast_rt_cur_end;
-    ListArray *a;
-    if (__builtin_expect((size_t)(end - p) >= req, 1)) {
-        fast_rt_cur_ptr = p + req;
-        a = (ListArray *)p;
-    } else {
-        a = (ListArray *)fast_rt_alloc((int64_t)bytes);
-    }
+    ListArray *a = (ListArray *)fast_alloc_inline((int64_t)bytes);
     a->capacity = capacity;
     a->owner = fast_rt_region_depth;
     return (char *)(a + 1);
