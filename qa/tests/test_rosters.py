@@ -129,7 +129,18 @@ class Rosters(unittest.TestCase):
                       invalid=0, survived=0, pending=0, critical=len(rows), detected=len(rows),
                       required_provers=["z3", "alive2"], z3=dict(status=e.PROVEN, kernels=z3),
                       alive2=dict(status=e.PROVEN, kernels=alive))
+        undef = dict(status=e.DYNAMIC, verifier_sha256=HASH, options=["--always-verify"], checks={
+            "add": dict(exit_code=0, stderr="", summary=[["1", "0", "0", "0"]]),
+            "mul": dict(exit_code=0, stderr="", summary=[["0", "1", "0", "0"]], detail="i4 %x = undef")})
+        with self.assertRaisesRegex(ValueError, "undef"):
+            e.mutation(report, HASH, True)
+        report["alive2"]["undef_control"] = undef
         e.mutation(report, HASH, True)
+        for field, value in (("options", ["--disable-undef-input"]), ("verifier_sha256", OTHER)):
+            bad = copy.deepcopy(report)
+            bad["alive2"]["undef_control"][field] = value
+            with self.assertRaisesRegex(ValueError, "Alive2"):
+                e.mutation(bad, HASH, True)
         for key, value in (("name", "other"), ("status", "survived"), ("mutation_sha256", HASH),
                            ("original_sha256", OTHER), ("exit_code", -9), ("detail", "crashed")):
             with self.subTest(field=key), self.assertRaises(ValueError):
