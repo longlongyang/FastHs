@@ -16,6 +16,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 STREAM = ROOT / "qa/profile/zero.hs"
+OBJECTS = ("rt/fastrt.o", "rt/parallel.o")
 RUNTIME = ("fastrt.c", "list.ll", "list.inc", "io.inc", "float.inc")
 INPUTS = ("bootstrap/fhs.ll.gz", "qa/ffi/contracts.json",
           *("rt/" + name for name in (*RUNTIME, "parallel.c", "parallel_cpu.inc", "fhs_winenv.c", "windows.inc")))
@@ -94,6 +95,12 @@ def verify_folder(folder, commit):
             "missing toolchain")
     if report["level"] in {"release", "native", "soak", "shard"}:
         bootstrap = report["properties"].get("bootstrap", {})
+        objects = bootstrap.get("runtime_objects", {})
+        require(set(objects) == set(OBJECTS) and all(map(digest, objects.values())),
+                "missing runtime object identity")
+        build = (["pwsh", "-NoProfile", "-File", "bootstrap/build.ps1", "-Check"]
+                 if report["host"] == "Windows-amd64" else ["make", "-B", "bootstrap-check", "all"])
+        require(bootstrap.get("command") == build, "no clean bootstrap build")
         tcb = report["trusted_components"]
         require(tcb["status"] == "trusted_assumption" and report["input_preconditions"]
                 and all(tcb["files"].get(path) == sha(ROOT / path) for path in INPUTS),
