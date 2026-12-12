@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 
+import corpus
 import evidence as e
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -181,8 +182,11 @@ class Job:
                    "--shard-index", str(index)]
             for k, num in totals.items():
                 cmd += ["--" + k, str(num)]
-            self.json_step("semantics", cmd, lambda data: e.semantics(data, compiler, totals, shards, index, seed),
-                           switch="--out", timeout=20000)
+            def validate_campaign(data):
+                e.semantics(data, compiler, totals, shards, index, seed)
+                corpus.audit(data, seed, totals, shards, index)
+
+            self.json_step("semantics", cmd, validate_campaign, switch="--out", timeout=20000)
 
     @staticmethod
     def check_units(log):

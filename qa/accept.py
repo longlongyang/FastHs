@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+import corpus
 import evidence as e
 import gate
 
@@ -51,6 +52,7 @@ def check_release(directory, report):
 
 def collect(parts, commit):
     jobs = {}
+    distinct = {k: set() for k in e.COUNTS}
     native = set()
     shards, digests, tools = set(), set(), set()
     images = set()
@@ -84,6 +86,7 @@ def collect(parts, commit):
                 i = data["shard_index"]
                 e.require(type(i) is int and 0 <= i < e.SHARDS and i not in shards, "duplicate or invalid shard")
                 e.semantics(data, report["artifact_sha256"], e.COUNTS, e.SHARDS, i, e.SEED)
+                corpus.audit(data, e.SEED, e.COUNTS, e.SHARDS, i, distinct)
                 key += "-" + str(i)
                 e.require(data["digest"] not in digests, "duplicate input corpus")
                 digests.add(data["digest"])
@@ -114,13 +117,14 @@ def collect(parts, commit):
              tuple(sorted(r["properties"]["bootstrap"]["runtime_objects"].items())))
             for r in jobs.values() if r["host"] == "Linux-x86_64"}) > 1:
         problems.append("inconsistent validation toolchain")
-    if not missing and (totals != e.COUNTS or native != e.TARGETS or len(images) != 1
+    unique = {k: len(v) for k, v in distinct.items()}
+    if not missing and (unique != e.COUNTS or totals != e.COUNTS or native != e.TARGETS or len(images) != 1
                         or len(shards) != e.SHARDS or set(jobs) != expected):
         problems.append("incomplete coverage")
     status = "failed" if problems else "pending" if missing or pending else e.DYNAMIC
     return {"kind": "release-acceptance", "source_commit": commit, "status": status, "errors": problems,
             "missing": missing, "pending": pending, "manifest_sha256": evidence, "totals": dict(totals),
-            "hosts": sorted(native), "coverage": dict(coverage), "release_certified": status == e.DYNAMIC,
+            "distinct_sources": unique, "hosts": sorted(native), "coverage": dict(coverage), "release_certified": status == e.DYNAMIC,
             "scope": "engineering acceptance only, Linux x86-64 resource profile, synthetic event workload",
             "execution_time": "unknown"}
 
