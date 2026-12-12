@@ -8,7 +8,8 @@ compiler diagnostics, unexpected exits, and incomplete coverage fail the gate.
 The probe compares the declarations and definitions emitted by FastHs with
 Clang's independent C lowering on the same host. It then runs linked native
 calls at all three optimization levels. Coverage includes signed and unsigned
-narrow values, dynamic calls, floats, doubles, integer register spills, a
+narrow values, nested newtypes and aliases, recursive type rejection,
+dynamic calls, floats, doubles, integer register spills, a
 borrowed two-element array and callbacks into FastHs. The contract in
 `probes.json` describes these test fixtures only. No production foreign
 function is approved by this suite. Host-dependent C aliases such as

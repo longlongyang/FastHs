@@ -1,6 +1,20 @@
 module Main where
 import Foreign
 
+type Signed = Int16
+newtype Wrap a = Wrap a
+newtype Small = Small (Wrap Signed)
+newtype Handle a = Handle (Wrap (Ptr a))
+
+unSmall :: Small -> Int
+unSmall (Small (Wrap n)) = fromIntegral n
+
+plusOne :: Small -> Small
+plusOne (Small (Wrap n)) = Small (Wrap (n + 1))
+foreign export ccall "abi_wrapped_plus" plusOne :: Small -> Small
+foreign import ccall "abi_wrapped_neg" wrappedNeg :: Small -> Small
+foreign import ccall "abi_wrapped_ptr" isNull :: Handle Int -> Int
+
 foreign import ccall "abi_i8" sx8 :: Int8 -> Int
 foreign import ccall "abi_i16" sx16 :: Int16 -> Int
 foreign import ccall "abi_u8" zx8 :: Word8 -> Int
@@ -33,6 +47,8 @@ main = withRegion 4096 $ do
   printInt (fromIntegral (invertByte 2))
   printInt (fromIntegral (negateSmall 258))
   printInt (invoke callback (-127))
+  printInt (unSmall (wrappedNeg (Small (Wrap 258))))
+  printInt (isNull (Handle (Wrap nullPtr)))
   p <- mallocArray 2
   pokeElemOff p 0 (70 :: Int)
   q <- mixed (-7) 1.5 65280 (-2.125) (-2147483648) 4294967295 4294967297 8 9 p

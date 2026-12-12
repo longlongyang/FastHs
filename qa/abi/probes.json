@@ -8,10 +8,11 @@
   "lifetime": "call",
   "imports": [
     "abi_i8", "abi_i16", "abi_u8", "abi_u16", "abi_invert", "abi_neg",
-    "abi_mixed", "abi_exports"
+    "abi_mixed", "abi_exports", "abi_wrapped_neg", "abi_wrapped_ptr"
   ],
-  "exports": ["abi_sub16", "abi_byte8", "abi_affine"],
+  "exports": ["abi_sub16", "abi_byte8", "abi_affine", "abi_wrapped_plus"],
   "buffers": {
+    "abi_wrapped_ptr": {"argument": 0, "bytes": 0, "access": "compare_only", "nullable": true},
     "abi_mixed": {
       "argument": 9,
       "bytes": 16,
@@ -21,6 +22,6 @@
       "return_lifetime": "input_region"
     }
   },
-  "callbacks": {"abi_exports": ["abi_sub16", "abi_byte8", "abi_affine"]},
+  "callbacks": {"abi_exports": ["abi_sub16", "abi_byte8", "abi_affine", "abi_wrapped_plus"]},
   "indirect_calls": ["abi_i8"]
 }
