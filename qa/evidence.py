@@ -211,7 +211,12 @@ def application(data, entry, compiler, artifact):
         require(0 <= props[k]["bytes"] <= props[k]["budget"] == bound, "wrong " + k + " budget")
 
 
-def replay(data, compiler, events, seconds):
+def replay(data, compiler, events, seconds, executable):
+    require(data["artifact_sha256"] == sha(executable)
+            and data["replay_c_sha256"] == sha(ROOT / "qa/replay/replay.c")
+            and digest(data["instrumented_ir_sha256"])
+            and data["instrumented_ir_sha256"] != data["llvm_ir_sha256"],
+            "replay artifact or instrumented IR mismatch")
     require(data["kind"] == "stream-replay" and data["status"] == DYNAMIC
             and data["compiler_sha256"] == compiler and data["input_sha256"] == sha(STREAM)
             and digest(data["llvm_ir_sha256"]) and digest(data["artifact_sha256"])
@@ -314,3 +319,32 @@ def mutation(data, compiler, alive):
                         and checks["after"]["exit_code"] == checks["wrong"]["exit_code"] == 0
                         and checks["after"]["summary"] == [["1", "0", "0", "0"]]
                         and checks["wrong"]["summary"] == [["0", "1", "0", "0"]], "missing Alive2 control")
+
+
+def parallel(data, compiler):
+    """Validate the independent control separately from the four clean runs."""
+    if __package__:
+        from .runtime import parallel as probe
+    else:
+        from runtime import parallel as probe
+    require(data["kind"] == "parallel-sanitizers" and data["status"] == DYNAMIC and
+            data["compiler_sha256"] == compiler and digest(data["input_ir_sha256"]) and
+            set(data["cases"]) == set(probe.CASES) and data["passed"] == 4 and data["failed"] == 0,
+            "incomplete parallel evidence")
+    opts = data["options"]
+    require(opts["TSAN_OPTIONS"] in {"halt_on_error=1:exitcode=86", "halt_on_error=1:exitcode=86:symbolize=0"}
+            and opts["ASAN_OPTIONS"] in {"halt_on_error=1", "halt_on_error=1:detect_leaks=0"}
+            and opts["UBSAN_OPTIONS"] == "halt_on_error=1", "unexpected sanitizer options")
+    control = data["controls"]["thread-race"]
+    log = control["diagnostic"].encode()
+    require(control["status"] == DYNAMIC and control["flags"] == probe.flags("thread")
+            and digest(control["artifact_sha256"]) and control["log_sha256"] == probe.digest(log),
+            "unbound parallel control")
+    probe.check_control(control["exit"], log)
+    for name, row in data["cases"].items():
+        tool, case = name.split("-")
+        scopes = ["scheduler"] if case == "runtime" else ["range", "scheduler"]
+        require(row["status"] == DYNAMIC and row["exit"] == 0 and row["flags"] == probe.flags(tool)
+                and row["instrumented"] == scopes and digest(row["artifact_sha256"])
+                and row["log_sha256"] == probe.digest(probe.OUTPUTS[case]),
+                "inconclusive sanitizer result: " + name)

@@ -153,8 +153,8 @@ class Job:
                 self.step("unit-" + suite, [PY, "-m", "unittest", "discover", "-v", "-s", "qa/" + suite],
                           self.check_units)
             self.step("llvm", [os.environ.get("OPT", "opt"), "-passes=verify", "-disable-output", "bin/fhs.ll"])
-            self.step("parallel", ["sh", "tests/sanitize_parallel.sh"],
-                      lambda log: e.require(log.count("parallel runtime OK") == 2, "missing sanitizer run"))
+            self.json_step("parallel", ["qa/runtime/parallel.py"],
+                           lambda data: e.parallel(data, compiler))
             self.step("series", [PY, "tests/check_series.py"],
                       lambda log: e.require("240 series checks matched" in log, "incomplete series checks"))
             n = e.EVENTS if expanded else 10000
@@ -202,13 +202,14 @@ class Job:
         seconds = {"nightly": 15, "soak": e.SOAK}.get(self.args.level, 0)
 
         def verify(data):
-            e.replay(data, compiler, events, seconds)
+            e.replay(data, compiler, events, seconds, self.out / "replay-elf")
             e.require(len({e.sha(self.out / k) for k in e.ENTRIES}) == 1, "different application images")
             for key in e.ENTRIES:
                 app = e.read(self.out / (key + ".json"))
                 e.require(app["llvm_ir_sha256"] == data["llvm_ir_sha256"], "different replay IR")
 
-        self.json_step("replay", ["qa/replay/run.py", "--events", str(events), "--seconds", str(seconds)],
+        self.json_step("replay", ["qa/replay/run.py", "--events", str(events), "--seconds", str(seconds),
+                                  "--keep-executable", self.out / "replay-elf"],
                        verify, timeout=seconds + 900)
 
     def finish(self):

@@ -67,12 +67,19 @@ class Acceptance(unittest.TestCase):
                     llvm_ir_sha256="a"*64, artifact_sha256="b"*64,
                     elapsed_ns=e.SOAK*10**9, required_seconds=e.SOAK, kinds=[e.EVENTS//4]*4,
                     allocations=0, region_peak_bytes=0, region_depth=0)
-        e.replay(data, "A", e.EVENTS, e.SOAK)
+        executable = e.ROOT / "qa/replay/replay.c"
+        data.update(artifact_sha256=e.sha(executable), replay_c_sha256=e.sha(executable),
+                    instrumented_ir_sha256="c"*64)
+        e.replay(data, "A", e.EVENTS, e.SOAK, executable)
+        for delta in (dict(artifact_sha256="b"*64), dict(instrumented_ir_sha256="a"*64),
+                      dict(replay_c_sha256="b"*64)):
+            with self.assertRaisesRegex(ValueError, "artifact"):
+                e.replay(dict(data, **delta), "A", e.EVENTS, e.SOAK, executable)
         for field in ("events", "required_seconds", "elapsed_ns", "allocations", "samples", "required_events"):
             trial = copy.deepcopy(data)
             trial[field] += 1 if field == "allocations" else -1
             with self.assertRaises(ValueError):
-                e.replay(trial, "A", e.EVENTS, e.SOAK)
+                e.replay(trial, "A", e.EVENTS, e.SOAK, executable)
 
     def test_no_unexecuted_tests(self):
         for log in ("", "Ran 0 tests in 0s\nOK", "Ran 5 tests in 1s\nOK (skipped=1)"):

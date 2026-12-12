@@ -142,3 +142,31 @@ class Rosters(unittest.TestCase):
         z3["Zero_step"]["queries"]["before"] = "unknown"
         with self.assertRaisesRegex(ValueError, "solver"):
             e.mutation(report, HASH, True)
+
+    def test_parallel_instrumentation_and_race_witness(self):
+        from runtime import parallel as probe
+        message = ("WARNING: ThreadSanitizer: data race\nWrite of size 4 by main thread\n"
+                   "Previous write of size 4 by thread T1\nSUMMARY: ThreadSanitizer: data race\n")
+        control = dict(status=e.DYNAMIC, flags=probe.flags("thread"), exit=86, artifact_sha256=OTHER,
+                       diagnostic=message, log_sha256=probe.digest(message.encode()))
+        cases = {}
+        for name in probe.CASES:
+            tool, case = name.split("-")
+            cases[name] = dict(status=e.DYNAMIC, flags=probe.flags(tool), exit=0, artifact_sha256=HASH,
+                               log_sha256=probe.digest(probe.OUTPUTS[case]),
+                               instrumented=["scheduler"] if case == "runtime" else ["range", "scheduler"])
+        options = dict(TSAN_OPTIONS="halt_on_error=1:exitcode=86", ASAN_OPTIONS="halt_on_error=1",
+                       UBSAN_OPTIONS="halt_on_error=1")
+        data = dict(kind="parallel-sanitizers", compiler_sha256=HASH, input_ir_sha256=OTHER,
+                    cases=cases, controls={"thread-race": control}, options=options,
+                    status=e.DYNAMIC, passed=4, failed=0)
+        e.parallel(data, HASH)
+        for delta in [dict(instrumented=["scheduler"]), dict(exit=86), dict(log_sha256=HASH),
+                      dict(flags=probe.flags("address"))]:
+            altered = copy.deepcopy(data)
+            altered["cases"]["thread-program"].update(delta)
+            with self.assertRaises(ValueError):
+                e.parallel(altered, HASH)
+        for delta in [dict(diagnostic=""), dict(exit=0), dict(log_sha256=HASH)]:
+            with self.assertRaises(ValueError):
+                e.parallel(dict(data, controls={"thread-race": dict(control, **delta)}), HASH)
