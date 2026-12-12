@@ -247,6 +247,34 @@ ffiLlTy d =
   else if strEq d "void" then "void"
   else "i64"
 
+-- The native C ABI extends narrow integers on x86-64 SysV and Darwin,
+-- including Apple Silicon. Win64 and non-Apple AArch64 do not require it.
+-- Keep the attributes off ordinary MIR operations and internal fastcc calls.
+ffiHostPlatform :: World -> Int
+ffiHostPlatform = _primitive "fast.hostPlatform"
+
+ffiExtendsNarrow :: IO Bool
+ffiExtendsNarrow = do
+  host <- IO ffiHostPlatform
+  return (host == 0 || host == 1)
+
+ffiExtAttr :: Bool -> Str -> Str
+ffiExtAttr extend d =
+  if not extend then ""
+  else if strEq d "i8s" || strEq d "i16s" then "signext"
+  else if strEq d "i8u" || strEq d "i16u" || strEq d "bool" then "zeroext"
+  else ""
+
+ffiParam :: Bool -> Str -> Str
+ffiParam extend d =
+  let attr = ffiExtAttr extend d
+  in if strNull attr then ffiLlTy d else strConcat [ffiLlTy d, " ", attr]
+
+ffiReturn :: Bool -> Str -> Str
+ffiReturn extend d =
+  let attr = ffiExtAttr extend d
+  in if strNull attr then ffiLlTy d else strConcat [attr, " ", ffiLlTy d]
+
 splitFfiSep :: Char -> Str -> [Str]
 splitFfiSep sep s =
   let n = strLen s
@@ -256,8 +284,8 @@ splitFfiSep sep s =
         else go (i + 1) start acc
   in if n == 0 then [] else go 0 0 []
 
-collectFfiDecls :: [MFun] -> [FExport] -> ([Str], [Str], StrMap ())
-collectFfiDecls funs exports =
+collectFfiDecls :: Bool -> [MFun] -> [FExport] -> ([Str], [Str], StrMap ())
+collectFfiDecls extend funs exports =
   let expSet = foldl (\m (FExport cname _ _ _ _) -> smInsert cname () m) smEmpty exports
       addStmts (fSeen, fAcc, gSeen, gAcc) [] = (fSeen, fAcc, gSeen, gAcc)
       addStmts st (s:ss) = addStmts (addStmt st s) ss
@@ -270,7 +298,7 @@ collectFfiDecls funs exports =
                   if smMember cname fSeen || smMember cname expSet then st
                   else
                     let argDs = if strNull argsD then [] else splitFfiSep ',' argsD
-                        decl = strConcat ["declare ", ffiLlTy retD, " @", cname, "(", strJoin ", " (map ffiLlTy argDs), ")"]
+                        decl = strConcat ["declare ", ffiReturn extend retD, " @", cname, "(", strJoin ", " (map (ffiParam extend) argDs), ")"]
                     in (smInsert cname () fSeen, decl : fAcc, gSeen, gAcc)
                 _ -> st
             else if strStartsWith "ffi.addr:" p then
@@ -288,12 +316,12 @@ collectFfiDecls funs exports =
                    (filter (\sym -> not (smMember sym fSeenAll) && not (smMember sym expSet)) (reverse gSymsRev))
   in (reverse fRev, gDecls, fSeenAll)
 
-emitForeignExport :: Int -> StrMap () -> FExport -> IO ()
-emitForeignExport fd fastCc (FExport cname hsFn retD argDs isIO) = do
-  let cParams = map (\(i, d) -> strConcat [ffiLlTy d, " %ca", showInt i]) (zipIdx argDs)
+emitForeignExport :: Int -> Bool -> StrMap () -> FExport -> IO ()
+emitForeignExport fd extend fastCc (FExport cname hsFn retD argDs isIO) = do
+  let cParams = map (\(i, d) -> strConcat [ffiParam extend d, " %ca", showInt i]) (zipIdx argDs)
       llRet = ffiLlTy retD
   hPutStrLn fd ""
-  hPutStrLn fd (strConcat ["define ", llRet, " @", cname, "(", strJoin ", " cParams, ") {"])
+  hPutStrLn fd (strConcat ["define ", ffiReturn extend retD, " @", cname, "(", strJoin ", " cParams, ") {"])
   hPutStrLn fd "entry:"
   let convArg (i, d) =
         let ca = strAppend "%ca" (showInt i)
@@ -343,7 +371,8 @@ emitLLVMToFile width rtDir path prog = do
 emitLLVMToFd :: Int -> Str -> Int -> MProg -> IO (StrMap ())
 emitLLVMToFd width rtDir fd (MProg layouts funs mainFn exports) = do
   emitHeader fd
-  let (ffiFunDecls, ffiGlobDecls, calls) = collectFfiDecls funs exports
+  extend <- ffiExtendsNarrow
+  let (ffiFunDecls, ffiGlobDecls, calls) = collectFfiDecls extend funs exports
   mapM_ (hPutStrLn fd) ffiFunDecls
   mapM_ (hPutStrLn fd) ffiGlobDecls
   if any (\ly -> case listElement ly of { Just _ -> True; Nothing -> False }) layouts
@@ -379,7 +408,7 @@ emitLLVMToFd width rtDir fd (MProg layouts funs mainFn exports) = do
   mapM_ (\(s, (sym, _)) -> if not (strEq sym "@.empty_str") then hPutStrLn fd (emitBytesDef sym s) else return ()) strList
   mapM_ (\(s, (sym, _)) -> hPutStrLn fd (emitStrListDef sym s)) strListDefs
   mapM_ (\(_, tag, sym) -> hPutStrLn fd (emitConstCellDef tag sym)) cellList
-  mapM_ (emitForeignExport fd fastCc) exports
+  mapM_ (emitForeignExport fd extend fastCc) exports
   hPutStrLn fd ""
   hPutStrLn fd "define i32 @fast_main(i32 %argc, ptr %argv) {"
   hPutStrLn fd "entry:"
@@ -1218,6 +1247,7 @@ emitSet fd dst rhs st =
 
 emitFfiCall :: Int -> MVar -> Str -> Bool -> Str -> [Str] -> [Operand] -> EmitState -> IO EmitState
 emitFfiCall fd dst callee isDyn retD argDs ops st0 = do
+  extend <- ffiExtendsNarrow
   (fpVal, realOps, stA) <-
     if isDyn then
       case ops of
@@ -1234,11 +1264,11 @@ emitFfiCall fd dst callee isDyn retD argDs ops st0 = do
           let lt = ffiLlTy d
               (tv, s2) = freshTmp s1
           emitLn fd (strConcat [tv, " = trunc i64 ", v, " to ", lt])
-          return (strConcat [lt, " ", tv], s2)
+          return (strConcat [ffiParam extend d, " ", tv], s2)
         else if strEq d "bool" then do
           let (tv, s2) = freshTmp s1
           emitLn fd (strConcat [tv, " = zext i1 ", v, " to i8"])
-          return (strAppend "i8 " tv, s2)
+          return (strConcat [ffiParam extend d, " ", tv], s2)
         else if strEq d "ptr" then do
           let (tv, s2) = freshTmp s1
           emitLn fd (strConcat [tv, " = inttoptr i64 ", v, " to ptr"])
@@ -1258,7 +1288,7 @@ emitFfiCall fd dst callee isDyn retD argDs ops st0 = do
     bindUnit fd dst stB
   else do
     let (rv, stC) = freshTmp stB
-    emitLn fd (strConcat [rv, " = call ", llRet, " ", callTail])
+    emitLn fd (strConcat [rv, " = call ", ffiReturn extend retD, " ", callTail])
     if strEq retD "i8s" || strEq retD "i16s" || strEq retD "i32s" then
       storeInstr fd dst (strConcat ["sext ", llRet, " ", rv, " to i64"]) stC
     else if strEq retD "i8u" || strEq retD "i16u" || strEq retD "i32u" then
