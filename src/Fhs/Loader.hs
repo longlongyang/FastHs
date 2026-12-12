@@ -84,13 +84,27 @@ unlitSource path raw =
         in if a >= b then "" else strSlice s a (b - a)
   in go ls 0 False []
 
-parseFile :: StrMap Str -> Str -> IO Module
-parseFile cppDefs path = do
+parseFile :: Maybe Str -> StrMap Str -> Str -> IO Module
+parseFile trusted cppDefs path = do
   rawSrc0 <- readFile path
   let rawSrc = if strEndsWith ".lhs" path then unlitSource path rawSrc0 else rawSrc0
   src <- preprocessSource cppDefs path rawSrc
   let toks = applyLayout (lexSource path src)
-  return (parseModule toks)
+      hasPrim (Token _ TkPrimitive) = True
+      hasPrim _ = False
+      m@(Module loc name _ _ decls) = parseModule toks
+      foreignImport (DForeignImport _ _ _ _ _) = True
+      foreignImport _ = False
+  -- Check the exact post-CPP token stream before newtype/identity erasure.
+  -- Only the shipped FastPrelude may define primitives in this profile.
+  case trusted of
+    Nothing -> return ()
+    Just prelude -> do
+      when (not (strEq path prelude) && (strEq name "FastPrelude" || any hasPrim toks)) $
+        dieLoc loc "--safe forbids primitive definitions and FastPrelude replacement"
+      when (strEq name "Foreign" || strStartsWith "Foreign." name || any foreignImport decls) $
+        dieLoc loc "--safe forbids raw pointer modules and unverified foreign imports"
+  return m
 
 isEmptyImportList :: ImportList -> Bool
 isEmptyImportList (ImpOnly []) = True
@@ -116,18 +130,19 @@ normalizeImports (Module loc mname exps imps decls) =
 
 -- Load root target (file path or module name) and all transitive imports in topological order
 -- (dependencies first, root module last).
-loadProgram :: StrMap Str -> [Str] -> Str -> Str -> IO (Str, [Module])
-loadProgram cppDefs incDirs fastHsDir target = do
+loadProgram :: Bool -> StrMap Str -> [Str] -> Str -> Str -> IO (Str, [Module])
+loadProgram safe cppDefs incDirs fastHsDir target = do
   isDirect <-
     if strEndsWith ".hs" target || strEndsWith ".lhs" target then return True
     else fileExists target
   let libDir = pathJoin fastHsDir "lib"
+      trusted = if safe then Just (pathJoin libDir "FastPrelude.hs") else Nothing
   (rootMod0, searchDirs) <-
     if isDirect
     then do
       ex <- fileExists target
       when (not ex) $ die (strAppend "file not found: " target)
-      m <- parseFile cppDefs target
+      m <- parseFile trusted cppDefs target
       let dirs = nubStr (incDirs ++ [takeDir target, libDir])
       return (m, dirs)
     else do
@@ -136,44 +151,36 @@ loadProgram cppDefs incDirs fastHsDir target = do
       case mp of
         Nothing -> die (strAppend "module not found: " target)
         Just p  -> do
-          m <- parseFile cppDefs p
+          m <- parseFile trusted cppDefs p
           return (m, dirs)
   let rootMod@(Module _ rootName _ _ _) = normalizeImports rootMod0
-  (_, order) <- loadDeps cppDefs searchDirs (smInsert rootName () smEmpty) [] rootMod
+  (_, order) <- loadDepsPre trusted smEmpty cppDefs searchDirs (smInsert rootName () smEmpty) [] rootMod
   return (rootName, reverse order)
 
-loadDeps :: StrMap Str -> [Str] -> StrMap () -> [Module] -> Module -> IO (StrMap (), [Module])
-loadDeps cppDefs dirs seen order m@(Module _ _ _ imps _) = do
-  (seen1, order1) <- loadImpList cppDefs dirs seen order imps
+loadDepsPre :: Maybe Str -> StrMap Module -> StrMap Str -> [Str] -> StrMap () -> [Module] -> Module -> IO (StrMap (), [Module])
+loadDepsPre trusted preMap cppDefs dirs seen order m@(Module _ _ _ imps _) = do
+  (seen1, order1) <- loadImpListPre trusted preMap cppDefs dirs seen order imps
   return (seen1, m : order1)
 
-loadImpList :: StrMap Str -> [Str] -> StrMap () -> [Module] -> [ImportDecl] -> IO (StrMap (), [Module])
-loadImpList cppDefs dirs seen order imps = loadImpListPre smEmpty cppDefs dirs seen order imps
-
-loadDepsPre :: StrMap Module -> StrMap Str -> [Str] -> StrMap () -> [Module] -> Module -> IO (StrMap (), [Module])
-loadDepsPre preMap cppDefs dirs seen order m@(Module _ _ _ imps _) = do
-  (seen1, order1) <- loadImpListPre preMap cppDefs dirs seen order imps
-  return (seen1, m : order1)
-
-loadImpListPre :: StrMap Module -> StrMap Str -> [Str] -> StrMap () -> [Module] -> [ImportDecl] -> IO (StrMap (), [Module])
-loadImpListPre _ _ _ seen order [] = return (seen, order)
-loadImpListPre preMap cppDefs dirs seen order (ImportDecl iloc _ im _ _ : rest) =
-  if smMember im seen then loadImpListPre preMap cppDefs dirs seen order rest
+loadImpListPre :: Maybe Str -> StrMap Module -> StrMap Str -> [Str] -> StrMap () -> [Module] -> [ImportDecl] -> IO (StrMap (), [Module])
+loadImpListPre _ _ _ _ seen order [] = return (seen, order)
+loadImpListPre trusted preMap cppDefs dirs seen order (ImportDecl iloc _ im _ _ : rest) =
+  if smMember im seen then loadImpListPre trusted preMap cppDefs dirs seen order rest
   else case smLookup im preMap of
     Just m -> do
-      (seen1, order1) <- loadDepsPre preMap cppDefs dirs (smInsert im () seen) order m
-      loadImpListPre preMap cppDefs dirs seen1 order1 rest
+      (seen1, order1) <- loadDepsPre trusted preMap cppDefs dirs (smInsert im () seen) order m
+      loadImpListPre trusted preMap cppDefs dirs seen1 order1 rest
     Nothing -> do
       mp <- findModFile dirs im
       case mp of
         Nothing -> dieLoc iloc (strAppend "module not found: " im)
         Just p  -> do
-          m0 <- parseFile cppDefs p
+          m0 <- parseFile trusted cppDefs p
           let m@(Module _ parsedName _ _ _) = normalizeImports m0
           when (not (strEq parsedName im)) $
             dieLoc iloc (strConcat ["module name mismatch: expected ", im, ", got ", parsedName])
-          (seen1, order1) <- loadDepsPre preMap cppDefs dirs (smInsert im () seen) order m
-          loadImpListPre preMap cppDefs dirs seen1 order1 rest
+          (seen1, order1) <- loadDepsPre trusted preMap cppDefs dirs (smInsert im () seen) order m
+          loadImpListPre trusted preMap cppDefs dirs seen1 order1 rest
 
 -- Load target module plus preloaded files (used by fhsi :load so arbitrary filenames work).
 loadProgramWithPreloads :: StrMap Str -> [Str] -> Str -> [Str] -> Str -> IO (Str, [Module], [Str])
@@ -183,7 +190,7 @@ loadProgramWithPreloads cppDefs incDirs fastHsDir preloads target = do
       parsePreloads (p:ps) ds acc = do
         ex <- fileExists p
         when (not ex) $ die (strAppend "file not found: " p)
-        m0 <- parseFile cppDefs p
+        m0 <- parseFile Nothing cppDefs p
         let m = normalizeImports m0
         parsePreloads ps (ds ++ [takeDir p]) (m : acc)
   (preDirs, preMods) <- parsePreloads preloads [] []
@@ -191,10 +198,10 @@ loadProgramWithPreloads cppDefs incDirs fastHsDir preloads target = do
       preMap   = foldl (\mp m@(Module _ nm _ _ _) -> smInsert nm m mp) smEmpty preMods
   ex <- fileExists target
   when (not ex) $ die (strAppend "file not found: " target)
-  rootMod0 <- parseFile cppDefs target
+  rootMod0 <- parseFile Nothing cppDefs target
   let dirs = nubStr (incDirs ++ preDirs ++ [".", takeDir target, libDir])
       Module rloc rootName rexps rimps rdecls = normalizeImports rootMod0
       extraImps = map (\nm -> ImportDecl rloc False nm Nothing ImpAll) preNames
       rootMod = Module rloc rootName rexps (rimps ++ extraImps) rdecls
-  (_, order) <- loadDepsPre preMap cppDefs dirs (smInsert rootName () smEmpty) [] rootMod
+  (_, order) <- loadDepsPre Nothing preMap cppDefs dirs (smInsert rootName () smEmpty) [] rootMod
   return (rootName, reverse order, preNames)

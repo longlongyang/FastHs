@@ -527,10 +527,41 @@ workerPrim mode p =
 -- Nothing denotes the owner, including all foreign export roots. Even
 -- hand-written _primitive declarations must not bypass channel scoping.
 checkEffects :: Maybe ParMode -> StrMap MFun -> [Str] -> Either Str ()
-checkEffects mode funMap roots =
+checkEffects mode funMap roots = checkEffectsFor False mode funMap roots
+
+-- Safe compilation is deliberately closed over the primitive vocabulary.
+-- A new runtime entry requires review before it can join this subset.
+safePrim :: Str -> Bool
+safePrim p =
+  elemStr p ["+", "-", "*", "quot", "rem", "neg", "==", "/=", "<", "<=", ">", ">=",
+             "fast.andI", "fast.orI", "fast.xorI", "fast.shlI", "fast.shrI", "fast.ashrI",
+             "fast.uquot", "fast.urem", "fast.ult", "fast.ule", "fast.ugt", "fast.uge",
+             "fast.f32.toBits", "fast.f32.fromBits", "fast.f64.toBits", "fast.f64.fromBits",
+             "fast.newRef", "fast.readRef", "fast.writeRef", "fast.ioHasErr",
+             "fast.printInt", "fast.putInt", "fast.putStr", "fast.putChar", "fast.flush",
+             "fast.strLen", "fast.strAt", "fast.strSlice", "fast.strEq", "fast.strCmp",
+             "fast.strAppend", "fast.showInt"] ||
+  (case floatPrim p of
+     Just (_, FPRead) -> False
+     Just _ -> True
+     Nothing -> False)
+
+checkSafeProgram :: MProg -> Either Str ()
+checkSafeProgram (MProg _ funs entry exports) =
+  let allowedExport (FExport _ _ ret args isIO) =
+        not isIO && strEq ret "i64" && all (strEq "i64") args
+      roots = entry : map (\(FExport _ fn _ _ _) -> fn) exports
+      funMap = smFromList (map (\f -> (mfName f, f)) funs)
+  in if not (all allowedExport exports)
+     then Left "--safe requires pure i64 foreign exports"
+     else checkEffectsFor True Nothing funMap roots
+
+checkEffectsFor :: Bool -> Maybe ParMode -> StrMap MFun -> [Str] -> Either Str ()
+checkEffectsFor safe mode funMap roots =
   let worker = case mode of { Just _ -> True; Nothing -> False }
-      allowed p = case mode of { Just m -> workerPrim m p; Nothing -> not (channelPrim p) }
-      bad fn p = if worker then Left (strConcat ["unsafe parallel worker: ", p, " in ", fn])
+      allowed p = if safe then safePrim p else case mode of { Just m -> workerPrim m p; Nothing -> not (channelPrim p) }
+      bad fn p = if safe then Left (strConcat ["--safe rejects ", p, " in ", fn])
+                 else if worker then Left (strConcat ["unsafe parallel worker: ", p, " in ", fn])
                  else Left (strConcat ["channel operation outside withChannel in ", fn])
       visit _ [] = Right ()
       visit seen (fn:todo) =
@@ -544,6 +575,7 @@ checkEffects mode funMap roots =
         case s of
           SSet _ (RCall g _) -> walk fn seen (g : todo) ss
           SSet _ (RPrim p _) | not (allowed p) -> bad fn p
+          SSet _ (RParallel _ _ _ _ _) | safe -> bad fn "parallel scope"
           SSet _ (RParallel _ _ _ _ _) | worker -> bad fn "nested parallelism"
           SSet _ (RAlloc _ _ _) | worker -> bad fn "allocation"
           SRegion _ _ bs -> if worker then bad fn "withRegion" else walk fn seen todo (bs ++ ss)

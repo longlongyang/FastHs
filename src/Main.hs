@@ -26,14 +26,14 @@ data ReplMode
   | ReplInfo Str
   | ReplBrowse Str
 
--- Opts: (incDirs, cppDefs, linkExtras, outPath, optLevel, onlyLL, maxFrame, poolSize, dumpToks, dumpAst, dumpCore, dumpFirst, dumpMir, warnAll, selfTest, replMode, replLoads, replRegion, target)
-data Opts = Opts [Str] [(Str, Str)] [Str] (Maybe Str) Int Bool Int (Maybe Int) Bool Bool Bool Bool Bool Bool Bool ReplMode [Str] Int (Maybe Str)
+-- Opts: (incDirs, cppDefs, linkExtras, outPath, optLevel, onlyLL, maxFrame, poolSize, dumpToks, dumpAst, dumpCore, dumpFirst, dumpMir, warnAll, selfTest, replMode, replLoads, replRegion, target, safe)
+data Opts = Opts [Str] [(Str, Str)] [Str] (Maybe Str) Int Bool Int (Maybe Int) Bool Bool Bool Bool Bool Bool Bool ReplMode [Str] Int (Maybe Str) Bool
 
 defaultOpts :: Opts
-defaultOpts = Opts [] [] [] Nothing 2 False 65536 Nothing False False False False False False False ReplNone [] 268435456 Nothing
+defaultOpts = Opts [] [] [] Nothing 2 False 65536 Nothing False False False False False False False ReplNone [] 268435456 Nothing False
 
 usage :: Str
-usage = "usage: fhs [-iDIR]... [-DNAME[=VAL]]... [-lLIB]... [-LDIR]... [-o OUT] [-O0|-O1|-O2] [-march=native|x86-64|x86-64-v3|x86-64-v4] [-S] [-Wall] [--max-frame=N] [--pool=BYTES] [--dump-tokens|--dump-ast|--dump-core|--dump-first|--dump-mir] [--selftest-mircheck] FILE.hs|FILE.lhs|Module [EXTRA.c|EXTRA.o]..."
+usage = "usage: fhs [--safe] [-iDIR]... [-DNAME[=VAL]]... [-lLIB]... [-LDIR]... [-o OUT] [-O0|-O1|-O2] [-march=native|x86-64|x86-64-v3|x86-64-v4] [-S] [-Wall] [--max-frame=N] [--pool=BYTES] [--dump-tokens|--dump-ast|--dump-core|--dump-first|--dump-mir] [--selftest-mircheck] FILE.hs|FILE.lhs|Module [EXTRA.c|EXTRA.o]..."
 
 isLinkExtraFile :: Str -> Bool
 isLinkExtraFile s =
@@ -46,67 +46,68 @@ parseDefArg s =
 
 parseArgs :: [Str] -> Opts -> Opts
 parseArgs [] o = o
-parseArgs (a : rest) o@(Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt) =
-  if strEq a "-o" then
+parseArgs (a : rest) o@(Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe) =
+  if strEq a "--safe" then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt True)
+  else if strEq a "-o" then
     case rest of
-      (p : rest2) -> parseArgs rest2 (Opts incs defs extras (Just p) lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+      (p : rest2) -> parseArgs rest2 (Opts incs defs extras (Just p) lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
       []          -> die "missing argument after -o"
-  else if strEq a "-O0" then parseArgs rest (Opts incs defs extras out 0 onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
-  else if strEq a "-O1" then parseArgs rest (Opts incs defs extras out 1 onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
-  else if strEq a "-O2" then parseArgs rest (Opts incs defs extras out 2 onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
-  else if strEq a "-S"  then parseArgs rest (Opts incs defs extras out lvl True mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
-  else if strEq a "-Wall" then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir True st rMode rLoads rReg tgt)
-  else if strEq a "--dump-tokens" then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool True dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
-  else if strEq a "--dump-ast"    then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok True dCore dFirst dMir wAll st rMode rLoads rReg tgt)
-  else if strEq a "--dump-core"   then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst True dFirst dMir wAll st rMode rLoads rReg tgt)
-  else if strEq a "--dump-first"  then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore True dMir wAll st rMode rLoads rReg tgt)
-  else if strEq a "--dump-mir"    then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst True wAll st rMode rLoads rReg tgt)
-  else if strEq a "--selftest-mircheck" then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll True rMode rLoads rReg tgt)
-  else if strEq a "--repl-eval"  then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st ReplEval rLoads rReg tgt)
-  else if strEq a "--repl-check" then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st ReplCheck rLoads rReg tgt)
-  else if strStartsWith "--repl-type=" a then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st (ReplType (strDrop 12 a)) rLoads rReg tgt)
-  else if strStartsWith "--repl-kind=" a then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st (ReplKind (strDrop 12 a)) rLoads rReg tgt)
-  else if strStartsWith "--repl-info=" a then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st (ReplInfo (strDrop 12 a)) rLoads rReg tgt)
-  else if strStartsWith "--repl-browse=" a then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st (ReplBrowse (strDrop 14 a)) rLoads rReg tgt)
+  else if strEq a "-O0" then parseArgs rest (Opts incs defs extras out 0 onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
+  else if strEq a "-O1" then parseArgs rest (Opts incs defs extras out 1 onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
+  else if strEq a "-O2" then parseArgs rest (Opts incs defs extras out 2 onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
+  else if strEq a "-S"  then parseArgs rest (Opts incs defs extras out lvl True mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
+  else if strEq a "-Wall" then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir True st rMode rLoads rReg tgt safe)
+  else if strEq a "--dump-tokens" then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool True dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
+  else if strEq a "--dump-ast"    then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok True dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
+  else if strEq a "--dump-core"   then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst True dFirst dMir wAll st rMode rLoads rReg tgt safe)
+  else if strEq a "--dump-first"  then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore True dMir wAll st rMode rLoads rReg tgt safe)
+  else if strEq a "--dump-mir"    then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst True wAll st rMode rLoads rReg tgt safe)
+  else if strEq a "--selftest-mircheck" then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll True rMode rLoads rReg tgt safe)
+  else if strEq a "--repl-eval"  then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st ReplEval rLoads rReg tgt safe)
+  else if strEq a "--repl-check" then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st ReplCheck rLoads rReg tgt safe)
+  else if strStartsWith "--repl-type=" a then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st (ReplType (strDrop 12 a)) rLoads rReg tgt safe)
+  else if strStartsWith "--repl-kind=" a then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st (ReplKind (strDrop 12 a)) rLoads rReg tgt safe)
+  else if strStartsWith "--repl-info=" a then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st (ReplInfo (strDrop 12 a)) rLoads rReg tgt safe)
+  else if strStartsWith "--repl-browse=" a then parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st (ReplBrowse (strDrop 14 a)) rLoads rReg tgt safe)
   else if strStartsWith "--repl-load=" a then
     let p = strDrop 12 a
-    in parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode (rLoads ++ [p]) rReg tgt)
+    in parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode (rLoads ++ [p]) rReg tgt safe)
   else if strStartsWith "--repl-region=" a then
     case parseIntStr (strDrop 14 a) of
-      Just n  -> parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads n tgt)
+      Just n  -> parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads n tgt safe)
       Nothing -> die (strAppend "invalid --repl-region value: " a)
   else if strStartsWith "-i" a then
     let d = strDrop 2 a
     in if strNull d then parseArgs rest o
-       else parseArgs rest (Opts (incs ++ [d]) defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+       else parseArgs rest (Opts (incs ++ [d]) defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
   else if strStartsWith "-D" a then
     let d = strDrop 2 a
     in if strNull d then parseArgs rest o
-       else parseArgs rest (Opts incs (defs ++ [parseDefArg d]) extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+       else parseArgs rest (Opts incs (defs ++ [parseDefArg d]) extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
   else if strStartsWith "-march=" a then
     if not (elemStr a ["-march=native","-march=x86-64","-march=x86-64-v3","-march=x86-64-v4"])
        then die (strAppend "unsupported CPU target: " a)
     else if any (strStartsWith "-march=") extras then die "multiple CPU targets"
-    else parseArgs rest (Opts incs defs (a : extras) out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+    else parseArgs rest (Opts incs defs (a : extras) out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
   else if strStartsWith "-l" a || strStartsWith "-L" a || strStartsWith "-Wl," a then
-    parseArgs rest (Opts incs defs (extras ++ [a]) out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+    parseArgs rest (Opts incs defs (extras ++ [a]) out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
   else if strStartsWith "-o" a then
-    parseArgs rest (Opts incs defs extras (Just (strDrop 2 a)) lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+    parseArgs rest (Opts incs defs extras (Just (strDrop 2 a)) lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
   else if strStartsWith "--max-frame=" a then
     case parseIntStr (strDrop 12 a) of
-      Just n  -> parseArgs rest (Opts incs defs extras out lvl onlyLL n pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+      Just n  -> parseArgs rest (Opts incs defs extras out lvl onlyLL n pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
       Nothing -> die (strAppend "invalid --max-frame value: " a)
   else if strStartsWith "--pool=" a then
     case parseIntStr (strDrop 7 a) of
-      Just n  -> parseArgs rest (Opts incs defs extras out lvl onlyLL mf (Just n) dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+      Just n  -> parseArgs rest (Opts incs defs extras out lvl onlyLL mf (Just n) dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
       Nothing -> die (strAppend "invalid --pool value: " a)
   else if strStartsWith "-" a then
     die (strAppend "unknown option: " a)
   else if isLinkExtraFile a then
-    parseArgs rest (Opts incs defs (extras ++ [a]) out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt)
+    parseArgs rest (Opts incs defs (extras ++ [a]) out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg tgt safe)
   else
     case tgt of
-      Nothing -> parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg (Just a))
+      Nothing -> parseArgs rest (Opts incs defs extras out lvl onlyLL mf pool dTok dAst dCore dFirst dMir wAll st rMode rLoads rReg (Just a) safe)
       Just _  -> die (strAppend "multiple input files: " a)
 
 -- The runtime supplies the host at execution time, so all hosts emit the same IR.
@@ -234,7 +235,13 @@ linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
   else return llPath
 
 compilePipeline :: Opts -> Str -> IO ()
-compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir wAll _ rMode rLoads rReg _) input = do
+compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore dFirst dMir wAll _ rMode rLoads rReg _ safe) input = do
+  when safe $ do
+    case rMode of
+      ReplNone -> return ()
+      _ -> die "--safe requires ordinary compilation"
+    when (dTok || dAst || not (null defs) || any (\a -> not (strStartsWith "-march=" a)) extras) $
+      die "--safe rejects parser-only modes, CPP overrides and external link inputs"
   host <- IO primHostPlatform
   let windows = host == 2
       path = hostPath windows
@@ -253,7 +260,7 @@ compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore d
         rtDir = pathJoin fastHsDir "rt"
     case rMode of
       ReplNone -> do
-        (mainMod, mods) <- loadProgram cppDefs (map path incs) fastHsDir target
+        (mainMod, mods) <- loadProgram safe cppDefs (map path incs) fastHsDir target
         let rmods = renameProgram mods
             tbl   = buildTables rmods
             cprog = inferAllGlobals libPrefix tbl
@@ -274,6 +281,10 @@ compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore d
         case checkMirProgram mf mprog of
           Left err -> die err
           Right () -> return ()
+        when safe $
+          case checkSafeProgram mprog of
+            Left err -> die err
+            Right () -> return ()
         _ <- linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog
         return ()
       _ -> do
@@ -312,7 +323,8 @@ compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore d
 main :: IO ()
 main = withRegion (3 * 1024 * 1024 * 1024) $ do
   args <- getArgs
-  let opts@(Opts _ _ _ _ _ _ _ _ _ _ _ _ _ _ selfTest _ _ _ tgt) = parseArgs args defaultOpts
+  let opts@(Opts _ _ _ _ _ _ _ _ _ _ _ _ _ _ selfTest _ _ _ tgt safe) = parseArgs args defaultOpts
+  when (safe && selfTest) $ die "--safe requires ordinary compilation"
   if selfTest
     then selfTestMirCheck
     else case tgt of
