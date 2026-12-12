@@ -53,6 +53,12 @@ class ReferenceTests(unittest.TestCase):
         self.assertIn("_ <- printInt", render(bound))
         self.assertIn(" >> printInt", render(eager))
 
+    def test_fold_evaluates_initial_accumulator_before_the_range(self):
+        lo = integer("quot", lit(1), lit(0))
+        start = integer("quot", lit(MIN), lit(-1))
+        with self.assertRaisesRegex(Trap, "overflow"):
+            evaluate(integer("fold", var("x"), lo, lit(4), start), {})
+
     def test_effect_scopes(self):
         nested = (Action("write", ("r", lit(4))), Action("raise"), emit(lit(999)))
         handler = (Action("get", ("v", "r")), emit(var("v")))
@@ -104,6 +110,43 @@ class GateTests(unittest.TestCase):
                     check_frontend(kind, item, result)
         with self.assertRaises(Failure):
             check_frontend("parser", syntax(9, 0), Observation(0, "", ""))
+
+    def test_negative_rejection_must_not_emit_ir(self):
+        case = negative(419, 0)
+        ll = self.work / "negative.ll"
+        ll.write_text("stale")
+        rejection = Observation(1, "", case.diagnostic)
+        with patch.object(self.runner, "call", return_value=rejection):
+            self.runner.check("negative", case)
+            self.assertFalse(ll.exists())
+
+        def emit_ir(*args):
+            ll.write_text("unexpected")
+            return rejection
+
+        with patch.object(self.runner, "call", side_effect=emit_ir), self.assertRaises(Failure) as caught:
+            self.runner.check("negative", case)
+        self.assertEqual(caught.exception.kind, "unexpected_ir")
+
+    def test_missing_required_ghc_stops_before_execution(self):
+        self.runner.fhs = Path(sys.executable)
+        self.runner.ghc = None
+        with patch.object(self.runner, "call") as call:
+            self.assertEqual(self.runner.run(), 2)
+            call.assert_not_called()
+        self.assertEqual(self.runner.report["status"], "Pending")
+
+    def test_strict_only_shard_cannot_claim_ghc_coverage(self):
+        args = self.runner.args
+        args.shard_index, args.shards, args.valid = 11, 12, 12
+        runner = Campaign(args, self.work)
+        runner.fhs = Path(sys.executable)
+        runner.ghc = "ghc"
+        with patch.object(runner, "prepare"), patch.object(runner, "check"):
+            runner.report.update(compiler_sha256=hashlib.sha256(runner.fhs.read_bytes()).hexdigest())
+            self.assertEqual(runner.run(), 2)
+            self.assertEqual(runner.report["ghc"]["incompatible"], 1)
+            self.assertEqual(runner.report["status"], "Pending")
 
     def test_upstream_scope(self):
         data = Observation(0, "".join(f"{i}\n" for i in range(1, 37)), "")

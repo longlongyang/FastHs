@@ -116,7 +116,8 @@ def evaluate(e, env):
             x = evaluate(arg[0], dict(env, x=x))
         return x
     if op == "fold":
-        lo, hi, acc = (evaluate(x, env) for x in arg[1:])
+        acc = evaluate(arg[3], env)
+        lo, hi = (evaluate(x, env) for x in arg[1:3])
         xs = [evaluate(arg[0], dict(env, x=x)) for x in range(lo, hi + 1)]
         ys = [x for x in xs if x % 2 != 0]
         if val:
