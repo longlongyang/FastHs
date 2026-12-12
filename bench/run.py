@@ -71,7 +71,7 @@ def sample(binary, data):
     # resident set, which can exceed the entire working set of a compiled program.
     mac = sys.platform == "darwin"
     flags = ["-l"] if mac else ["-f", "FastHs peak RSS %M"]
-    proc = subprocess.run(["/usr/bin/time", *flags, binary], input=data, capture_output=True,
+    proc = subprocess.run([os.environ.get("FASTHS_TIME", "/usr/bin/time"), *flags, binary], input=data, capture_output=True,
                           env=dict(os.environ, LC_ALL="C"), check=True)
     elapsed = perf_counter_ns() - start
     pattern = rb"^\s*(\d+)\s+maximum resident set size$" if mac else rb"^FastHs peak RSS (\d+)$"
