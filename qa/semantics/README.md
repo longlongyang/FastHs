@@ -8,6 +8,10 @@ python3 qa/semantics/run.py --seed 419 --valid 24 --negative 40 --parser 280 \
   --require-ghc --out build/qa/semantics.json
 ```
 
+For local screening, add `--ghc-batch-size 32` to share native GHC compilation. This option requires a working GHC and native linker. It accepts groups of 2–128 cases with a shorter final group. Each compatible entry runs as a separate process with its original input, exit code, streams and timeout checked individually. The generated FastHs programs, upstream fixture and strict trap exclusions stay unchanged. The default runs GHC individually with `-e main`.
+
+Compare the report's `digest` and `ghc.observations_sha256` across modes for an identical seed and shard. The latter hashes each compatible index, input, exit code, stdout and stderr in order. Each native batch checks that an invalid selector exits with 73 and no output. A failed native build keeps the batch source and inputs and blocks the campaign. Missing required GHC coverage, including a shard with only strict traps, yields Pending.
+
 The release counts can be distributed across workers. For instance, run the following once per `SHARD` from 0 through 31 on identical checkouts with the same toolchain. Each index belongs to exactly one shard. An incomplete set cannot establish the totals.
 
 ```sh
