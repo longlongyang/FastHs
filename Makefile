@@ -91,8 +91,8 @@ qa-pr qa-nightly qa-native qa-soak:
 qa-release-linux:
 	python3 qa/gate.py release --out "$(QA_PARTS)/release"
 
-qa-release: qa-release-linux
-	python3 qa/accept.py --parts "$(QA_PARTS)" --out "$(QA_OUT)/acceptance.json"
+qa-release:
+	python3 qa/accept.py --run-linux --parts "$(QA_PARTS)" --out "$(QA_OUT)/acceptance.json"
 
 qa-shard:
 	python3 qa/gate.py shard --index "$(SHARD)" --out "$(QA_OUT)"

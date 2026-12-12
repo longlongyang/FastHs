@@ -68,12 +68,23 @@ def manifest(folder):
             if p.is_file() and p != folder / "manifest.json"}
 
 
+class PendingJob(ValueError):
+    """A sealed partial job never contributes to acceptance."""
+
+
 def verify_folder(folder, commit):
     seal = read(folder / "manifest.json")
     require(seal == manifest(folder), f"manifest mismatch in {folder}")
     report = read(folder / "compiler-validation.json")
     require(report["kind"] == "compiler-validation" and report["source_commit"] == commit
             and report["source_dirty"] is False, "wrong or dirty source revision")
+    if report["status"] == "pending":
+        steps = report["properties"]
+        require(report["release_certified"] is False and isinstance(steps, dict)
+                and all(item["status"] in PASS | {"pending"} for item in steps.values()),
+                "invalid pending job")
+        missing = [name for name, item in steps.items() if item["status"] == "pending"]
+        raise PendingJob(", ".join(missing) or "incomplete job")
     require(report["status"] == DYNAMIC and report["properties"], "unverified job")
     for name, item in report["properties"].items():
         require(item["status"] in PASS and item["exit"] == 0 and name + ".log" in seal,
