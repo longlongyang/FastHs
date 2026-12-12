@@ -2,8 +2,10 @@
 """Differential, type and parser verification. Exit 2 means incomplete evidence."""
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -173,11 +175,13 @@ class Campaign:
         self.digest = hashlib.sha256()
         self.ghc_digest = hashlib.sha256()
         self.batch_size = args.ghc_batch_size
+        self.workers = args.workers
         self.shapes = {"valid": set(), "negative": set()}
         self.start = time.monotonic()
         self.ranges = {name: range(args.shard_index, getattr(args, name), args.shards)
                        for name in GENERATORS}
         self.report = {"status": "Pending", "seed": args.seed, "shards": args.shards,
+                       "workers": self.workers,
                        "shard_index": args.shard_index,
                        "requested": {k: len(v) for k, v in self.ranges.items()},
                        "totals": {k: getattr(args, k) for k in GENERATORS},
@@ -347,17 +351,22 @@ class Campaign:
             reduced = minimize(case, failure.signature, lambda x: self.check(kind, x), budget)
             store_case("reduced", reduced)
 
+    def execute(self, kind, index, case, batch_app=None):
+        if self.batch_size and kind == "valid" and case.family != "strict-trap":
+            if not batch_app:
+                raise Failure("tool_error", "ghc-build", "missing batch executable")
+            return self.check(kind, case, [batch_app, str(index)])
+        return self.check(kind, case)
+
     def run_case(self, kind, index, case, batch_app=None):
         try:
-            if self.batch_size and kind == "valid" and case.family != "strict-trap":
-                if not batch_app:
-                    raise Failure("tool_error", "ghc-build", "missing batch executable")
-                actual = self.check(kind, case, [batch_app, str(index)])
-            else:
-                actual = self.check(kind, case)
+            actual = self.execute(kind, index, case, batch_app)
         except Failure as error:
             self.preserve(kind, index, case, error)
             raise
+        self.record(kind, index, case, actual)
+
+    def record(self, kind, index, case, actual):
         self.digest.update(f"{kind}/{index}/".encode())
         text = source(case)
         self.digest.update(hashlib.sha256(text.encode()).digest())
@@ -387,6 +396,63 @@ class Campaign:
         else:
             self.report[kind] += 1
 
+    def groups(self, kind, indices):
+        # Never advance into the next native GHC batch while its predecessor's
+        # binary is executing. There is at most one pending case per workspace.
+        width = self.batch_size if kind == "valid" and self.batch_size else max(1, len(indices))
+        for start in range(0, len(indices), width):
+            cases = self.cases(kind, indices[start:start + width])
+            while group := list(islice(cases, self.workers)):
+                yield group
+
+    def run_generated(self):
+        if self.workers == 1:
+            for kind, indices in self.ranges.items():
+                for offset, (index, case, app) in enumerate(self.cases(kind, indices), 1):
+                    self.run_case(kind, index, case, app)
+                    if offset % 256 == 0:
+                        self.save()
+                self.save()
+            return
+
+        workers = []
+        for n in range(self.workers):
+            directory = self.work / f"worker-{n}"
+            directory.mkdir()
+            worker = Campaign(self.args, directory)
+            worker.fhs, worker.ghc, worker.opt = self.fhs, self.ghc, self.opt
+            workers.append(worker)
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            for kind, indices in self.ranges.items():
+                for group in self.groups(kind, indices):
+                    futures = [pool.submit(worker.execute, kind, *entry)
+                               for worker, entry in zip(workers, group)]
+                    # Only this thread changes evidence. Commit observations in
+                    # source order even when processes finish out of order.
+                    errors = []
+                    for (index, case, _), future in zip(group, futures):
+                        if errors and future.cancelled():
+                            continue
+                        try:
+                            actual = future.result()
+                        except (Failure, OSError) as error:
+                            errors.append((index, case, error))
+                            for sibling in futures:
+                                sibling.cancel()
+                        else:
+                            if not errors:
+                                self.record(kind, index, case, actual)
+                                if self.report[kind] % 256 == 0:
+                                    self.save()
+                    if errors:
+                        # Only a successful prefix earns credit. Retain every
+                        # confirmed defect from siblings already in flight.
+                        for index, case, error in errors:
+                            if isinstance(error, Failure):
+                                self.preserve(kind, index, case, error)
+                        raise errors[0][2]
+                self.save()
+
     def run(self):
         self.save()
         try:
@@ -394,12 +460,7 @@ class Campaign:
             if self.ranges["valid"] and self.args.shard_index == 0:
                 compat = ROOT / "tests/ok/ghc_compat.hs"
                 self.run_case("upstream", 0, Source("ghc_compat", compat.read_text(encoding="utf-8")))
-            for kind, indices in self.ranges.items():
-                for offset, (index, case, app) in enumerate(self.cases(kind, indices), 1):
-                    self.run_case(kind, index, case, app)
-                    if offset % 256 == 0:
-                        self.save()
-                self.save()
+            self.run_generated()
             if hashlib.sha256(self.fhs.read_bytes()).hexdigest() != self.report["compiler_sha256"]:
                 raise Failure("compiler_changed", "provenance", "compiler changed during verification")
             ghc = self.report["ghc"]
@@ -433,6 +494,8 @@ def main():
     parser.add_argument("--parser", type=int, default=24)
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--workers", type=int, choices=range(1, 5), default=1,
+                        help="bounded concurrent case checks, each with an isolated workspace")
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--out", type=Path, default=ROOT / "build/qa/semantics.json")
     parser.add_argument("--require-ghc", action="store_true")

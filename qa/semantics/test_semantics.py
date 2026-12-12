@@ -98,7 +98,7 @@ class GateTests(unittest.TestCase):
         self.work = Path(tmp.name)
         args = argparse.Namespace(valid=1, negative=1, parser=1, seed=419,
                                   shards=1, shard_index=0, timeout=2,
-                                  ghc_batch_size=0, require_ghc=True, out=self.work / "report.json")
+                                  ghc_batch_size=0, workers=1, require_ghc=True, out=self.work / "report.json")
         self.runner = Campaign(args, self.work)
 
     def test_batch_preserves_each_ghc_body(self):
