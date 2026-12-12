@@ -185,6 +185,8 @@ class Job:
             seed = self.args.seed
             cmd = ["qa/semantics/run.py", "--require-ghc", "--seed", str(seed), "--shards", str(shards),
                    "--shard-index", str(index)]
+            if lvl == "shard":
+                cmd += ["--workers", "3"]
             for k, num in totals.items():
                 cmd += ["--" + k, str(num)]
             def validate_campaign(data):

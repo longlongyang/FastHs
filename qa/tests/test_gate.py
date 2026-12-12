@@ -88,3 +88,19 @@ class Acceptance(unittest.TestCase):
         for log in ("Summary: 245 passed, 0 failed", "Summary: 1 passed, 0 failed", "FAIL"):
             with self.assertRaises(ValueError):
                 gate.result_counts(log)
+
+    def test_hosted_coverage_is_distinct_from_release(self):
+        hosts = sorted(e.TARGETS - {"Linux-x86_64"})
+        names = ["native-" + host for host in hosts] + ["shard-" + str(i) for i in range(e.SHARDS)]
+        proof = dict(kind="release-acceptance", release_certified=False, status="pending", errors=[],
+                     pending={}, missing=["release", "soak"], hosts=hosts, totals=e.COUNTS,
+                     distinct_sources=e.COUNTS, manifest_sha256=dict.fromkeys(names, "a"*64))
+        accept.check_hosted_matrix(proof)
+        for delta in (dict(status=e.DYNAMIC), dict(release_certified=True), dict(pending={"soak":"replay"}),
+                      dict(errors=["bad shard"]), dict(missing=["soak"]), dict(hosts=hosts[1:]),
+                      dict(manifest_sha256=dict.fromkeys(names[1:], "a"*64)),
+                      dict(manifest_sha256=dict.fromkeys(names, "missing")),
+                      dict(totals=dict(e.COUNTS, parser=999999)),
+                      dict(distinct_sources=dict(e.COUNTS, valid=99999))):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                accept.check_hosted_matrix(dict(proof, **delta))

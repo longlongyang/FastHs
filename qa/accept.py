@@ -57,6 +57,7 @@ def collect(parts, commit):
     shards, digests, tools = set(), set(), set()
     images = set()
     totals, coverage = Counter(), Counter()
+    comparisons, platform_counts = Counter(), {}
     evidence = {}
     problems = []
     pending = {}
@@ -99,6 +100,14 @@ def collect(parts, commit):
             e.require(key not in jobs, "duplicate evidence " + key)
             jobs[key] = report
             evidence[key] = e.sha(directory / "manifest.json")
+            if level == "shard":
+                for check in ("O0", "O1", "O2", "llvm_verified", "llvm_invalid_control",
+                              "ghc_upstream_lines", "upstream_derived"):
+                    comparisons[check] += data["checks"].get(check, 0)
+                for name in ("tested", "incompatible"):
+                    comparisons["ghc_" + name] += data["ghc"][name]
+            elif level in ("release", "native"):
+                platform_counts[host] = {s: report["properties"][s]["passed"] for s in ("regression", "abi")}
         except e.PendingJob as exc:
             pending[str(directory)] = str(exc)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
@@ -124,6 +133,7 @@ def collect(parts, commit):
     status = "failed" if problems else "pending" if missing or pending else e.DYNAMIC
     return {"kind": "release-acceptance", "source_commit": commit, "status": status, "errors": problems,
             "missing": missing, "pending": pending, "manifest_sha256": evidence, "totals": dict(totals),
+            "comparisons": dict(comparisons), "native_checks": platform_counts,
             "distinct_sources": unique, "hosts": sorted(native), "coverage": dict(coverage), "release_certified": status == e.DYNAMIC,
             "scope": "engineering acceptance only, Linux x86-64 resource profile, synthetic event workload",
             "execution_time": "unknown"}
@@ -157,6 +167,21 @@ def execute(parts, out, run_linux=False):
     print(result["status"], len(result.get("missing", [])), "missing job artifacts",
           result.get("pending", {}), result.get("errors", []))
     return {e.DYNAMIC: 0, "failed": 1, "pending": 2}[result["status"]]
+
+
+def check_hosted_matrix(result):
+    """Validate only the publicly runnable subset. Never issue a release verdict here."""
+    expected_hosts = e.TARGETS - {"Linux-x86_64"}
+    expected = ({"shard-" + str(i) for i in range(e.SHARDS)}
+                | {"native-" + h for h in expected_hosts})
+    e.require(result["kind"] == "release-acceptance" and result["status"] == "pending"
+              and result["release_certified"] is False and not result["errors"] and not result["pending"]
+              and result["missing"] == ["release", "soak"]
+              and set(result["manifest_sha256"]) == expected
+              and all(map(e.digest, result["manifest_sha256"].values()))
+              and set(result["hosts"]) == expected_hosts
+              and result["totals"] == result["distinct_sources"] == e.COUNTS,
+              "incomplete or inconsistent hosted matrix")
 
 
 def main():
