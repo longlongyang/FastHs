@@ -247,6 +247,23 @@ maxDataDepth = 30
 
 ffiCType :: TypeEnv -> Bool -> Ty -> Maybe Str
 ffiCType te allowVoid ty =
+  let -- Stop at the first recognized ABI type. Full machine unwrapping
+      -- would erase the width of Int16 and turn Ptr into an integer.
+      go depth t =
+        case ffiKnownType allowVoid t of
+          Just d -> Just d
+          Nothing ->
+            case t of
+              TCon name args | depth < 50 ->
+                case smLookup name (newtypeReps te) of
+                  Just (params, rep) | length params == length args ->
+                    go (depth + 1) (expandTy noLoc te (substTy (zip params args) rep))
+                  _ -> Nothing
+              _ -> Nothing
+  in go 0 ty
+
+ffiKnownType :: Bool -> Ty -> Maybe Str
+ffiKnownType allowVoid ty =
   case ty of
     TCon nm [] ->
       if strEq nm "Int" || strEq nm "Data.Int.Int64" || strEq nm "Data.Word.Word" || strEq nm "Data.Word.Word64" ||
@@ -270,16 +287,12 @@ ffiCType te allowVoid ty =
       else if strEq nm "Double" || strEq nm "Foreign.C.Types.CDouble" then Just "f64"
       else if strEq nm "Bool" then Just "bool"
       else if strEq nm "()" && allowVoid then Just "void"
-      else let u = unwrapRepTy te ty
-           in if tyEq u ty then Nothing else ffiCType te allowVoid u
+      else Nothing
     TCon nm [_] ->
       if strEq nm "Foreign.Ptr.Ptr" || strEq nm "Foreign.Ptr.FunPtr" || strEq nm "Foreign.StablePtr.StablePtr"
       then Just "ptr"
-      else let u = unwrapRepTy te ty
-           in if tyEq u ty then Nothing else ffiCType te allowVoid u
-    _ ->
-      let u = unwrapRepTy te ty
-      in if tyEq u ty then Nothing else ffiCType te allowVoid u
+      else Nothing
+    _ -> Nothing
 
 splitFfiType :: SLoc -> TypeEnv -> Ty -> ([Str], Str, Bool)
 splitFfiType loc te ty0 =

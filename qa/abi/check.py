@@ -17,7 +17,7 @@ EXT = ".exe" if os.name == "nt" else ""
 FHS = Path(os.environ.get("FHS", ROOT / "bin" / ("fhs" + EXT))).resolve()
 CLANG = os.environ.get("CLANG", "clang")
 LEVELS = ("-O0", "-O1", "-O2")
-OUTPUT = b"-128\n-32768\n255\n65535\n253\n-258\n-127\n87\n0\n"
+OUTPUT = b"-128\n-32768\n255\n65535\n253\n-258\n-127\n-258\n1\n87\n0\n"
 
 
 def sha(path):
@@ -82,6 +82,12 @@ def probe(report, directory):
     report["c_signatures"] = expected
     report["probe_contract_sha256"] = sha(HERE / "probes.json")
     for level in LEVELS:
+        invalid = directory / ("invalid" + level + ".ll")
+        proc = run([FHS, level, "-S", HERE / "Recursive.hs", "-o", invalid])
+        observe(report, "abi" + level + "/recursive-newtype", proc,
+                stderr=b"error: recursive newtype: Main.Bad\n", code=1)
+        if invalid.exists():
+            raise RuntimeError("recursive FFI type emitted an artifact")
         binary = build(report, "abi", directory, level, [HERE / "Probe.hs", HERE / "probe.c"])
         if binary:
             ir = (directory / ("abi" + level + ".ll")).read_text(encoding="utf-8")
@@ -161,7 +167,7 @@ def main():
             with tempfile.TemporaryDirectory(prefix="fasths-abi-") as tmp:
                 probe(report, Path(tmp))
                 marshal(report, Path(tmp))
-            required = len(LEVELS) * (4 + len(CASES))
+            required = len(LEVELS) * (5 + len(CASES))
             report["status"] = "dynamically_tested" if len(report["checks"]) == required else "failed"
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         report["detail"] = str(error)
