@@ -59,7 +59,9 @@ checkMirProgram maxFrame (MProg layouts funs mainFn exports) =
                Left err -> Left err
                Right () ->
                  let roots = mainFn : map (\(FExport _ fn _ _ _) -> fn) exports
-                 in checkEffects Nothing funMap roots
+                 in case checkFfiSymbols funMap funs exports of
+                      Left err -> Left err
+                      Right () -> checkEffects Nothing funMap roots
 
 checkLayouts :: [Layout] -> [(Int, Layout)] -> Either Str ()
 checkLayouts _       []       = Right ()
@@ -542,9 +544,18 @@ safePrim p =
              "fast.strLen", "fast.strAt", "fast.strSlice", "fast.strEq", "fast.strCmp",
              "fast.strAppend", "fast.showInt"] ||
   (case floatPrim p of
-     Just (_, FPRead) -> False
-     Just _ -> True
-     Nothing -> False)
+     Just (_, FPBinary _) -> True
+     Just (_, FPCompare _) -> True
+     Just (_, FPNeg) -> True
+     Just (_, FPAbs) -> True
+     Just (_, FPSqrt) -> True
+     Just (_, FPFromInt) -> True
+     Just (_, FPConvert) -> True
+     Just (_, FPTruncate) -> True
+     Just (_, FPParse) -> True
+     Just (_, FPPrint) -> True
+     Just (_, FPShow) -> True
+     _ -> False)
 
 checkSafeProgram :: MProg -> Either Str ()
 checkSafeProgram (MProg _ funs entry exports) =
@@ -553,7 +564,7 @@ checkSafeProgram (MProg _ funs entry exports) =
       roots = entry : map (\(FExport _ fn _ _ _) -> fn) exports
       funMap = smFromList (map (\f -> (mfName f, f)) funs)
   in if not (all allowedExport exports)
-     then Left "--safe requires pure i64 foreign exports"
+     then Left "--safe requires i64 foreign exports without IO results"
      else checkEffectsFor True Nothing funMap roots
 
 checkEffectsFor :: Bool -> Maybe ParMode -> StrMap MFun -> [Str] -> Either Str ()
@@ -703,6 +714,60 @@ ffiDescMTy d =
           strEq d "i32s" || strEq d "i32u" || strEq d "i64" || strEq d "ptr" then Just MInt
   else Nothing
 
+-- Opaque-pointer LLVM accepts calls whose types disagree with the actual
+-- definition. Check the internal side of each wrapper and require one C ABI
+-- per external name before the emitter deduplicates its declarations.
+checkFfiSymbols :: StrMap MFun -> [MFun] -> [FExport] -> Either Str ()
+checkFfiSymbols funMap funs exports =
+  let valid name =
+        let start c = isAlpha c || c == '_'
+            rest c = start c || isDigit c
+        in not (strNull name) && start (strAt name 0) && all rest (strToChars name) &&
+           not (smMember name funMap || strStartsWith "fast_rt_" name ||
+                strStartsWith "fh_" name || strEq name "fast_main" || strEq name "main")
+      reserved name =
+        strStartsWith "_" name || elemStr name
+          ["read", "write", "open", "close", "lseek", "fork", "execve", "waitpid", "environ",
+           "memcpy", "memmove", "memset", "memcmp", "bcmp", "mmap", "munmap",
+           "MultiByteToWideChar", "WideCharToMultiByte", "CompareStringOrdinal", "VirtualAlloc",
+           "CreateProcessW", "CloseHandle", "WaitForSingleObject", "GetExitCodeProcess"]
+      matches d t = case ffiDescMTy d of { Just mt -> mtyEq mt t; Nothing -> False }
+      compatible fn ret args io =
+        let expected = if io then args ++ ["void"] else args
+            actual = map mvTy (mfParams fn)
+        in not (mfInRegion fn || elemStr "void" args) && matches ret (mfRet fn) &&
+           length expected == length actual && all (\(d, t) -> matches d t) (zip expected actual)
+      collect acc s =
+        case s of
+          SSet _ (RPrim p _) | strStartsWith "ffi.call:" p || strStartsWith "ffi.addr:" p -> p : acc
+          SIf _ t f -> foldl collect (foldl collect acc t) f
+          SSwitch _ alts def -> foldl (\a (_, bs) -> foldl collect a bs) (foldl collect acc def) alts
+          SLoop bs -> foldl collect acc bs
+          SRegion _ _ bs -> foldl collect acc bs
+          _ -> acc
+      imports seen [] = Right ()
+      imports seen (p:ps) =
+        let body = strDrop 9 p
+        in if strStartsWith "ffi.addr:" p then
+             if valid body then imports seen ps else failInFun body "invalid or reserved foreign symbol"
+           else case splitSepChar ':' body of
+             [name, r, args] ->
+               let sig = strConcat [r, ":", args]
+               in if not (valid name) then failInFun name "invalid or reserved foreign symbol"
+                  else case smLookup name seen of
+                    Just prev | not (strEq prev sig) -> failInFun name "conflicting foreign signatures"
+                    _ -> imports (smInsert name sig seen) ps
+             _ -> failInFun p "malformed FFI primitive"
+      wrappers seen [] = imports seen (foldl (\a f -> foldl collect a (mfBody f)) [] funs)
+      wrappers seen (FExport name target ret args io : es) =
+        if not (valid name) || reserved name then failInFun name "invalid or reserved foreign export"
+        else if smMember name seen then failInFun name "duplicate foreign export"
+        else case smLookup target funMap of
+          Just fn | compatible fn ret args io ->
+            wrappers (smInsert name (strConcat [ret, ":", strJoin "," args]) seen) es
+          _ -> failInFun name "foreign export ABI mismatch"
+  in wrappers smEmpty exports
+
 splitSepChar :: Char -> Str -> [Str]
 splitSepChar sep s =
   let n = strLen s
@@ -807,7 +872,7 @@ primSig p =
          Nothing      -> Nothing
 
 -- =========================================================================
--- Built-in Self-Test for --selftest-mircheck (16 negative cases, Rules R1-R11)
+-- Built-in Self-Test for --selftest-mircheck (Rules R1-R11 and export wrappers)
 -- =========================================================================
 
 runOneSelfTest :: (Str, Either Str (), Str) -> IO ()
@@ -917,5 +982,19 @@ selfTestMirCheck = do
         , ("R11b channel arity",      checkMirProgram 65536 progR11b, "parallel worker signature mismatch")
         , ("R11c escaped endpoint",   checkMirProgram 65536 progR11c, "channel operation outside withChannel")
         ]
-  mapM_ runOneSelfTest tests
-  putStrLn "mircheck selftest: 16/16 rejected as expected"
+  let exported ret args io =
+        checkMirProgram 65536 (MProg [] [MFun "step" [p0] MInt False [SReturn (OVar p0)]]
+                               "step" [FExport "hs_step" "step" ret args io])
+      wrappers =
+        [ ("export result", exported "bool" ["i64"] False, "foreign export ABI mismatch")
+        , ("export parameter", exported "i64" ["f64"] False, "foreign export ABI mismatch")
+        , ("export arity", exported "i64" [] False, "foreign export ABI mismatch")
+        , ("export world", exported "i64" ["i64"] True, "foreign export ABI mismatch")
+        ]
+  case exported "i64" ["i64"] False of
+    Left err -> die err
+    Right () -> return ()
+  let checks = tests ++ wrappers
+      count = showInt (length checks)
+  mapM_ runOneSelfTest checks
+  putStrLn (strConcat ["mircheck selftest: ", count, "/", count, " rejected as expected"])

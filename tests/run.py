@@ -1199,7 +1199,7 @@ def suite(tmp):
     ENV["PATH"] = str(tmp) + os.pathsep + ENV.get("PATH", "")
     checked([FHS, "process_child.hs", "-o", child])
     msg = checked([FHS, "--selftest-mircheck"])
-    check("MirCheck self-test", b"mircheck selftest: 16/16 rejected as expected" in msg, msg)
+    check("MirCheck self-test", b"mircheck selftest: 20/20 rejected as expected" in msg, msg)
     opt_ir_checks(tmp)
     parallel_runtime_test(tmp)
     for group in ("ok", "rt"):
