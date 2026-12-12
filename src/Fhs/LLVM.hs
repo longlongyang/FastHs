@@ -1595,9 +1595,13 @@ emitRtPrim fd dst p ops st =
             (sym,  st6) = internMsg "strAt: index out of bounds" st5
             (bp,   st7) = freshTmp st6
             (bv,   st8) = freshTmp st7
-        emitLn fd (strConcat [oob, " = icmp uge i64 ", vi, ", ", sl])
+            (badLen, st9) = freshTmp st8
+            (badIdx, st10) = freshTmp st9
+        emitLn fd (strConcat [badLen, " = icmp slt i64 ", sl, ", 0"])
+        emitLn fd (strConcat [badIdx, " = icmp uge i64 ", vi, ", ", sl])
+        emitLn fd (strConcat [oob, " = or i1 ", badLen, ", ", badIdx])
         emitLn fd (strConcat ["br i1 ", oob, ", label %", lBad, ", label %", lOk])
-        stB <- emitLbl fd lBad st8
+        stB <- emitLbl fd lBad st10
         emitLn fd (strConcat ["call void @fast_rt_panic(ptr ", sym, ")"])
         emitLn fd "unreachable"
         stO <- emitLbl fd lOk stB
@@ -1621,12 +1625,16 @@ emitRtPrim fd dst p ops st =
             (np,  st11) = freshTmp st10
             (v0,  st12) = freshTmp st11
             (v1,  st13) = freshTmp st12
-        emitLn fd (strConcat [ok1, " = icmp ule i64 ", vo, ", ", sl])
+            (lenOK, st14) = freshTmp st13
+            (offOK, st15) = freshTmp st14
+        emitLn fd (strConcat [lenOK, " = icmp sge i64 ", sl, ", 0"])
+        emitLn fd (strConcat [offOK, " = icmp ule i64 ", vo, ", ", sl])
+        emitLn fd (strConcat [ok1, " = and i1 ", lenOK, ", ", offOK])
         emitLn fd (strConcat [rem1, " = sub i64 ", sl, ", ", vo])
         emitLn fd (strConcat [ok2, " = icmp ule i64 ", vl, ", ", rem1])
         emitLn fd (strConcat [ok, " = and i1 ", ok1, ", ", ok2])
         emitLn fd (strConcat ["br i1 ", ok, ", label %", lOk, ", label %", lBad])
-        stB <- emitLbl fd lBad st13
+        stB <- emitLbl fd lBad st15
         emitLn fd (strConcat ["call void @fast_rt_panic(ptr ", sym, ")"])
         emitLn fd "unreachable"
         stO <- emitLbl fd lOk stB
@@ -1668,22 +1676,8 @@ emitRtPrim fd dst p ops st =
         emitLn fd (strConcat [sl, " = extractvalue { ptr, i64 } ", sv, ", 1"])
         (vi, st4) <- loadScalar fd idx st3
         (vc, st5) <- loadScalar fd ch st4
-        let (oob, st6)  = freshTmp st5
-            (lBad, st7) = freshLabel "spoke_oob" st6
-            (lOk,  st8) = freshLabel "spoke_ok" st7
-            (sym,  st9) = internMsg "strPoke: index out of bounds" st8
-            (bp,  st10) = freshTmp st9
-            (b8,  st11) = freshTmp st10
-        emitLn fd (strConcat [oob, " = icmp uge i64 ", vi, ", ", sl])
-        emitLn fd (strConcat ["br i1 ", oob, ", label %", lBad, ", label %", lOk])
-        stB <- emitLbl fd lBad st11
-        emitLn fd (strConcat ["call void @fast_rt_panic(ptr ", sym, ")"])
-        emitLn fd "unreachable"
-        stO <- emitLbl fd lOk stB
-        emitLn fd (strConcat [bp, " = getelementptr inbounds i8, ptr ", sp, ", i64 ", vi])
-        emitLn fd (strConcat [b8, " = trunc i64 ", vc, " to i8"])
-        emitLn fd (strConcat ["store i8 ", b8, ", ptr ", bp])
-        bindVal fd dst sv stO
+        emitLn fd (strConcat ["call void @fast_rt_str_poke(ptr ", sp, ", i64 ", sl, ", i64 ", vi, ", i64 ", vc, ")"])
+        bindVal fd dst sv st5
       _ -> badPrim p
   else if strEq p "fast.strCopy" then
     case ops of
