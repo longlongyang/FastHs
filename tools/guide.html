@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}} · FastHs</title>
+  <meta name="description" content="{{description}}">
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+</head>
+<body class="guide {{slug}}">
+<a class="skip" href="#main">跳到正文</a>
+<header class="top">
+  <nav class="wrap" aria-label="主导航">
+    <a class="brand" href="index.html"><img src="mark.svg" width="37" height="30" alt="">FastHs</a>
+    <div class="links" id="nav">
+      <a href="index.html">概览</a>
+      <a href="index.html#features">语言特性</a>
+      <a href="llm.html">从零手写 LLM</a>
+      <a href="qwen.html">Qwen 后训练</a>
+    </div>
+    <div class="utilities">
+      <button class="theme" type="button" aria-label="切换配色"><svg aria-hidden="true"><use href="icons.svg#sun"/></svg></button>
+      <a class="github" href="https://github.com/longlongyang/FastHs"><svg aria-hidden="true"><use href="icons.svg#github"/></svg>GitHub<svg aria-hidden="true"><use href="icons.svg#up-right"/></svg></a>
+      <button class="menu" type="button" aria-controls="nav" aria-expanded="false" aria-label="导航菜单"><svg aria-hidden="true"><use href="icons.svg#menu"/></svg></button>
+    </div>
+  </nav>
+  <div class="progress"></div>
+</header>
+<main class="wrap reading" id="main">
+  <aside class="contents">
+    <a class="back" href="index.html#guides"><svg aria-hidden="true"><use href="icons.svg#arrow"/></svg>全部教程</a>
+    <details open>
+      <summary>本篇目录</summary>
+      <nav aria-label="本篇目录">{{toc}}</nav>
+    </details>
+  </aside>
+  <div class="text">
+    <article>
+      <div class="eyebrow">FASTHS <i></i> LLM 实战教程 <b>/ {{number}}</b></div>
+      <h1>{{title}}</h1>
+      <div class="prose">{{body}}</div>
+    </article>
+    <a class="next" href="{{next_url}}"><span><small>继续阅读</small>{{next_title}}</span><svg aria-hidden="true"><use href="icons.svg#arrow"/></svg></a>
+  </div>
+</main>
+<footer><div class="wrap"><a class="brand" href="index.html"><img src="mark.svg" width="28" height="24" alt="">FastHs</a><a href="https://github.com/longlongyang/FastHs/blob/main/LICENSE">Apache 2.0</a><a href="#main">返回顶部 ↑</a></div></footer>
+</body>
+</html>

@@ -4,6 +4,8 @@
 
 # FastHs
 
+[Website in Chinese](https://typed.cn/fasths/) · [Transformer tutorial](https://typed.cn/fasths/llm.html) · [Qwen fine-tuning](https://typed.cn/fasths/qwen.html)
+
 **FastHs** is a **strict, no-general-heap-allocation (no-`malloc`), no-tracing-GC** Haskell dialect and its **fully self-hosted** native compiler. It compiles source code through a typed, storage-annotated intermediate representation (MIR) to LLVM IR and links native executables with `clang`.
 
 FastHs supports type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO regions (`withRegion`), and full static safety verification (MirCheck R1–R11) runs unconditionally even at `-O0`.
@@ -62,7 +64,7 @@ The test suite and benchmark runner use Python 3.9+. Run these commands from the
 **Linux and macOS**
 
 ```sh
-git clone https://github.com/longlong921/FastHs.git
+git clone https://github.com/longlongyang/FastHs.git
 cd FastHs
 make bootstrap-check test
 ```
@@ -70,7 +72,7 @@ make bootstrap-check test
 **Windows PowerShell (Native, Zero MSYS2, Zero-Config Toolchain Discovery)**
 
 ```powershell
-git clone https://github.com/longlong921/FastHs.git
+git clone https://github.com/longlongyang/FastHs.git
 cd FastHs
 .\bootstrap\build.ps1 -Check -Test
 ```

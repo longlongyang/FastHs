@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>从零手写一个能训练和续写的 Transformer · FastHs</title>
+  <meta name="description" content="这篇教程用 FastHs 写一个自回归语言模型。输入 fasths ，模型一次预测一个字符，再把预测追加到输入。你会亲手搭起词嵌入、因果注意力和前馈网络，写出每一步反向传播，再用 Adam 训练、保存和重载。">
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+</head>
+<body class="guide llm">
+<a class="skip" href="#main">跳到正文</a>
+<header class="top">
+  <nav class="wrap" aria-label="主导航">
+    <a class="brand" href="index.html"><img src="mark.svg" width="37" height="30" alt="">FastHs</a>
+    <div class="links" id="nav">
+      <a href="index.html">概览</a>
+      <a href="index.html#features">语言特性</a>
+      <a href="llm.html">从零手写 LLM</a>
+      <a href="qwen.html">Qwen 后训练</a>
+    </div>
+    <div class="utilities">
+      <button class="theme" type="button" aria-label="切换配色"><svg aria-hidden="true"><use href="icons.svg#sun"/></svg></button>
+      <a class="github" href="https://github.com/longlongyang/FastHs"><svg aria-hidden="true"><use href="icons.svg#github"/></svg>GitHub<svg aria-hidden="true"><use href="icons.svg#up-right"/></svg></a>
+      <button class="menu" type="button" aria-controls="nav" aria-expanded="false" aria-label="导航菜单"><svg aria-hidden="true"><use href="icons.svg#menu"/></svg></button>
+    </div>
+  </nav>
+  <div class="progress"></div>
+</header>
+<main class="wrap reading" id="main">
+  <aside class="contents">
+    <a class="back" href="index.html#guides"><svg aria-hidden="true"><use href="icons.svg#arrow"/></svg>全部教程</a>
+    <details open>
+      <summary>本篇目录</summary>
+      <nav aria-label="本篇目录"><a href="#step-1"><span>01</span>先跑一遍完整程序</a>
+<a href="#step-2"><span>02</span>把文本变成预测任务</a>
+<a href="#step-3"><span>03</span>定义参数，先核对形状</a>
+<a href="#step-4"><span>04</span>让每个位置只看到过去</a>
+<a href="#step-5"><span>05</span>加上第二条残差路径和损失</a>
+<a href="#step-6"><span>06</span>不靠自动微分写反向传播</a>
+<a href="#step-7"><span>07</span>控制内存，生成文本并检查保存结果</a>
+<a href="#step-8"><span>08</span>对照本机结果</a></nav>
+    </details>
+  </aside>
+  <div class="text">
+    <article>
+      <div class="eyebrow">FASTHS <i></i> LLM 实战教程 <b>/ 01</b></div>
+      <h1>从零手写一个能训练和续写的 Transformer</h1>
+      <div class="prose"><p>这篇教程用 FastHs 写一个自回归语言模型。输入 <code>fasths </code>，模型一次预测一个字符，再把预测追加到输入。你会亲手搭起词嵌入、因果注意力和前馈网络，写出每一步反向传播，再用 Adam 训练、保存和重载。</p>
+<p>模型只有 <strong>27,264 个可训练参数</strong>，适合看清大语言模型的基本训练流程。语料只有 97 个字符，训练结果主要体现记忆能力。要用真实的十亿参数模型，接着看 <a href="qwen.html">Qwen3.5-2B 后训练</a>。</p>
+<h2 id="step-1"><span>01</span>先跑一遍完整程序</h2>
+<p>完整源码在 <a href="https://github.com/longlongyang/FastHs/blob/main/examples/llm/TinyGPT.hs">TinyGPT.hs</a>。网络结构、求导顺序、优化循环和解码都用 FastHs 写，底层使用 <a href="https://github.com/longlongyang/FastHs/blob/main/lib/Control/KUDA.hs">KUDA 张量算子</a>。无需预训练权重、Python 训练框架或外部语料。</p>
+<p>在 Linux x86-64 或 WSL2 的仓库根目录执行。需要带 NVPTX 后端的 Clang 18+、Make、gzip 和 Python 3.9+。Python 在构建时生成算子参数表，训练程序是原生可执行文件。</p>
+<div class="code-block"><div class="code-header"><span>Shell</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-sh">make -j4 build/tiny
+<span class="fn">FASTHS_KUDA</span><span class="op">=</span>cuda build/tiny
+<span class="fn">FASTHS_KUDA</span><span class="op">=</span>cpu build/tiny</code></pre></div>
+<p>有计算能力 7.0 以上的 NVIDIA 显卡时，第一条运行命令必须打印真实设备名。没有可用显卡时，直接执行 <code>build/tiny</code> 走自动选择。两次运行会写同一个 <code>build/tiny.fhk</code>，要保留两份权重可在第二次运行前复制第一份。</p>
+<p>若想自己逐段改写，可以从现成的可编译入口开始。</p>
+<div class="code-block"><div class="code-header"><span>Shell</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-sh">cp examples/llm/TinyGPT.hs build/MyGPT.hs
+bin/fhs -O2 build/MyGPT.hs -o build/my-gpt
+<span class="fn">FASTHS_KUDA</span><span class="op">=</span>cuda build/my-gpt</code></pre></div>
+<p>下文的片段均对应完整文件或 <a href="https://github.com/longlongyang/FastHs/blob/main/lib/AI/LLM.hs">AI.LLM</a> 中的函数。读代码时把每行看成一组带形状的矩阵运算。</p>
+<h2 id="step-2"><span>02</span>把文本变成预测任务</h2>
+<p>词表包含 <code>a</code> 到 <code>z</code>、空格和句号。<code>encode</code> 把它们映射到整数 0 到 27，<code>decode</code> 执行逆变换。比如字符串 <code>fast</code> 产生 3 对输入和目标。</p>
+<div class="table-scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th style="text-align:right">位置</th>
+<th>已看到的前缀</th>
+<th>该行输入</th>
+<th>目标</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td style="text-align:right">0</td>
+<td><code>f</code></td>
+<td><code>f</code></td>
+<td><code>a</code></td>
+</tr>
+<tr>
+<td style="text-align:right">1</td>
+<td><code>fa</code></td>
+<td><code>a</code></td>
+<td><code>s</code></td>
+</tr>
+<tr>
+<td style="text-align:right">2</td>
+<td><code>fas</code></td>
+<td><code>s</code></td>
+<td><code>t</code></td>
+</tr>
+</tbody>
+</table></div>
+<p>每次取 33 个字符，前 32 个作输入，后 32 个作监督信号。最后一个目标需要第 33 个字符，忘了它就会差一行。</p>
+<div class="code-block"><div class="code-header"><span>FastHs</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-haskell"><span class="fn">window</span> <span class="op">::</span> <span class="type">Int</span> <span class="op">-&gt;</span> <span class="type">IO</span> (<span class="type">Tensor</span>, <span class="type">Tensor</span>)
+<span class="fn">window</span> offset <span class="op">=</span> <span class="kw">do</span>
+  <span class="kw">let</span> ids <span class="op">=</span> map encode (take (context <span class="op">+</span> <span class="num">1</span>) (drop offset (corpus <span class="op">++</span> corpus)))
+  tokens <span class="op">&lt;-</span> oneHot vocab (take context ids)
+  targets <span class="op">&lt;-</span> upload context <span class="num">1</span> (map fromIntegral (tail ids))
+  return (tokens, targets)</code></pre></div>
+<p><code>corpus ++ corpus</code> 让末尾可以绕回开头。每个位置对应一个训练窗口。这里数据极小，可以把所有窗口一次上传。第 <code>step</code> 步选择 <code>(step * 37) rem 97</code>，遍历顺序可复现。扩大语料时按批次上传，避免为每个位置长期保留两块张量。</p>
+<h2 id="step-3"><span>03</span>定义参数，先核对形状</h2>
+<p>设上下文长度 <code>T=32</code>，隐藏宽度 <code>D=48</code>，前馈宽度 <code>F=96</code>，词表大小 <code>V=28</code>。每个训练步骤处理一个窗口。<code>initWeight</code> 从固定种子初始化均匀分布权重，<code>parameter</code> 额外建立两个全零矩阵作为 Adam 的一阶矩和二阶矩。</p>
+<div class="table-scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th>矩阵</th>
+<th>形状</th>
+<th style="text-align:right">参数数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>词嵌入 E</td>
+<td>28 × 48</td>
+<td style="text-align:right">1,344</td>
+</tr>
+<tr>
+<td>可学习位置 P</td>
+<td>32 × 48</td>
+<td style="text-align:right">1,536</td>
+</tr>
+<tr>
+<td>Q、K、V、输出投影</td>
+<td>4 个 48 × 48</td>
+<td style="text-align:right">9,216</td>
+</tr>
+<tr>
+<td>门控、升维、降维</td>
+<td>两个 48 × 96 和一个 96 × 48</td>
+<td style="text-align:right">13,824</td>
+</tr>
+<tr>
+<td>词表投影</td>
+<td>48 × 28</td>
+<td style="text-align:right">1,344</td>
+</tr>
+</tbody>
+</table></div>
+<p>三处 RMSNorm 共用全 1 的固定缩放向量，省去可训练的归一化参数。<code>linear x w</code> 做 <code>xW</code>，没有偏置。把 <code>32×28</code> 的独热矩阵乘上 <code>E</code> 等价于逐行查词嵌入表。再加 <code>P</code>，模型就能区分同一个字符在不同位置的出现。大词表需要直接查表，Qwen 示例中可以看到对应的 <code>embed_bf16</code> 内核。</p>
+<h2 id="step-4"><span>04</span>让每个位置只看到过去</h2>
+<p><code>forward</code> 的第一段产生查询、键和值。先对每行做 RMSNorm，再用三个不同的权重投影。</p>
+<div class="code-block"><div class="code-header"><span>FastHs</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-haskell"><span class="fn">emb</span> <span class="op">&lt;-</span> linear tokens e
+<span class="fn">x</span> <span class="op">&lt;-</span> add emb (value pos)
+<span class="fn">a</span> <span class="op">&lt;-</span> rmsNorm x gamma
+<span class="fn">q</span> <span class="op">&lt;-</span> linear a wq
+<span class="fn">k</span> <span class="op">&lt;-</span> linear a wk
+<span class="fn">v</span> <span class="op">&lt;-</span> linear a wv
+(mix, att) <span class="op">&lt;-</span> attend q k v
+<span class="fn">proj</span> <span class="op">&lt;-</span> linear mix wo
+<span class="fn">h</span> <span class="op">&lt;-</span> add x proj</code></pre></div>
+<p><code>attend</code> 里有四步。</p>
+<ol>
+<li><code>matmulT q k</code> 计算 <code>QKᵀ</code>，得到 <code>32×32</code> 的分数。</li>
+<li><code>causalMask</code> 原地除以 <code>√48</code>，并把第 <code>i</code> 行所有 <code>j &gt; i</code> 的位置设成负无穷。</li>
+<li>对每行做减去最大值的 softmax。未来位置的概率为零，第一行必须是 <code>[1,0,...]</code>。</li>
+<li>概率矩阵乘 <code>V</code>，得到每个位置汇总的历史信息。记录 <code>Q、K、V</code> 和概率矩阵，留给反向传播。</li>
+</ol>
+<p>可以试着改动最后一个输入字符。前 31 行的预测应保持不变。如果它们变化，先检查矩阵转置方向和掩码。</p>
+<h2 id="step-5"><span>05</span>加上第二条残差路径和损失</h2>
+<p>前馈层对每个位置分别处理。第一路产生门值，第二路产生内容，<code>siluMul g u</code> 计算 <code>g × sigmoid(g) × u</code>。</p>
+<div class="code-block"><div class="code-header"><span>FastHs</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-haskell"><span class="fn">b</span> <span class="op">&lt;-</span> rmsNorm h gamma
+<span class="fn">g</span> <span class="op">&lt;-</span> linear b gate
+<span class="fn">u</span> <span class="op">&lt;-</span> linear b up
+<span class="fn">act</span> <span class="op">&lt;-</span> siluMul g u
+<span class="fn">mlp</span> <span class="op">&lt;-</span> linear act down
+<span class="fn">out</span> <span class="op">&lt;-</span> add h mlp
+<span class="fn">z</span> <span class="op">&lt;-</span> rmsNorm out gamma
+<span class="fn">logits</span> <span class="op">&lt;-</span> linear z headW</code></pre></div>
+<p><code>logits</code> 的形状是 <code>32×28</code>。第 <code>i</code> 行给出那个位置之后的字符分数。标签是一个 <code>32×1</code> 的整数 ID 列，以 FP32 精确表示。对目标 <code>y</code>，该行交叉熵为 <code>max(z) − z[y] + log(sum(exp(z − max(z))))</code>。先减最大值能避免指数溢出。</p>
+<p>训练时用 <code>crossEntropyGrad logits targets</code> 直接得到 <code>(softmax(logits) − oneHot(targets)) / T</code>。每 150 步才用 <code>evaluate</code> 读回损失，减少 GPU 等待主机的次数。若每步都需要损失和梯度，可直接调用 <code>crossEntropy</code>。</p>
+<h2 id="step-6"><span>06</span>不靠自动微分写反向传播</h2>
+<p>从 <code>backward</code> 的顶部向下读，正好是前向计算的逆序。先用最后的投影举例。</p>
+<div class="code-block"><div class="code-header"><span>FastHs</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-haskell">(dz, dHead) <span class="op">&lt;-</span> linearGrad z headW dy
+<span class="fn">dOut</span> <span class="op">&lt;-</span> rmsBackward out gamma dz
+(dAct, dDown) <span class="op">&lt;-</span> linearGrad act down dOut
+(dg, du) <span class="op">&lt;-</span> siluBackward g u dAct</code></pre></div>
+<p>若 <code>Y=XW</code>，则 <code>dX=dY Wᵀ</code>、<code>dW=Xᵀ dY</code>。前者用 <code>matmulT</code>，后者用 <code>matmulLeftT</code>。这两个乘法次序互换后，方阵有时仍能运行，梯度却已经错了。</p>
+<p>注意力的反向更容易漏项。令 <code>p</code> 为因果 softmax 概率，<code>dy</code> 为 <code>pV</code> 收到的梯度。<code>attentionGrad</code> 执行以下计算。</p>
+<div class="code-block"><div class="code-header"><span>FastHs</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-haskell"><span class="fn">dv</span> <span class="op">&lt;-</span> matmulLeftT p dy
+<span class="fn">dp</span> <span class="op">&lt;-</span> matmulT dy v
+<span class="fn">ds</span> <span class="op">&lt;-</span> softmaxBackward p dp scale
+<span class="fn">dq</span> <span class="op">&lt;-</span> matmul ds k
+<span class="fn">dk</span> <span class="op">&lt;-</span> matmulLeftT ds q</code></pre></div>
+<p>每行 <code>ds = p × (dp − sum(p × dp)) / √D</code>，其中乘号表示逐元素乘。因为掩码位置的 <code>p</code> 已为零，它们也不会传回梯度。模型还有两条残差路径。对 <code>h=x+proj</code>，来自 <code>h</code> 的梯度要直接加到 <code>x</code>，同时沿 <code>proj</code> 分支回传。代码里的 <code>dh &lt;- add dOut dh1</code> 和 <code>dx &lt;- add dh dx1</code> 就是这两次相加。</p>
+<p>等全部参数梯度都算完，再依次 <code>update step 0.003</code>。如果在计算 <code>dX</code> 前就修改 <code>W</code>，梯度会对应不同版本的模型。底层 <a href="https://github.com/longlongyang/FastHs/blob/main/rt/kuda/train.cu">train.cu</a> 实现 Adam 偏差修正，<code>β₁=0.9</code>、<code>β₂=0.999</code>、<code>ε=1e-8</code>。</p>
+<h2 id="step-7"><span>07</span>控制内存，生成文本并检查保存结果</h2>
+<p><code>withKUDA</code> 持有模型、参数和输入窗口。每步的 <code>withFrame</code> 回收中间张量的句柄，让下一个步骤复用存储。每步的 <code>withRegion</code> 另外回收 FastHs 的临时列表。把参数建在循环外，否则第一步退出之后就不能继续更新。</p>
+<p>生成时先给出 <code>&quot;fasths &quot;</code>。短前缀右侧补空格，取最后一个真实字符所对应那一行的最高分 ID。因果掩码保证右侧填充不产生影响。前缀长于 32 时保留最后 32 个字符，再重复 48 次。这个实现每次重算窗口，适合逐行检查。<code>saveWeights</code> 按固定顺序写出十个矩阵，程序创建另一个模型，加载后重新生成并比较文本。文件只含权重，继续训练时需要单独处理优化器状态。</p>
+<h2 id="step-8"><span>08</span>对照本机结果</h2>
+<p>2026-12-12，WSL2 Ubuntu 24.04、RTX 2060 6 GB、Clang 18.1.3。在 <code>FASTHS_KUDA=cuda</code> 下实测得到以下结果。</p>
+<div class="code-block"><div class="code-header"><span>文本</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-text">NVIDIA GeForce RTX 2060
+step=150 loss=0.74852556
+step=300 loss=0.14766112
+step=450 loss=0.113122925
+step=600 loss=0.12237482
+window_loss=3.7793474 -&gt; 0.037592717
+fasths runs on a gpu. tiny models learn words. fasths r
+model reload OK</code></pre></div>
+<p>日志里的 <code>step</code> 损失来自当步窗口，<code>window_loss</code> 始终用窗口 0 做训练前后对比，因此两者不必相等。CPU 最终固定窗口损失是 <code>0.037501466</code>，生成文本相同。这里没有独立验证集。要判断泛化能力，应在切窗口前先按文本划分训练和验证集，避免重叠窗口泄漏。</p>
+<p><a href="https://github.com/longlongyang/FastHs/blob/main/docs/KUDA.zh-CN.md">速度报告</a> 记录了训练循环与完整进程耗时。修改求导公式后先运行 <code>make test-kuda</code> 和 <code>make test-kuda-gpu</code>，它们会把算子梯度与独立计算的有限差分逐项比较。</p>
+</div>
+    </article>
+    <a class="next" href="qwen.html"><span><small>继续阅读</small>在 6 GB 显卡上给 Qwen3.5-2B 做 LoRA 后训练</span><svg aria-hidden="true"><use href="icons.svg#arrow"/></svg></a>
+  </div>
+</main>
+<footer><div class="wrap"><a class="brand" href="index.html"><img src="mark.svg" width="28" height="24" alt="">FastHs</a><a href="https://github.com/longlongyang/FastHs/blob/main/LICENSE">Apache 2.0</a><a href="#main">返回顶部 ↑</a></div></footer>
+</body>
+</html>

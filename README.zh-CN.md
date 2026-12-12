@@ -4,6 +4,8 @@
 
 # FastHs
 
+[中文官网](https://typed.cn/fasths/) · [从零手写 LLM](https://typed.cn/fasths/llm.html) · [Qwen 后训练](https://typed.cn/fasths/qwen.html)
+
 **FastHs** 是一门**严格求值、无通用堆分配（no-`malloc`）、无追踪 GC（no-GC）**的 Haskell 方言及其**完全自举（self-hosted）**原生编译器。它将源代码经由带类型与存储信息的中间表示（MIR）编译为 LLVM IR，并通过 `clang` 生成原生可执行文件。
 
 FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型、可静态特化的高阶函数与捕获局部变量的 lambda。所有闭包都在编译期消除，动态对象由显式 LIFO 区域（`withRegion`）管理，在 `-O0` 下也会执行完整的静态安全检查（MirCheck R1–R11）。
@@ -62,7 +64,7 @@ python3 bench/kuda.py
 **Linux 和 macOS**
 
 ```sh
-git clone https://github.com/longlong921/FastHs.git
+git clone https://github.com/longlongyang/FastHs.git
 cd FastHs
 make bootstrap-check test
 ```
@@ -70,7 +72,7 @@ make bootstrap-check test
 **Windows PowerShell（原生免 MSYS2，零配置自动发现工具链）**
 
 ```powershell
-git clone https://github.com/longlong921/FastHs.git
+git clone https://github.com/longlongyang/FastHs.git
 cd FastHs
 .\bootstrap\build.ps1 -Check -Test
 ```

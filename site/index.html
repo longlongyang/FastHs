@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FastHs · 函数式表达，原生性能</title>
+  <meta name="description" content="FastHs 是严格求值的 Haskell 方言。用自举编译器生成原生程序，探索区域内存管理、多核并行、GPU 张量计算与语言模型训练。">
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+  <script src="waves.js" defer></script>
+</head>
+<body class="home">
+<a class="skip" href="#main">跳到正文</a>
+<header class="top">
+  <nav class="wrap" aria-label="主导航">
+    <a class="brand" href="index.html"><img src="mark.svg" width="37" height="30" alt="">FastHs</a>
+    <div class="links" id="nav">
+      <a href="index.html">概览</a>
+      <a href="index.html#features">语言特性</a>
+      <a href="llm.html">从零手写 LLM</a>
+      <a href="qwen.html">Qwen 后训练</a>
+    </div>
+    <div class="utilities">
+      <button class="theme" type="button" aria-label="切换配色"><svg aria-hidden="true"><use href="icons.svg#sun"/></svg></button>
+      <a class="github" href="https://github.com/longlongyang/FastHs"><svg aria-hidden="true"><use href="icons.svg#github"/></svg>GitHub<svg aria-hidden="true"><use href="icons.svg#up-right"/></svg></a>
+      <button class="menu" type="button" aria-controls="nav" aria-expanded="false" aria-label="导航菜单"><svg aria-hidden="true"><use href="icons.svg#menu"/></svg></button>
+    </div>
+  </nav>
+</header>
+<main id="main">
+  <section class="hero">
+    <div class="wrap">
+      <div class="art" aria-hidden="true">
+        <canvas></canvas>
+        <img class="prism" src="prism.svg" width="540" height="440" alt="">
+      </div>
+      <div class="intro">
+        <a class="license" href="https://github.com/longlongyang/FastHs/blob/main/LICENSE"><i></i>开源项目 <span>·</span> Apache 2.0</a>
+        <h1>FastHs</h1>
+        <p class="headline">函数式表达，<strong>原生性能</strong></p>
+        <p class="lead">FastHs 是一门严格求值的 Haskell 方言。自举编译器通过 LLVM 生成原生代码，支持显式内存管理、多核 CPU 并行与 GPU 张量计算。</p>
+        <div class="actions">
+          <a class="primary" href="#start">快速开始<svg aria-hidden="true"><use href="icons.svg#arrow"/></svg></a>
+          <a class="secondary" href="#guides"><svg aria-hidden="true"><use href="icons.svg#book"/></svg>LLM 实战教程</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap section" id="features">
+    <div class="section-title">
+      <h2>语言特性</h2>
+      <a class="more" href="https://github.com/longlongyang/FastHs/blob/main/docs/LANGUAGE.zh-CN.md">语言参考<svg aria-hidden="true"><use href="icons.svg#up-right"/></svg></a>
+    </div>
+    <div class="features">
+      <a href="https://github.com/longlongyang/FastHs/blob/main/docs/LANGUAGE.zh-CN.md">
+        <svg aria-hidden="true"><use href="icons.svg#lambda"/></svg>
+        <h3>严格求值与类型推导</h3>
+        <p>用模式匹配和代数数据类型描述问题。编译器推导类型，并在编译期消除闭包。</p>
+      </a>
+      <a href="https://github.com/longlongyang/FastHs/blob/main/docs/DESIGN.zh-CN.md">
+        <svg aria-hidden="true"><use href="icons.svg#layers"/></svg>
+        <h3>区域内存管理</h3>
+        <p>用 withRegion 划定对象的生命周期，退出作用域时统一释放。核心运行时无需追踪式 GC。</p>
+      </a>
+      <a href="https://github.com/longlongyang/FastHs/blob/main/docs/CONCURRENCY.zh-CN.md">
+        <svg aria-hidden="true"><use href="icons.svg#chip"/></svg>
+        <h3>多核原生并行</h3>
+        <p>通过 parMap 和 parFoldMap 把任务分给原生线程池。编译器检查共享写入和区域分配。</p>
+      </a>
+      <a href="https://github.com/longlongyang/FastHs/blob/main/docs/KUDA.zh-CN.md">
+        <svg aria-hidden="true"><use href="icons.svg#network"/></svg>
+        <h3>GPU 与语言模型</h3>
+        <p>KUDA 自动选择兼容的 NVIDIA 显卡或 CPU。用同一套张量接口实现注意力、求导和参数更新。</p>
+      </a>
+    </div>
+  </section>
+
+  <section class="wrap section" id="start">
+    <div class="section-title">
+      <h2>快速开始</h2>
+      <a class="more" href="https://github.com/longlongyang/FastHs/blob/main/docs/BOOTSTRAP.zh-CN.md">自举原理<svg aria-hidden="true"><use href="icons.svg#up-right"/></svg></a>
+    </div>
+    <div class="start-grid">
+      <div>
+        <h3>01 <span>构建编译器</span></h3>
+        <p>从仓库内的 LLVM IR 种子开始，FastHs 可以编译自己。Linux x86-64 需要 Clang 18+、GNU Make 和 gzip，macOS 需要 Xcode 命令行工具。</p>
+        <div class="code-block shell">
+          <div class="code-header">
+            <div class="tabs" aria-label="选择操作系统">
+              <button aria-pressed="true" aria-controls="unix">Linux / macOS</button>
+              <button aria-pressed="false" aria-controls="win">Windows</button>
+            </div>
+            <button data-copy class="copy-btn">复制</button>
+          </div>
+          <pre id="unix" tabindex="0"><code>git clone https://github.com/longlongyang/FastHs.git
+cd FastHs
+make</code></pre>
+          <pre id="win" tabindex="0" hidden><code>git clone https://github.com/longlongyang/FastHs.git
+cd FastHs
+.\bootstrap\build.ps1</code></pre>
+        </div>
+        <p id="windows-note" hidden>Windows x64 请在 PowerShell 中操作，先安装 LLVM Clang、Visual Studio C++ 生成工具和 Windows SDK。</p>
+        <h3>02 <span>编译并运行</span></h3>
+        <p>将选中的示例保存为仓库根目录下的 <code>hello.hs</code>，然后执行对应命令。</p>
+        <div class="code-block shell">
+          <div class="code-header"><span id="shell-name">Shell</span><button data-copy class="copy-btn">复制</button></div>
+          <pre tabindex="0"><code id="run">bin/fhs -O2 hello.hs -o hello
+./hello</code></pre>
+        </div>
+      </div>
+      <div>
+        <div class="code-block example">
+          <div class="code-header">
+            <div class="tabs" aria-label="选择示例">
+              <button aria-pressed="true" aria-controls="hello">基础语法</button>
+              <button aria-pressed="false" aria-controls="cpu">CPU 并行</button>
+              <button aria-pressed="false" aria-controls="gpu">KUDA</button>
+            </div>
+            <button data-copy class="copy-btn">复制</button>
+          </div>
+          <pre id="hello" tabindex="0"><code class="language-haskell"><span class="kw">module</span> Main <span class="kw">where</span>
+
+<span class="fn">fib</span> <span class="op">::</span> <span class="type">Int</span> <span class="op">-&gt;</span> <span class="type">Int</span>
+<span class="fn">fib</span> <span class="num">0</span> <span class="op">=</span> <span class="num">0</span>
+<span class="fn">fib</span> <span class="num">1</span> <span class="op">=</span> <span class="num">1</span>
+<span class="fn">fib</span> n <span class="op">=</span> fib (n <span class="op">-</span> <span class="num">1</span>) <span class="op">+</span> fib (n <span class="op">-</span> <span class="num">2</span>)
+
+<span class="fn">main</span> <span class="op">::</span> <span class="type">IO</span> ()
+<span class="fn">main</span> <span class="op">=</span> withRegion (<span class="num">1024</span> <span class="op">*</span> <span class="num">1024</span>) <span class="op">$</span> <span class="kw">do</span>
+  printInt (fib <span class="num">20</span>)</code></pre>
+          <pre id="cpu" hidden tabindex="0"><code class="language-haskell"><span class="kw">module</span> Main <span class="kw">where</span>
+
+<span class="kw">import</span> Control.Concurrent
+
+<span class="fn">main</span> <span class="op">::</span> <span class="type">IO</span> ()
+<span class="fn">main</span> <span class="op">=</span> withRegion (<span class="num">1024</span> <span class="op">*</span> <span class="num">1024</span>) <span class="op">$</span> <span class="kw">do</span>
+  <span class="kw">let</span> squares <span class="op">=</span> parMap <span class="num">4</span> (<span class="fn">\</span>x <span class="op">-&gt;</span> x <span class="op">*</span> x) [<span class="num">1</span><span class="op">..</span><span class="num">1000</span>]
+  printInt (sum squares)</code></pre>
+          <pre id="gpu" hidden tabindex="0"><code class="language-haskell"><span class="kw">module</span> Main <span class="kw">where</span>
+
+<span class="kw">import</span> Control.KUDA
+
+<span class="fn">main</span> <span class="op">::</span> <span class="type">IO</span> ()
+<span class="fn">main</span> <span class="op">=</span> withRegion (<span class="num">1024</span> <span class="op">*</span> <span class="num">1024</span>) <span class="op">$</span> withKUDA <span class="op">$</span> <span class="kw">do</span>
+  a <span class="op">&lt;-</span> upload <span class="num">2</span> <span class="num">2</span> [<span class="num">1</span>, <span class="num">2</span>, <span class="num">3</span>, <span class="num">4</span>]
+  b <span class="op">&lt;-</span> matmul a a
+  xs <span class="op">&lt;-</span> download b
+  putStrLn (strFromChars (show xs))</code></pre>
+          <div class="output"><span><svg aria-hidden="true"><use href="icons.svg#terminal"/></svg>运行结果</span><output id="result">6765</output></div>
+        </div>
+        <p id="explain">两个基例和一条递归规则构成了斐波那契函数。编译器根据参数的值匹配对应的方程，求出第 20 项。</p>
+        <p>标准库覆盖 Haskell 2010 的 31 个模块，另有 JSON、正则表达式、网络和压缩库。随编译器一起构建的工具包括交互环境 fhsi、格式化器 fhsfmt 和语言服务器 fhsls。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap section" id="bench">
+    <div class="section-title">
+      <h2>CPU 与 GPU 实测</h2>
+      <a class="more" href="https://github.com/longlongyang/FastHs/blob/main/docs/KUDA.zh-CN.md">测试方法<svg aria-hidden="true"><use href="icons.svg#up-right"/></svg></a>
+    </div>
+    <div class="benchmark">
+      <div class="chart">
+        <div class="bar-head">
+          <label>FP32 方阵
+            <select id="size">
+              <option>32</option><option>128</option><option>512</option><option selected>1024</option>
+            </select>
+          </label>
+          <label><input type="checkbox" id="copies"> 计入数据拷贝</label>
+        </div>
+        <div aria-live="polite">
+          <div class="bar"><label>CPU</label><div><i style="width:100%"></i></div><b>40.3662 ms</b></div>
+          <div class="bar"><label>GPU</label><div><i style="width:14.55%"></i></div><b>5.8751 ms</b></div>
+        </div>
+      </div>
+      <div class="bench-note">
+        <strong id="ratio">6.87×</strong>
+        <h3>矩阵乘法加速比</h3>
+        <p id="verdict">数据常驻时，GPU 计算 1024 阶方阵更快。</p>
+        <p>对同一个 FastHs 程序切换 KUDA 后端，取 9 次耗时的中位数。设备为 Core i7-9750H 和 RTX 2060 6 GB，系统为 WSL2 Ubuntu 24.04。</p>
+      </div>
+    </div>
+    <p class="note">任务大小会影响结果。TinyGPT 训练 600 步的循环加速了 1.27 倍。计入驱动初始化、文本生成和存盘后，CPU 全程用时 763 ms，GPU 则用了 1035 ms。</p>
+  </section>
+
+  <section class="wrap section" id="guides">
+    <div class="section-title"><h2>LLM 实战教程</h2></div>
+    <div class="lessons">
+      <a href="llm.html">
+        <div class="eyebrow">01 <i></i> AI.LLM</div>
+        <h3>从零手写 Transformer</h3>
+        <p>从 97 个字符出发，手写因果注意力、反向传播和 Adam 更新，训练一个可以续写文本的微型语言模型。</p>
+        <span>开始学习<svg aria-hidden="true"><use href="icons.svg#arrow"/></svg></span>
+      </a>
+      <a href="qwen.html">
+        <div class="eyebrow">02 <i></i> AI.Qwen</div>
+        <h3>Qwen3.5-2B 的 LoRA 后训练</h3>
+        <p>在 6 GB NVIDIA 显卡上运行 24 层文本主干，微调最后一层，用留出的客服工单检验分类结果。</p>
+        <span>开始学习<svg aria-hidden="true"><use href="icons.svg#arrow"/></svg></span>
+      </a>
+    </div>
+  </section>
+</main>
+<footer><div class="wrap"><a class="brand" href="index.html"><img src="mark.svg" width="28" height="24" alt="">FastHs</a><a href="https://github.com/longlongyang/FastHs/blob/main/LICENSE">Apache 2.0</a><a href="#main">返回顶部 ↑</a></div></footer>
+</body>
+</html>

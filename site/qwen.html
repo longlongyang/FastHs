@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>在 6 GB 显卡上给 Qwen3.5-2B 做 LoRA 后训练 · FastHs</title>
+  <meta name="description" content="我们要给客服工单分流。用户描述问题，模型只输出一个字母。退款去 A，物流去 B，账号去 C。提示里只列出三个可选字母，具体映射由训练样本教给模型。">
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="site.js" defer></script>
+</head>
+<body class="guide qwen">
+<a class="skip" href="#main">跳到正文</a>
+<header class="top">
+  <nav class="wrap" aria-label="主导航">
+    <a class="brand" href="index.html"><img src="mark.svg" width="37" height="30" alt="">FastHs</a>
+    <div class="links" id="nav">
+      <a href="index.html">概览</a>
+      <a href="index.html#features">语言特性</a>
+      <a href="llm.html">从零手写 LLM</a>
+      <a href="qwen.html">Qwen 后训练</a>
+    </div>
+    <div class="utilities">
+      <button class="theme" type="button" aria-label="切换配色"><svg aria-hidden="true"><use href="icons.svg#sun"/></svg></button>
+      <a class="github" href="https://github.com/longlongyang/FastHs"><svg aria-hidden="true"><use href="icons.svg#github"/></svg>GitHub<svg aria-hidden="true"><use href="icons.svg#up-right"/></svg></a>
+      <button class="menu" type="button" aria-controls="nav" aria-expanded="false" aria-label="导航菜单"><svg aria-hidden="true"><use href="icons.svg#menu"/></svg></button>
+    </div>
+  </nav>
+  <div class="progress"></div>
+</header>
+<main class="wrap reading" id="main">
+  <aside class="contents">
+    <a class="back" href="index.html#guides"><svg aria-hidden="true"><use href="icons.svg#arrow"/></svg>全部教程</a>
+    <details open>
+      <summary>本篇目录</summary>
+      <nav aria-label="本篇目录"><a href="#step-1"><span>01</span>准备本机环境</a>
+<a href="#step-2"><span>02</span>先训练，再用另一个进程复核</a>
+<a href="#step-3"><span>03</span>看懂一个训练样本</a>
+<a href="#step-4"><span>04</span>为什么显存装得下</a>
+<a href="#step-5"><span>05</span>手推 LoRA 梯度</a>
+<a href="#step-6"><span>06</span>核对本机结果</a>
+<a href="#step-7"><span>07</span>选做独立数值对照</a>
+<a href="#step-8"><span>08</span>换成自己的工单</a></nav>
+    </details>
+  </aside>
+  <div class="text">
+    <article>
+      <div class="eyebrow">FASTHS <i></i> LLM 实战教程 <b>/ 02</b></div>
+      <h1>在 6 GB 显卡上给 Qwen3.5-2B 做 LoRA 后训练</h1>
+      <div class="prose"><p>我们要给客服工单分流。用户描述问题，模型只输出一个字母。退款去 A，物流去 B，账号去 C。提示里只列出三个可选字母，具体映射由训练样本教给模型。</p>
+<p>本教程使用 <a href="https://huggingface.co/Qwen/Qwen3.5-2B">Qwen 官方的 Qwen3.5-2B</a> 的文本主干，完成一次<strong>单词元答案的监督微调</strong>。完整 24 层都参与前向计算，只训练最后一层 MLP 降维投影的 LoRA 参数。训练在 FastHs 和 KUDA 中完成。Python 准备分词结果和权重索引，另有可选的 Transformers 独立对照。</p>
+<p><a href="https://github.com/longlongyang/FastHs/blob/main/examples/llm/QwenLoRA.hs">训练入口</a> · <a href="https://github.com/longlongyang/FastHs/blob/main/lib/AI/Qwen.hs">FastHs LoRA 库</a> · <a href="https://github.com/longlongyang/FastHs/blob/main/rt/kuda/qwen.c">原生前向</a> · <a href="https://github.com/longlongyang/FastHs/blob/main/examples/llm/tickets.jsonl">示例数据</a></p>
+<h2 id="step-1"><span>01</span>准备本机环境</h2>
+<p>以下命令在仓库根目录执行。实测环境是 Ubuntu 24.04 WSL2、Clang 18.1.3、Python 3.12、RTX 2060 6 GB 和 NVIDIA 驱动 581.57。原生 CUDA 目标是 SM 7.0，RTX 2060 的计算能力是 7.5。预留约 5 GB 磁盘存放模型，以及额外的构建和 Python 环境空间。</p>
+<div class="code-block"><div class="code-header"><span>Shell</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-sh">nvidia-smi
+clang --print-targets | grep nvptx64
+make -j4 build/qwen-lora
+make test-kuda-gpu</code></pre></div>
+<p>最后一条命令会验证 GPU 设备、算子、反向梯度和微型模型。这里要求真实 CUDA 设备。WSL2 中若只有 CPU，先排查 Windows 主机显卡驱动和 WSL 的 <code>libcuda.so.1</code> 可见性。多卡环境可在运行前设 <code>export CUDA_VISIBLE_DEVICES=0</code>。</p>
+<p>创建独立的分词环境。这里用到 <code>curl</code>、Python 的 <code>venv</code>、<code>tokenizers</code> 和 <code>jinja2</code>。</p>
+<div class="code-block"><div class="code-header"><span>Shell</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-sh">python3 -m venv build/env-guide
+build/env-guide/bin/python -m pip install <span class="str">'tokenizers==0.22.2'</span> <span class="str">'jinja2==3.1.6'</span>
+build/env-guide/bin/python examples/llm/prepare_qwen.py build/qwen build/qwen.bin --download</code></pre></div>
+<p><a href="https://github.com/longlongyang/FastHs/blob/main/examples/llm/prepare_qwen.py">准备脚本</a> 从 <a href="https://huggingface.co/Qwen/Qwen3.5-2B/tree/15852e8c16360a2fea060d615a32b45270f8a8fc">指定版本</a> 下载配置、分词器、聊天模板和单文件权重。权重为 4,548,221,488 字节，SHA-256 为 <code>aa33250c4fc64891ddfaba3a314fd9542ea371843c387178b425fbcc5ed680b1</code>。下载中断可以重跑，<code>.partial</code> 文件支持续传。已有完整文件可去掉 <code>--download</code>。所有文件都通过散列检查后才会解析。</p>
+<p>成功时会打印 <code>train=12 test=6</code>。<code>build/qwen.bin</code> 只包含权重位置、长度、提示词元和目标 ID。原始权重保持不变。<code>make clean</code> 会删除整个 <code>build/</code>，要长期保留模型可以把第一个路径改成自己的缓存目录，后续也相应调整。</p>
+<h2 id="step-2"><span>02</span>先训练，再用另一个进程复核</h2>
+<div class="code-block"><div class="code-header"><span>Shell</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-sh"><span class="fn">WEIGHTS</span><span class="op">=</span>build/qwen/model.safetensors-00001-of-00001.safetensors
+<span class="fn">FASTHS_KUDA</span><span class="op">=</span>cuda build/qwen-lora <span class="str">"</span><span class="fn">$WEIGHTS</span><span class="str">"</span> build/qwen.bin build/qwen.fhk
+<span class="fn">FASTHS_KUDA</span><span class="op">=</span>cuda build/qwen-lora --eval <span class="str">"</span><span class="fn">$WEIGHTS</span><span class="str">"</span> build/qwen.bin build/qwen.fhk</code></pre></div>
+<p>第一条程序命令运行 30 步，写出适配器，并将它读入新建的参数矩阵，检查留出集损失和每一条预测。第二个进程只评估已保存的适配器。如果只想按默认数据重复整个流程，下载完成后可以执行下面这一条。</p>
+<div class="code-block"><div class="code-header"><span>Shell</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-sh">make test-qwen <span class="fn">QWEN_PYTHON</span><span class="op">=</span>build/env-guide/bin/python <span class="fn">QWEN_DIR</span><span class="op">=</span>build/qwen</code></pre></div>
+<h2 id="step-3"><span>03</span>看懂一个训练样本</h2>
+<div class="code-block"><div class="code-header"><span>JSON</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-json">{<span class="kw">"split"</span>:<span class="str">"train"</span>,<span class="kw">"text"</span>:<span class="str">"订单取消了，钱什么时候退回？"</span>,<span class="kw">"label"</span>:<span class="str">"A"</span>}</code></pre></div>
+<p>脚本把用户消息渲染为官方聊天模板，使用 <code>add_generation_prompt=True</code> 和 <code>enable_thinking=False</code>。用户消息的正文如下。</p>
+<div class="code-block"><div class="code-header"><span>文本</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-text">把工单分到 A、B、C 三个队列之一，只回复一个字母。
+工单：订单取消了，钱什么时候退回？</code></pre></div>
+<p>先编码提示，再编码“提示加答案”。后者必须恰好多一个词元，而且整个前缀必须逐项一致。这样能避免分词器在拼接边界合并字符，导致训练目标错位。答案本身不放进前向输入，只拿提示最后一行的输出预测它。本版本里 A、B、C 对应 ID 32、33、34。</p>
+<p>监督位置只有一个，损失仍覆盖全部 <strong>248,320</strong> 个词表分数，取最高分时也不限制在三个候选字母内。没有训练回答结束符、多轮对话或长答案。部署同样的分类任务时只取第一个预测词元。</p>
+<h2 id="step-4"><span>04</span>为什么显存装得下</h2>
+<p>根据 <a href="https://huggingface.co/Qwen/Qwen3.5-2B/blob/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json">官方配置</a>，文本隐藏宽度 2048，MLP 中间宽度 6144。每四层由三层线性注意力和一层全注意力组成。这里处理纯文本，跳过视觉编码器和多词元预测分支。</p>
+<ol>
+<li>从 safetensors 取出词嵌入和文本权重。大矩阵按原始 BF16 位模式存入显存，在乘法内核里按需扩展到 FP32 并累加。小向量、激活和递归状态用 FP32。</li>
+<li>线性注意力依次执行因果深度卷积、Gated Delta Rule、归一化和输出门控。全注意力采用 8 个查询头、2 个 KV 头，每头宽 256，前 64 维使用旋转位置编码。每条工单重新初始化状态。</li>
+<li>对每个提示只保留最后一个位置上的两个向量。<code>x</code> 是最后一层 SwiGLU 的 6144 维输出，<code>h</code> 是经过原始降维投影并加残差后的 2048 维输出。提取完后释放中间层权重和工作区，留下这两组特征、最终归一化权重、标签及共享词嵌入。</li>
+<li>更新只影响 <code>h</code> 之后的计算，因此之后每一步都能复用 <code>x</code> 和 <code>h</code>。如果把 LoRA 移到更早一层，下游激活就会随训练改变，必须重算后续网络并增加相应的反向传播。</li>
+</ol>
+<p>每条样本这两个缓存向量合计 <code>(6144 + 2048) × 4 = 32 KiB</code>。12 条训练样本的全词表 logits 约 11.37 MiB，和完整词表的梯度都能放在卡上。占用最多的是最初的权重装载阶段。</p>
+<h2 id="step-5"><span>05</span>手推 LoRA 梯度</h2>
+<p>权重采用行向量右乘约定。取秩 <code>r=8</code>、<code>alpha=8</code>，缩放 <code>alpha/r=1</code>。随机初始化 <code>A[6144,8]</code>，把 <code>B[8,2048]</code> 初始化为零。这样第一步前 <code>xAB</code> 恰好为零，便于直接比较底座。总计训练 <code>6144×8 + 8×2048 = 65,536</code> 个参数。</p>
+<p><a href="https://github.com/longlongyang/FastHs/blob/main/lib/AI/Qwen.hs">AI.Qwen.forward</a> 对一个批次执行以下操作，<code>embed</code> 是冻结且输入输出共享的词嵌入矩阵。</p>
+<div class="code-block"><div class="code-header"><span>FastHs</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-haskell"><span class="fn">z</span> <span class="op">&lt;-</span> matmul x (value a)
+<span class="fn">delta</span> <span class="op">&lt;-</span> matmul z (value b)
+<span class="fn">post</span> <span class="op">&lt;-</span> add h delta
+<span class="fn">hidden</span> <span class="op">&lt;-</span> rmsNorm post gamma
+<span class="fn">logits</span> <span class="op">&lt;-</span> matmulT hidden embed</code></pre></div>
+<p>先计算平均交叉熵对全词表分数的梯度 <code>dy</code>，再乘回共享嵌入矩阵，并对最后的 RMSNorm 求导。记 <code>grad</code> 为损失对 <code>post</code> 的梯度，链式法则给出以下代码。</p>
+<div class="code-block"><div class="code-header"><span>FastHs</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-haskell">(loss, dy) <span class="op">&lt;-</span> crossEntropy logits targets
+<span class="fn">dh</span> <span class="op">&lt;-</span> matmul dy embed
+<span class="fn">grad</span> <span class="op">&lt;-</span> rmsBackward post gamma dh
+<span class="fn">db</span> <span class="op">&lt;-</span> matmulLeftT z grad
+<span class="fn">dz</span> <span class="op">&lt;-</span> matmulT grad (value b)
+<span class="fn">da</span> <span class="op">&lt;-</span> matmulLeftT x dz
+<span class="fn">update</span> step lr a da
+<span class="fn">update</span> step lr b db</code></pre></div>
+<p>首步因 <code>B=0</code>，<code>da</code> 为零，<code>db</code> 可以非零。先算完两个梯度，再用 Adam 更新。示例用全批次 12 条样本、学习率 <code>0.003</code>、30 步。每一步只用训练集计算梯度。</p>
+<h2 id="step-6"><span>06</span>核对本机结果</h2>
+<p>2026-12-12 在本机 RTX 2060 实测。下表的损失是平均交叉熵，命中数指全词表第一名恰好等于目标字母。</p>
+<div class="table-scroll" tabindex="0"><table>
+<thead>
+<tr>
+<th>集合</th>
+<th style="text-align:right">训练前损失</th>
+<th style="text-align:right">训练后损失</th>
+<th style="text-align:right">训练前命中</th>
+<th style="text-align:right">训练后命中</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>训练集</td>
+<td style="text-align:right">1.1920334</td>
+<td style="text-align:right">0.0039727</td>
+<td style="text-align:right">3/12</td>
+<td style="text-align:right">12/12</td>
+</tr>
+<tr>
+<td>留出集</td>
+<td style="text-align:right">1.3740620</td>
+<td style="text-align:right">0.0167936</td>
+<td style="text-align:right">3/6</td>
+<td style="text-align:right">6/6</td>
+</tr>
+</tbody>
+</table></div>
+<p>这次权重加载及 18 条提示的特征提取耗时 <strong>7.21 秒</strong>，30 步更新耗时 <strong>2.20 秒</strong>。计时排除下载、校验、聊天模板处理和适配器写盘。<code>nvidia-smi</code> 每 200 毫秒采样得到整卡最高读数 <strong>3818 MiB</strong>，包含桌面等其他显存占用，瞬时峰值可能更高。这里只记录 GPU 耗时。</p>
+<div class="code-block"><div class="code-header"><span>文本</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-text">before test loss=1.374062 top1=3/6 ids=[33,32,33,33,32,32]
+after test loss=0.016793566 top1=6/6 ids=[32,32,33,33,34,34]
+adapter reload OK
+loaded test loss=0.016793566 top1=6/6 ids=[32,32,33,33,34,34]</code></pre></div>
+<p>适配器 <code>build/qwen.fhk</code> 为 262,168 字节。FastHs 的 <code>FHK1</code> 格式以小端存储，前 8 字节是魔数与矩阵数，之后按顺序存 A 和 B。每个矩阵有两个 32 位维度及行优先 FP32 数据。它需要配合同一底座、同一目标层使用，不包含优化器状态。Hugging Face PEFT 使用另一套命名、矩阵方向和文件格式，不能直接读取这个文件。</p>
+<p>这 6 条留出工单与训练样本主题接近。它们能验证后训练和保存流程，也能检查分类方向是否正确。通用能力和生产准确率需要更大规模、独立来源的评测。</p>
+<h2 id="step-7"><span>07</span>选做独立数值对照</h2>
+<p>要检查权重映射、旋转位置编码和门控注意力是否正确，可以用 CPU 版 Transformers 做参考。额外需要约 10 GiB 可用内存。保持默认工单数据不变，从仓库根目录运行。</p>
+<div class="code-block"><div class="code-header"><span>Shell</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-sh">python3 -m venv build/env-llm
+build/env-llm/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu <span class="str">'torch==2.9.1+cpu'</span>
+build/env-llm/bin/python -m pip install <span class="str">'transformers==5.5.0'</span> <span class="str">'jinja2==3.1.6'</span> numpy
+build/env-llm/bin/python tests/qwen_reference.py build/qwen build/qwen.bin</code></pre></div>
+<p><a href="https://github.com/longlongyang/FastHs/blob/main/tests/qwen_reference.py">对照脚本</a> 在 GPU 运行 <code>--logits</code> 导出尚未更新的底座输出，用 Transformers 在 CPU 以 FP32 计算两组数据各自第一条提示，逐项比较全部词表分数。在本机，42 词元和 41 词元两条提示的最大绝对误差分别为 <code>5.14984e-5</code> 和 <code>4.33922e-5</code>，两端最高分 ID 均为 33。</p>
+<h2 id="step-8"><span>08</span>换成自己的工单</h2>
+<p>复制 <code>tickets.jsonl</code>，保持每行都有 <code>split</code>、<code>text</code> 和 <code>label</code>。支持 <code>train</code> 和 <code>test</code> 两组，每组 1 到 64 条，渲染后的提示最多 128 个词元，标签仅限单词元 A、B、C。脚本会拒绝完全重复的文本。建议按不同工单来源或时间切分，再检查近重复样本。</p>
+<div class="code-block"><div class="code-header"><span>Shell</span><button class="copy-btn" type="button" data-copy>复制</button></div>
+<pre tabindex="0"><code class="language-sh">cp examples/llm/tickets.jsonl build/my-tickets.jsonl
+<span class="comment"># 修改 build/my-tickets.jsonl 后重新准备数据
+</span>build/env-guide/bin/python examples/llm/prepare_qwen.py build/qwen build/my.bin --data build/my-tickets.jsonl
+<span class="fn">FASTHS_KUDA</span><span class="op">=</span>cuda build/qwen-lora <span class="str">"</span><span class="fn">$WEIGHTS</span><span class="str">"</span> build/my.bin build/my.fhk</code></pre></div>
+<p>如果要预测一段完整回答，需要为每个答案位置准备自回归输入和对应标签，屏蔽提示部分的损失，并在生成时循环追加词元。仅把这里的标签改成一句话会触发单词元检查。</p>
+</div>
+    </article>
+    <a class="next" href="llm.html"><span><small>继续阅读</small>从零手写一个能训练和续写的 Transformer</span><svg aria-hidden="true"><use href="icons.svg#arrow"/></svg></a>
+  </div>
+</main>
+<footer><div class="wrap"><a class="brand" href="index.html"><img src="mark.svg" width="28" height="24" alt="">FastHs</a><a href="https://github.com/longlongyang/FastHs/blob/main/LICENSE">Apache 2.0</a><a href="#main">返回顶部 ↑</a></div></footer>
+</body>
+</html>
