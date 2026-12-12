@@ -33,7 +33,7 @@ isMirAllocPrim p =
   strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listAppend" || strEq p "fast.listConcatN" || strEq p "fast.listConcat" || strEq p "fast.listAlloc" ||
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
   strEq p "fast.strToChars" || strEq p "fast.strFromChars" ||
-  strEq p "fast.readFile" || strEq p "fast.hGetLine" || strEq p "fast.hGetContents" ||
+  strEq p "fast.readFile" || strEq p "fast.fileView" || strEq p "fast.fileWindow" || strEq p "fast.hGetLine" || strEq p "fast.hGetContents" ||
   strEq p "fast.allocaBytes" ||
   strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
 
@@ -384,13 +384,16 @@ checkRhs fnName layouts funMap ctx dst rhs =
                              Just t -> mtyEq t (mfRet worker)
                              _ -> False
               sigOK = case input of
-                        Just t -> mtyListEq (t : args) (map mvTy (mfParams worker))
+                        Just MStr | parReadsWindows mode -> mtyListEq (MStr : MInt : args) (map mvTy (mfParams worker))
+                        Just t -> not (parReadsWindows mode) && mtyListEq (t : args) (map mvTy (mfParams worker))
                         _ -> False
               frame = sum (map capSize args) + (if parReadsList mode then 16 else 0)
           in if not (ccInRegion ctx) then failInFun fnName "parallel allocation outside of any region"
              else if not validSize || not retOK || not sigOK then failInFun fnName "parallel worker signature mismatch"
              else if not (isRegionFree layouts (mfRet worker)) then Left "parallel worker result must be region-free"
              else if any (containsRef layouts []) (operandMTy n : args) then Left "parallel worker cannot capture Ref"
+             else if parReadsWindows mode && windowScratchBytes + 63 > ccFrame ctx
+             then Left "parallel window buffer exceeds the stack frame limit"
              else if frame > ccFrame ctx then Left "parallel captures exceed the stack frame limit"
              else checkEffects (Just mode) funMap [callee]
         _ -> failInFun fnName "unknown worker or invalid parallel result"
@@ -511,6 +514,7 @@ workerPrim mode p =
              "fast.andI", "fast.orI", "fast.xorI", "fast.shlI", "fast.shrI", "fast.ashrI",
              "fast.uquot", "fast.urem", "fast.ult", "fast.ule", "fast.ugt", "fast.uge",
              "fast.f32.toBits", "fast.f32.fromBits", "fast.f64.toBits", "fast.f64.fromBits",
+             "fast.mask32", "fast.ctpop", "fast.cttz", "fast.ctlz",
              "fast.strLen", "fast.strAt", "fast.strSlice", "fast.strEq", "fast.strCmp",
              "fast.listSpan", "fast.packedAt", "fast.listSlice", "fast.decimalBits",
              "fast.ioHasErr", "fast.ioZero", "fast.zeroVal"] ||
@@ -541,6 +545,7 @@ safePrim p =
              "fast.f32.toBits", "fast.f32.fromBits", "fast.f64.toBits", "fast.f64.fromBits",
              "fast.newRef", "fast.readRef", "fast.writeRef", "fast.ioHasErr",
              "fast.printInt", "fast.putInt", "fast.putStr", "fast.putChar", "fast.flush",
+             "fast.mask32", "fast.ctpop", "fast.cttz", "fast.ctlz",
              "fast.strLen", "fast.strAt", "fast.strSlice", "fast.strEq", "fast.strCmp",
              "fast.strAppend", "fast.showInt"] ||
   (case floatPrim p of
@@ -816,6 +821,8 @@ primSig p =
   else if strEq p "fast.f64.fromBits" then Just ([MInt], MFloat F64)
   else if strEq p "fast.f32.toBits"   then Just ([MFloat F32], MInt)
   else if strEq p "fast.f32.fromBits" then Just ([MInt], MFloat F32)
+  else if strEq p "fast.mask32"     then Just ([MStr, MInt, MInt, MInt], MInt)
+  else if elemStr p ["fast.ctpop", "fast.cttz", "fast.ctlz"] then Just ([MInt], MInt)
   else if strEq p "fast.strLen"     then Just ([MStr], MInt)
   else if strEq p "fast.strAt"      then Just ([MStr, MInt], MInt)
   else if strEq p "fast.strSlice"   then Just ([MStr, MInt, MInt], MStr)
@@ -858,7 +865,7 @@ primSig p =
   else if strEq p "fast.ioRaise"    then Just ([MInt, MInt, MStr, MStr, MStr, MUnit], MUnit)
   else if strEq p "fast.ioErrLoc" || strEq p "fast.ioErrMsg" || strEq p "fast.ioErrFile" then Just ([MUnit], MStr)
   else if strEq p "fast.fileExists" then Just ([MStr, MUnit], MBool)
-  else if strEq p "fast.readFile"   then Just ([MStr, MUnit], MStr)
+  else if strEq p "fast.readFile" || strEq p "fast.fileView" || strEq p "fast.fileWindow" then Just ([MStr, MUnit], MStr)
   else if strEq p "fast.argCount" || strEq p "fast.hostPlatform" then Just ([MUnit], MInt)
   else if strEq p "fast.argAt"      then Just ([MInt, MUnit], MStr)
   else if strEq p "fast.envHas"     then Just ([MStr, MUnit], MBool)

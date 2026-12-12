@@ -480,17 +480,25 @@ otherWidth :: FPWidth -> FPWidth
 otherWidth F32 = F64
 otherWidth F64 = F32
 
-data ParMode = ParRange | ParChannel | ParMap | ParMapSum | ParRangeSum
+data ParMode = ParRange | ParChannel | ParMap | ParMapSum | ParRangeSum | ParWindowSum
+
+-- Each active range callback gets one reusable, cache-line-aligned buffer.
+windowScratchBytes :: Int
+windowScratchBytes = 60 * 1024
+
+parReadsWindows :: ParMode -> Bool
+parReadsWindows ParWindowSum = True
+parReadsWindows _ = False
 
 parReadsList :: ParMode -> Bool
 parReadsList ParMap = True
 parReadsList ParMapSum = True
-parReadsList _ = False
+parReadsList mode = parReadsWindows mode
 
 parReduces :: ParMode -> Bool
 parReduces ParMapSum = True
 parReduces ParRangeSum = True
-parReduces _ = False
+parReduces mode = parReadsWindows mode
 
 data MTy
   = MInt

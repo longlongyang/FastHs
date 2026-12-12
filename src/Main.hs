@@ -16,6 +16,7 @@ import Fhs.Mir
 import Fhs.MirCheck
 import Fhs.LLVM
 import Fhs.Repl
+import Fhs.Version (fastHsVersion, versionRequested)
 
 data ReplMode
   = ReplNone
@@ -189,13 +190,16 @@ linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
         rtObj = pathJoin rtDir "fastrt.o"
         winDefaultClang = "C:/Program Files/LLVM/bin/clang.exe"
         clang0 = case cc of { Just c -> c; Nothing -> "clang" }
+    let sites = parallelSites (mpFuns mprog)
+        views = smMember "fast.fileView" calls || smMember "fast.fileWindow" calls ||
+                any (\(mode, _) -> parReadsWindows mode) sites
     useObj <- case mPool of
-                Nothing -> fileExists rtObj
+                Nothing -> if views then return False else fileExists rtObj
                 _       -> return False
     let kuda = smMember "fast_kuda_begin" calls
         archive = pathJoin fastHsDir "build/libkuda.a"
         custom = elemStr "-lkuda" extras || any (strEndsWith "libkuda.a") extras
-        threaded = not (null (parallelSites (mpFuns mprog)))
+        threaded = not (null sites)
         parObj = pathJoin rtDir "parallel.o"
     when (kuda && not custom) $ do
       when (host /= 0) $ die "Control.KUDA currently requires Linux or WSL2"
@@ -216,7 +220,8 @@ linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
         mkClangArgs ccBin =
           [ccBin, strAppend "-O" (showInt lvl), "-Wno-override-module", "-fno-stack-protector", "-fno-builtin",
            "-ffunction-sections", "-fdata-sections"]
-          ++ linkFlags host mPool ++ poolArgs ++ [llPath, rtPath] ++ parallelArgs ++ extras ++ autoLibs ++ ["-o", binPath]
+          ++ linkFlags host mPool ++ poolArgs ++ (if views then ["-DFAST_FILE_VIEWS"] else [])
+          ++ [llPath, rtPath] ++ parallelArgs ++ extras ++ autoLibs ++ ["-o", binPath]
         clangArgs0 = mkClangArgs clang0
     if windows then fhsEnsureMsvcEnv else return ()
     rc0 <- system clangArgs0
@@ -323,6 +328,12 @@ compilePipeline (Opts incs defs extras out lvl onlyLL mf mPool dTok dAst dCore d
 main :: IO ()
 main = withRegion (3 * 1024 * 1024 * 1024) $ do
   args <- getArgs
+  if versionRequested args
+    then putStrLn (strAppend "fhs " fastHsVersion)
+    else runCompiler args
+
+runCompiler :: [Str] -> IO ()
+runCompiler args = do
   let opts@(Opts _ _ _ _ _ _ _ _ _ _ _ _ _ _ selfTest _ _ _ tgt safe) = parseArgs args defaultOpts
   when (safe && selfTest) $ die "--safe requires ordinary compilation"
   if selfTest

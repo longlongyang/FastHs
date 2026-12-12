@@ -187,6 +187,7 @@ isSupportedPrim p =
   strEq p "fast.ashrI" || strEq p "fast.uquot" || strEq p "fast.urem" ||
   strEq p "fast.ult" || strEq p "fast.ule" || strEq p "fast.ugt" || strEq p "fast.uge" ||
   strEq p "fast.intIdentity" || strEq p "fast.strIdentity" ||
+  strEq p "fast.mask32" || strEq p "fast.ctpop" || strEq p "fast.cttz" || strEq p "fast.ctlz" ||
   strEq p "fast.f64.toBits" || strEq p "fast.f64.fromBits" ||
   strEq p "fast.f32.toBits" || strEq p "fast.f32.fromBits" ||
   strEq p "fast.strLen" || strEq p "fast.strAt" || strEq p "fast.strSlice" || strEq p "fast.strEq" || strEq p "fast.strCmp" ||
@@ -197,7 +198,7 @@ isSupportedPrim p =
   strEq p "fast.channelSend" || strEq p "fast.channelReceive" || strEq p "fast.channelReceived" ||
   strEq p "fast.printInt" || strEq p "fast.readInt" ||
   strEq p "fast.putStr" || strEq p "fast.putInt" || strEq p "fast.putChar" || strEq p "fast.flush" ||
-  strEq p "fast.openOut" || strEq p "fast.close" || strEq p "fast.fileExists" || strEq p "fast.readFile" ||
+  strEq p "fast.openOut" || strEq p "fast.close" || strEq p "fast.fileExists" || strEq p "fast.readFile" || strEq p "fast.fileView" || strEq p "fast.fileWindow" ||
   strEq p "fast.openMode" || strEq p "fast.hFlush" || strEq p "fast.hGetChar" || strEq p "fast.hLookAhead" ||
   strEq p "fast.hGetLine" || strEq p "fast.hGetContents" || strEq p "fast.hIsEOF" ||
   strEq p "fast.hSeek" || strEq p "fast.hTell" || strEq p "fast.hFileSize" ||
@@ -225,7 +226,7 @@ isAllocPrim p =
   strEq p "fast.listSnoc" || strEq p "fast.listReverse" || strEq p "fast.listAppend" || strEq p "fast.listConcatN" || strEq p "fast.listConcat" || strEq p "fast.listAlloc" ||
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
   strEq p "fast.strToChars" || strEq p "fast.strFromChars" ||
-  strEq p "fast.readFile" || strEq p "fast.hGetLine" || strEq p "fast.hGetContents" ||
+  strEq p "fast.readFile" || strEq p "fast.fileView" || strEq p "fast.fileWindow" || strEq p "fast.hGetLine" || strEq p "fast.hGetContents" ||
   strEq p "fast.allocaBytes" ||
   strEq p "fast.newRef" || strEq p "fast.f32.show" || strEq p "fast.f64.show"
 
@@ -2437,10 +2438,16 @@ specParallel loc ty mode workers source task st =
               else MInt
       (index, st2) = freshFVar "index" input st1
       name = strAppend "worker_" (fst index)
-      (task1, captures, st3) = freshenVal task st2
-      (body, st4) = applyVal False loc task1 [VAtom (AVar index)] st3
+      -- A window worker also receives the zero-based position of this
+      -- slice in the input list. Neither the view nor its scratch escapes.
+      (params, afterParams) = if parReadsWindows mode then
+                                let (k, next) = freshFVar "ordinal" MInt st2
+                                in ([index, k], next)
+                              else ([index], st2)
+      (task1, captures, st3) = freshenVal task afterParams
+      (body, st4) = applyVal False loc task1 (map (\v -> VAtom (AVar v)) params) st3
       SpecState cp ls lm ds memo hc fs nf nv ne = st4
-      fn = FFun name (index : captures) ret False body
+      fn = FFun name (params ++ captures) ret False body
   in (FParallel mode name workers source (leavesVal task),
       SpecState cp ls lm ds memo hc (fn : fs) nf nv ne)
 
@@ -2464,13 +2471,14 @@ callClo inReg loc h vs st =
                   _ -> dieLoc eloc "foreign import dynamic requires FunPtr as first argument"
               else
                 (FPrim (strConcat ["ffi.call:", ent, ":", retDesc, ":", strJoin "," argDescs]) cAtoms, st)
-         else if elemStr p ["fast.parGenerate", "fast.parChannel", "fast.parMap", "fast.parSumMap", "fast.parSumIndices"] then
+         else if elemStr p ["fast.parGenerate", "fast.parChannel", "fast.parMap", "fast.parSumMap", "fast.parSumIndices", "fast.parWindowSum"] then
            if not inReg then dieLoc eloc "parallel scope requires withRegion and cannot be nested in a worker"
            else case vs of
              [VAtom w, VAtom n, task] | strEq p "fast.parGenerate" -> specParallel eloc ty ParRange w n task st
              [VAtom w, VAtom n, task] | strEq p "fast.parSumIndices" -> specParallel eloc ty ParRangeSum w n task st
              [VAtom w, task, VAtom xs] | strEq p "fast.parMap" -> specParallel eloc ty ParMap w xs task st
              [VAtom w, task, VAtom xs] | strEq p "fast.parSumMap" -> specParallel eloc ty ParMapSum w xs task st
+             [VAtom w, task, VAtom xs] | strEq p "fast.parWindowSum" -> specParallel eloc ty ParWindowSum w xs task st
              [task] | strEq p "fast.parChannel" -> specParallel eloc ty ParChannel (AInt 2) (AInt 2) task st
              _ -> dieLoc eloc "invalid parallel primitive arguments"
          else if strEq p "fast.withRegion" then

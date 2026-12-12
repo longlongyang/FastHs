@@ -42,6 +42,15 @@ def checked(cmd, **kwargs):
 
 
 def ir_checks(base, ir):
+    if base == "file_view":
+        check("scoped windows use per-range scratch and positioned reads",
+              "%scratch = alloca [61440 x i8], align 64" in ir and
+              "call ptr @fast_rt_window_data(" in ir and "call void @fast_rt_file_window(" in ir)
+    if base == "bytescan":
+        check("checked byte mask and bit operations lower to LLVM",
+              all(op in ir for op in ("load <32 x i8>", "icmp eq <32 x i8>", "call i64 @llvm.ctpop.i64(",
+                                      "call i64 @llvm.cttz.i64(", "call i64 @llvm.ctlz.i64("))
+              and "fast_rt_file_view" not in ir)
     if base == "parallel":
         check("parallel range uses direct specialized calls",
               "call void @fast_rt_parallel(" in ir and "define internal void @range.worker_" in ir and
@@ -1148,6 +1157,14 @@ def parallel_runtime_test(tmp):
 
 
 def simd_test(tmp):
+    scan = tmp / "scan.hs"
+    scan.write_text(
+        "module Main where\nimport Data.ByteScan\nimport Data.Bits (popCount)\n"
+        'main :: IO ()\nmain = printInt (popCount (mask32 "0123456789ABCDEF0123456789abcdef" 0 65 223))\n',
+        encoding="utf-8")
+    scan_exe = tmp / ("scan" + EXT)
+    checked([FHS, "-O2", "--safe", scan, "-o", scan_exe])
+    check("safe masked scan and Int popCount", checked([scan_exe]) == b"2\n")
     src = TESTS / "ok" / "parallel_simd.hs"
     exe = tmp / ("ok_parallel_simd_O2" + EXT)
     expected = src.with_suffix(".out").read_bytes()

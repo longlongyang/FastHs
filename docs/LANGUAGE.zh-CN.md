@@ -177,3 +177,11 @@ main = withRegion 4096 $ do
 - **I/O、文件、进程与区域**：`print`、`printInt`、`readInt`、`printFloat`、`printDouble`、`readFloat`、`readDouble`、`putInt`、`putStr`、`putStrLn`、`ePutStr`、`ePutStrLn`、`putChar`、`openOut`、`hPutStr`、`hPutStrLn`、`hPutInt`、`hClose`、`fileExists`、`readFile`、`writeFile`、`getArgs`、`getEnv`、`system`、`exitWith`、`panic`、`withRegion`、`newRef`、`readRef`、`writeRef`
 
 `system [program, arg1, ...]` 直接运行可执行文件，并返回子进程的退出码。每个 `Str` 对应一个参数，空串、空格、引号和反斜杠均可传递。Windows 的文件路径、命令行和环境变量使用 UTF-8 与系统的 UTF-16 接口转换。文件中的字节和换行按原样读写。
+
+### 字节扫描和区域内文件访问
+
+[`Data.ByteScan`](../lib/Data/ByteScan.hs) 提供 `mask32 s i value mask`。当第 `i + k` 个字节与 `value` 在 `mask` 指定的各位上相等时，结果的第 `k` 位置 1，`0 <= k < 32`。`value` 和 `mask` 只使用低 8 位。切片无需对齐，32 个字节中有任何一个越界都会触发运行时错误。剩余不足 32 字节时可逐字节检查。`leadingZeros` 和 `trailingZeros` 对零都返回 64。`population` 和 `Data.Bits.popCount` 对 `Int` 统计 64 位中 1 的个数。这些操作可用于并行任务和 `--safe` 模式。[示例](../tests/ok/bytescan.hs)
+
+[`System.FileView.readFileView`](../lib/System/FileView.hs) 接收普通文件路径，在当前区域内返回 `IO (Maybe Str)`。打开、获取长度、映射或读取失败时返回 `Nothing`。POSIX 上至少 512 KiB 的文件使用私有只读映射，退出区域时解除映射。小文件和 Windows 上的文件直接读入区域。借用期间须保持文件不变，并发截短文件可能触发总线错误。如需私有副本，可使用 `readFile`。打开文件视图只能由主调线程在 `--safe` 模式之外完成，并行任务可以在汇合前读取视图。编译器按需链接映射支持。若手动链接使用文件视图的 `-S` 输出，编译 `rt/fastrt.c` 时需加 `-DFAST_FILE_VIEWS`。[示例](../tests/ok/file_view.hs)
+
+文件映射的描述符保留到区域退出。顺序读取时，在新的内层区域中把定长切片传给 `readWindow :: Str -> IO Str`，并在该区域内处理结果。并行归约时，`parWindowSum workers f slices` 对每个切片调用 `f slice index`，下标从零开始，结果按 `Int` 求和。每个工作线程用一个 60 KiB 的栈缓冲区按偏移读取映射文件。编译器会检查缓冲区是否符合 `--max-frame`，并对回调执行只读限制。非映射字符串、超过缓冲区的并行切片及定位读取失败时沿用原视图。[文件搜索示例](../bench/fasths/grep.hs)

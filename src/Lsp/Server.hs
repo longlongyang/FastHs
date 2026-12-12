@@ -16,6 +16,7 @@ module Lsp.Server
 import qualified Data.Aeson as J
 import qualified Data.Map as M
 import Fhs.Util (strStartsWith, strEndsWith, strTake, strDrop, strJoin, strIndexOf, strLastIndexOf, pathJoin)
+import Fhs.Version (fastHsVersion)
 import Fmt.Format (defaultConfig, formatSource)
 import Lsp.Index
 import qualified Network.URI as U
@@ -389,7 +390,7 @@ handleInitialize (ServerState curRoot curLib _ _ _ _) reqId params =
       res =
         J.object
           [ "capabilities" J..= caps
-          , "serverInfo" J..= J.object ["name" J..= ("fhsls" :: Str), "version" J..= ("0.2.0" :: Str)]
+          , "serverInfo" J..= J.object ["name" J..= ("fhsls" :: Str), "version" J..= fastHsVersion]
           ]
   in HRInit newRoot curLib [rpcResult reqId res]
 

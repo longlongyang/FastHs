@@ -2,6 +2,7 @@ module Main where
 
 import qualified Data.Map as M
 import Fhs.Util (strStartsWith, strEndsWith, strTake, strDrop, strJoin, takeDir, pathJoin)
+import Fhs.Version (fastHsVersion)
 import Foreign.C.Types (CChar, CInt)
 import Foreign.Marshal.Alloc (allocaBytes)
 import Foreign.Ptr (Ptr, ptrToAddr)
@@ -301,7 +302,7 @@ usageText =
     ]
 
 versionText :: Str
-versionText = "fhsls 0.2.0 (FastHs Language Server, LSP 3.17)"
+versionText = strConcat ["fhsls ", fastHsVersion, " (FastHs Language Server, LSP 3.17)"]
 
 parseArgs :: [Str] -> Str -> (Bool, Bool, Str)
 parseArgs [] root = (False, False, root)

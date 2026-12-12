@@ -47,12 +47,6 @@ class Eq a => Bits a where
     Just n  -> n
     Nothing -> panic "Bits.bitSize: unbounded type"
 
-popCount64 :: Int -> Int
-popCount64 x0 =
-  let go 0 acc = acc
-      go x acc = go (andI x (x - 1)) (acc + 1)
-  in go x0 0
-
 instance Bits Int where
   (.&.) = andI
   (.|.) = orI
@@ -76,7 +70,7 @@ instance Bits Int where
   rotateR x i =
     let k = andI i 63
     in if k == 0 then x else orI (shrI x k) (shlI x (64 - k))
-  popCount = popCount64
+  popCount = primPopCount
 
 instance Bits Integer where
   0    .&. _    = 0

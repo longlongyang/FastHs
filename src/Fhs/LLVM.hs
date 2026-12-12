@@ -1,5 +1,6 @@
 module Fhs.LLVM where
 import Fhs.Util
+import Fhs.Version (fastHsVersion)
 import Fhs.StrMap
 import Fhs.Types
 import Fhs.Spec (FExport(..))
@@ -284,15 +285,20 @@ splitFfiSep sep s =
         else go (i + 1) start acc
   in if n == 0 then [] else go 0 0 []
 
-collectFfiDecls :: Bool -> [MFun] -> [FExport] -> ([Str], [Str], StrMap ())
-collectFfiDecls extend funs exports =
+-- Collect optional runtime dependencies and foreign symbols in one MIR
+-- walk. Primitive names contain a dot and cannot collide with C identifiers.
+collectDecls :: Bool -> [MFun] -> [FExport] -> ([Str], [Str], StrMap ())
+collectDecls extend funs exports =
   let expSet = foldl (\m (FExport cname _ _ _ _) -> smInsert cname () m) smEmpty exports
       addStmts (fSeen, fAcc, gSeen, gAcc) [] = (fSeen, fAcc, gSeen, gAcc)
       addStmts st (s:ss) = addStmts (addStmt st s) ss
       addStmt st@(fSeen, fAcc, gSeen, gAcc) s =
         case s of
           SSet _ (RPrim p _) ->
-            if strStartsWith "ffi.call:" p then
+            if strEq p "fast.fileView" || strEq p "fast.fileWindow" || strEq p "fast.mask32" ||
+               strEq p "fast.ctpop" || strEq p "fast.cttz" || strEq p "fast.ctlz" then
+              (smInsert p () fSeen, fAcc, gSeen, gAcc)
+            else if strStartsWith "ffi.call:" p then
               case splitFfiSep ':' (strDrop 9 p) of
                 [cname, retD, argsD] ->
                   if smMember cname fSeen || smMember cname expSet then st
@@ -372,7 +378,13 @@ emitLLVMToFd :: Int -> Str -> Int -> MProg -> IO (StrMap ())
 emitLLVMToFd width rtDir fd (MProg layouts funs mainFn exports) = do
   emitHeader fd
   extend <- ffiExtendsNarrow
-  let (ffiFunDecls, ffiGlobDecls, calls) = collectFfiDecls extend funs exports
+  let (ffiFunDecls, ffiGlobDecls, calls) = collectDecls extend funs exports
+  when (smMember "fast.ctpop" calls) $ hPutStrLn fd "declare i64 @llvm.ctpop.i64(i64)"
+  when (smMember "fast.cttz" calls) $ hPutStrLn fd "declare i64 @llvm.cttz.i64(i64, i1 immarg)"
+  when (smMember "fast.ctlz" calls) $ hPutStrLn fd "declare i64 @llvm.ctlz.i64(i64, i1 immarg)"
+  when (smMember "fast.mask32" calls) $ emitByteMask fd
+  when (smMember "fast.fileWindow" calls) $ hPutStrLn fd "declare void @fast_rt_file_window(ptr, ptr, i64)"
+  when (smMember "fast.fileView" calls) $ hPutStrLn fd "declare void @fast_rt_file_view(ptr, ptr, i64)"
   mapM_ (hPutStrLn fd) ffiFunDecls
   mapM_ (hPutStrLn fd) ffiGlobDecls
   if any (\ly -> case listElement ly of { Just _ -> True; Nothing -> False }) layouts
@@ -385,6 +397,8 @@ emitLLVMToFd width rtDir fd (MProg layouts funs mainFn exports) = do
   let sites = parallelSites funs
       -- KUDA's CPU matrix kernel also uses the scoped worker pool.
       needsPool = not (null sites) || smMember "fast_kuda_begin" calls
+  when (any (\(mode, _) -> parReadsWindows mode) sites) $
+    hPutStrLn fd "declare ptr @fast_rt_window_data(ptr, i64, ptr, i64)"
   when needsPool $ hPutStrLn fd "declare void @fast_rt_parallel_shutdown()"
   when (not (null sites)) $ do
     mapM_ (hPutStrLn fd)
@@ -438,7 +452,8 @@ emitParallel fd width ls workers (mode, name) = do
       reduce = parReduces mode
       channel = case mode of { ParChannel -> True; _ -> False }
       capTy p = if passByVal ls (mvTy p) then llTy (mvTy p) else "ptr"
-      caps = zipIdx (map capTy (drop 1 (mfParams fn)))
+      windows = parReadsWindows mode
+      caps = zipIdx (map capTy (drop (if windows then 2 else 1) (mfParams fn)))
       ctxFields = map snd caps ++ (if mapped then ["ptr","i1"] else [])
       ctx = strConcat ["{ ", strJoin ", " ctxFields, " }"]
       args = map (\(i, t) -> strConcat [t, " %cap", showInt i]) caps
@@ -462,7 +477,7 @@ emitParallel fd width ls workers (mode, name) = do
                                             PackedPlan _ _ d -> d <= 2
                                             _ -> False
                _ -> False
-      multi = width == 1 && not channel && not poly
+      multi = width == 1 && not channel && not poly && not windows
       entry = if multi then "%target" else range
   hPutStrLn fd (strConcat ["define internal fastcc ",launchRet," @launch.",name,"(",
                            strJoin ", " ("i64 %workers" : source : args), ") nounwind {"])
@@ -499,6 +514,7 @@ emitParallel fd width ls workers (mode, name) = do
         when mapped $ do
           load meta "ptr" "%base"
           load (meta+1) "i1" "%backward"
+        when windows $ emit ["%scratch = alloca [", showInt windowScratchBytes, " x i8], align 64"]
         when reduce $ emit ["%partial = load i64, ptr %out, align 8"]
         if poly then do
           let sample i = do
@@ -513,7 +529,7 @@ emitParallel fd width ls workers (mode, name) = do
           emit ["ret void"]
         else do
           let width1 = if strEq ty "float" then lanes * 2 else lanes
-              plan = if channel then ScalarOnly else vectorPlan fn ty width1
+              plan = if channel || windows then ScalarOnly else vectorPlan fn ty width1
               vec = case plan of { ScalarOnly -> False; _ -> True }
               prior = if vec then "%tail" else "%entry"
               first = if vec then "%vend" else "%lo"
@@ -529,8 +545,15 @@ emitParallel fd width ls workers (mode, name) = do
             emit ["%pos = select i1 %backward, i64 %ni, i64 %i"]
             emit ["%elem = getelementptr inbounds ",it,", ptr %base, i64 %pos"]
             when (passByVal ls input) $ emit ["%item = load ",it,", ptr %elem"]
+          when windows $ do
+            emit ["%p = extractvalue { ptr, i64 } %item, 0"]
+            emit ["%len = extractvalue { ptr, i64 } %item, 1"]
+            emit ["%data = call ptr @fast_rt_window_data(ptr %p, i64 %len, ptr %scratch, i64 ", showInt windowScratchBytes, ")"]
+            emit ["%window = insertvalue { ptr, i64 } %item, ptr %data, 0"]
           when (not reduce) $ emit ["%slot = getelementptr inbounds ",ty,", ptr %out, i64 %i"]
-          let arg = if not mapped then "i64 %i" else if passByVal ls input then strAppend it " %item" else "ptr %elem"
+          let arg = if windows then "{ ptr, i64 } %window, i64 %i"
+                    else if not mapped then "i64 %i"
+                    else if passByVal ls input then strAppend it " %item" else "ptr %elem"
           if returnByVal ls ret then do
             emit ["%value = call fastcc ",ty," @",name,"(",scalarCall arg,")"]
             if reduce then emit ["%added = add i64 %acc, %value"]
@@ -550,10 +573,44 @@ emitParallel fd width ls workers (mode, name) = do
     kernel (".v3",4,"\"target-features\"=\"+avx2\" ")
     kernel (".v4",8,"\"target-features\"=\"+avx2,+avx512f,+avx512dq,+avx512bw,+avx512vl,+avx512cd\" ")
 
+-- Generic LLVM vectors keep this available on baseline targets as well
+-- as AVX2. The unsigned offset check rejects negative offsets, and the
+-- length check also rejects the negative sentinel used by some IO calls.
+emitByteMask :: Int -> IO ()
+emitByteMask fd =
+  mapM_ (hPutStrLn fd)
+    [ "@.maskBounds = private constant [28 x i8] c\"mask32: index out of bounds\\00\""
+    , "define internal i64 @fh_mask32(ptr %s, i64 %n, i64 %i, i64 %value, i64 %mask) alwaysinline {"
+    , "  %short = icmp slt i64 %n, 32"
+    , "  %limit = sub i64 %n, 32"
+    , "  %past = icmp ugt i64 %i, %limit"
+    , "  %bad = or i1 %short, %past"
+    , "  br i1 %bad, label %trap, label %ok"
+    , "trap:"
+    , "  call void @fast_rt_panic(ptr @.maskBounds)"
+    , "  unreachable"
+    , "ok:"
+    , "  %p = getelementptr inbounds i8, ptr %s, i64 %i"
+    , "  %bytes = load <32 x i8>, ptr %p, align 1"
+    , "  %v = trunc i64 %value to i8"
+    , "  %m = trunc i64 %mask to i8"
+    , "  %v0 = insertelement <32 x i8> poison, i8 %v, i32 0"
+    , "  %m0 = insertelement <32 x i8> poison, i8 %m, i32 0"
+    , "  %values = shufflevector <32 x i8> %v0, <32 x i8> poison, <32 x i32> zeroinitializer"
+    , "  %masks = shufflevector <32 x i8> %m0, <32 x i8> poison, <32 x i32> zeroinitializer"
+    , "  %a = and <32 x i8> %bytes, %masks"
+    , "  %b = and <32 x i8> %values, %masks"
+    , "  %same = icmp eq <32 x i8> %a, %b"
+    , "  %bits = bitcast <32 x i1> %same to i32"
+    , "  %result = zext i32 %bits to i64"
+    , "  ret i64 %result"
+    , "}"
+    ]
+
 emitHeader :: Int -> IO ()
 emitHeader fd =
   mapM_ (hPutStrLn fd)
-    [ "; Generated by FastHs v0.2 (self-hosted, strict, region-based, no-malloc, no-GC Haskell dialect)"
+    [ strConcat ["; Generated by FastHs v", fastHsVersion, " (self-hosted, strict, region-based, no-malloc, no-GC Haskell dialect)"]
     , "declare void @fast_rt_init(i32, ptr)"
     , "declare void @fast_rt_region_enter(i64)"
     , "declare void @fast_rt_region_exit()"
@@ -730,7 +787,7 @@ isOutPtrPrim p =
   strEq p "fast.strToChars" || strEq p "fast.strFromChars" ||
   strEq p "fast.strAppend" || strEq p "fast.showInt" || strEq p "fast.strAlloc" ||
   strEq p "fast.argAt" || strEq p "fast.hGetLine" || strEq p "fast.hGetContents" ||
-  strEq p "fast.readFile" || strEq p "fast.envGet" ||
+  strEq p "fast.readFile" || strEq p "fast.fileView" || strEq p "fast.fileWindow" || strEq p "fast.envGet" ||
   strEq p "fast.ioErrLoc" || strEq p "fast.ioErrMsg" || strEq p "fast.ioErrFile" ||
   strEq p "fast.f32.show" || strEq p "fast.f64.show"
 
@@ -1614,6 +1671,23 @@ emitRtPrim fd dst p ops st =
         (_, l, st1) <- loadStrParts fd s st
         bindVal fd dst l st1
       _ -> badPrim p
+  else if strEq p "fast.mask32" then
+    case ops of
+      [s, i, v, m] -> do
+        (sp, sl, st1) <- loadStrParts fd s st
+        (off, st2) <- loadScalar fd i st1
+        (val, st3) <- loadScalar fd v st2
+        (mask, st4) <- loadScalar fd m st3
+        storeInstr fd dst (strConcat ["call i64 @fh_mask32(ptr ", sp, ", i64 ", sl, ", i64 ", off,
+                                      ", i64 ", val, ", i64 ", mask, ")"]) st4
+      _ -> badPrim p
+  else if elemStr p ["fast.ctpop", "fast.cttz", "fast.ctlz"] then
+    case ops of
+      [a] -> do
+        (v, st1) <- loadScalar fd a st
+        let extra = if strEq p "fast.ctpop" then "" else ", i1 false"
+        storeInstr fd dst (strConcat ["call i64 @llvm.", strDrop 5 p, ".i64(i64 ", v, extra, ")"]) st1
+      _ -> badPrim p
   else if strEq p "fast.strAt" then
     case ops of
       [s, idx] -> do
@@ -1882,7 +1956,7 @@ emitIoAndRefPrim fd dst p ops st =
       (fp, fl, st5) <- loadStrParts fd f st4
       emitUnitCall fd dst "@fast_rt_io_raise"
         (strConcat ["i64 ", vk, ", i64 ", vh, ", ptr ", lp, ", i64 ", ll, ", ptr ", mp, ", i64 ", ml, ", ptr ", fp, ", i64 ", fl]) st5
-    [s, _] | strEq p "fast.openOut" || strEq p "fast.fileExists" || strEq p "fast.readFile" ||
+    [s, _] | strEq p "fast.openOut" || strEq p "fast.fileExists" || strEq p "fast.readFile" || strEq p "fast.fileView" || strEq p "fast.fileWindow" ||
              strEq p "fast.envHas" || strEq p "fast.envGet" || strEq p "fast.procArg" -> do
       (sp, sl, st1) <- loadStrParts fd s st
       let args = strConcat ["ptr ", sp, ", i64 ", sl]
@@ -1891,7 +1965,9 @@ emitIoAndRefPrim fd dst p ops st =
       else if strEq p "fast.envHas" then emitBool8Call fd dst "@fast_rt_env_has" args st1
       else if strEq p "fast.procArg" then emitUnitCall fd dst "@fast_rt_proc_arg" args st1
       else do
-        let fn = if strEq p "fast.readFile" then "@fast_rt_read_file" else "@fast_rt_env_get"
+        let fn = if strEq p "fast.fileWindow" then "@fast_rt_file_window"
+                 else if strEq p "fast.fileView" then "@fast_rt_file_view"
+                 else if strEq p "fast.readFile" then "@fast_rt_read_file" else "@fast_rt_env_get"
         emitLn fd (strConcat ["call void ", fn, "(ptr ", varPtr dst, ", ", args, ")"])
         return st1
     [fh, s, _] | strEq p "fast.putStr" -> do

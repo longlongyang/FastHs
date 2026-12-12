@@ -60,7 +60,6 @@ typedef struct {
     int unget_ch;
     int eof_flag;
     size_t pos;
-    char buf[FD_BUF_SIZE];
 } FdSlot;
 
 #if defined(_WIN32) || (defined(__APPLE__) && FAST_POOL_SIZE >= 2147483648ULL)
@@ -73,7 +72,10 @@ int64_t fast_rt_region_depth = 0;
 unsigned char *fast_rt_cur_ptr = 0;
 unsigned char *fast_rt_cur_end = 0;
 
+/* Initializing or flushing the slot table should not fault in a page
+   from each of the 64 payload buffers. */
 static FdSlot fd_slots[MAX_FD_SLOTS];
+static char fd_buffers[MAX_FD_SLOTS][FD_BUF_SIZE];
 static FdSlot *last_fd_slot = 0;
 
 static char in_buf[IN_BUF_SIZE];
@@ -212,7 +214,7 @@ static FdSlot *find_or_alloc_slot(int fd) {
 
 static void flush_slot(FdSlot *s) {
     if (s && s->used && s->pos > 0) {
-        write_all(s->fd, s->buf, s->pos);
+        write_all(s->fd, fd_buffers[s - fd_slots], s->pos);
         s->pos = 0;
     }
 }
@@ -404,10 +406,17 @@ void fast_rt_region_enter(int64_t cap) {
 #endif
 }
 
+#if defined(FAST_FILE_VIEWS) && !defined(_WIN32)
+static void release_file_views(void);
+#endif
+
 void fast_rt_region_exit(void) {
     if (fast_rt_region_depth <= 0) {
         fast_rt_panic("region stack underflow");
     }
+#if defined(FAST_FILE_VIEWS) && !defined(_WIN32)
+    release_file_views();
+#endif
 #if defined(FAST_RT_TRACK) && defined(FAST_RT_ASAN)
     size_t start = reg_stack[fast_rt_region_depth - 1].start;
     size_t end = ((size_t)(fast_rt_cur_ptr - fast_pool) + 7u) & ~(size_t)7u;
@@ -481,7 +490,7 @@ static void fd_write_buf(int fd, const char *p, size_t n) {
     if (s->pos + n > FD_BUF_SIZE) {
         flush_slot(s);
     }
-    copy_bytes(s->buf + s->pos, p, n);
+    copy_bytes(fd_buffers[s - fd_slots] + s->pos, p, n);
     s->pos += n;
     if (fd == 2 || s->buf_mode == 0) {
         flush_slot(s);
@@ -754,6 +763,10 @@ void fast_rt_read_file(FastStr *out, const char *p, int64_t len) {
     out->ptr = buf;
     out->len = (int64_t)got;
 }
+
+#ifdef FAST_FILE_VIEWS
+#include "fileview.inc"
+#endif
 
 /* Strings */
 int64_t fast_rt_str_at(const char *p, int64_t len, int64_t idx) {

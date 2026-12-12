@@ -1,5 +1,6 @@
 module Main where
 import Fhs.Util (die, strStartsWith, strEndsWith, strTake, strDrop, strIndexOf, parseIntStr, takeDir, pathJoin, strJoin)
+import Fhs.Version (fastHsVersion, versionRequested)
 import Foreign.Ptr (Ptr, ptrToAddr)
 import Foreign.C.Types (CChar, CInt)
 import Foreign.Marshal.Alloc (allocaBytes)
@@ -888,8 +889,14 @@ discoverTmpDir host = do
 
 main :: IO ()
 main = withRegion (128 * 1024 * 1024) $ do
-  host <- IO primHostPlatform
   args <- getArgs
+  if versionRequested args
+    then putStrLn (strAppend "fhsi " fastHsVersion)
+    else runInteractive args
+
+runInteractive :: [Str] -> IO ()
+runInteractive args = do
+  host <- IO primHostPlatform
   let CliOpts incs opt wAll quiet evals files = parseCli args (CliOpts [] 0 False False [] [])
   (fhsBin, fhsDir) <- discoverPaths host
   tmpDir <- discoverTmpDir host

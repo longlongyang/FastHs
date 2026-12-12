@@ -2263,6 +2263,18 @@ isSpace c = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c ==
 strLen :: Str -> Int
 strLen = _primitive "fast.strLen"
 
+primMask32 :: Str -> Int -> Int -> Int -> Int
+primMask32 = _primitive "fast.mask32"
+
+primTrailingZeros :: Int -> Int
+primTrailingZeros = _primitive "fast.cttz"
+
+primLeadingZeros :: Int -> Int
+primLeadingZeros = _primitive "fast.ctlz"
+
+primPopCount :: Int -> Int
+primPopCount = _primitive "fast.ctpop"
+
 strAt :: Str -> Int -> Char
 strAt = _primitive "fast.strAt"
 

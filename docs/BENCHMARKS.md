@@ -4,6 +4,10 @@
 
 # FastHs Benchmarks
 
+## December 12, 2026 grep and Blood bgrep
+
+The [grep benchmark and reproduction guide (Chinese)](../bench/grep.md) verifies full output and exit codes for 20 byte-oriented searches. On an i7-9750H, FastHs had lower median latency than bgrep 0.1.7 in 20 of 20 cases. In a separate comparison including the previous FastHs binary, the highest sampled RSS fell from 67,548 to 456 KiB. The Linux build uses static musl and reusable read buffers. Both programs receive explicit paths.
+
 ## December 12, 2026 parallel hardware defaults
 
 On the same Xeon Platinum 8573C VM as the next comparison, each workload was compiled once. Three runtime configurations rotated on the same binary. Each cell is the whole-process median in milliseconds over 21 runs after one warm-up. Every checksum was verified. Compute cases used eight participants.

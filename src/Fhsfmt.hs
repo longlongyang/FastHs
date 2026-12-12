@@ -1,6 +1,7 @@
 module Main where
 
 import Fhs.Util (strStartsWith, strDrop, strTake, strJoin, parseIntStr)
+import Fhs.Version (fastHsVersion)
 import Fmt.Format (FmtConfig(..), defaultConfig, formatSource, unifiedDiff)
 import Foreign.C.Types (CChar, CInt)
 import Foreign.Marshal.Alloc (allocaBytes)
@@ -101,7 +102,7 @@ usageText =
     ]
 
 versionText :: Str
-versionText = "fhsfmt 0.2.0 (FastHs built-in formatter)"
+versionText = strConcat ["fhsfmt ", fastHsVersion, " (FastHs built-in formatter)"]
 
 parseCli :: [Str] -> CliOpts -> Either Str CliOpts
 parseCli [] opts = Right opts
