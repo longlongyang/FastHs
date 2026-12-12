@@ -1,0 +1,8 @@
+tree 6cc9904b2588284dc0cfc5581d3eb1a5ca3223a3
+parent eaad7ab52f854155ea47312963913f8192c7a6f3
+author Yang, Longlong <longl.yang@foxmail.com> 1797085607 +0800
+committer Yang, Longlong <longl.yang@foxmail.com> 1797085607 +0800
+
+Release FastHs v0.3.0-rc.1 with SIMD byte scans and parallel file windows
+
+Add the fhgrep benchmark and verified bgrep comparisons. Check window callbacks and frame usage in MIR, lower byte masks and bit counts to LLVM, and keep file input resident in reusable windows. Share the toolchain version and refresh the self-hosting seed.

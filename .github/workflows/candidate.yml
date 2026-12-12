@@ -1,0 +1,76 @@
+name: Publish FastHs v0.3.0-rc.1
+on:
+  push:
+    branches: [release/v0.3.0-rc.1]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    if: github.repository == 'longlongyang/FastHs'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: 78ad1746bf1722e09d833cd28bf1a702ce372600
+          fetch-depth: 2
+          path: candidate
+          persist-credentials: false
+      - name: Install musl
+        run: sudo apt-get update && sudo apt-get install -y musl-dev
+      - name: Rebuild the seed and verify the exact release commit
+        working-directory: candidate
+        run: |
+          ulimit -s unlimited
+          make bin/fhs
+          FASTHS_DIR=. bin/fhs -O1 -S --pool=4294967296 -isrc src/Main.hs -o build/rc.ll
+          gzip -9 -n -c build/rc.ll > bootstrap/fhs.ll.gz
+          echo 'b5a479231a2f408a903bf67e49457974514e5898acccb30f28aea655581974a4  bootstrap/fhs.ll.gz' | sha256sum -c -
+          git add bootstrap/fhs.ll.gz
+          commit=$(git hash-object -t commit -w ../release/commit.txt)
+          test "$commit" = 67f33a43412ba02ffad799ce19e5cf47e2876e19
+          test "$(git write-tree)" = "$(git rev-parse "$commit^{tree}")"
+          git switch --detach "$commit"
+          git tag v0.3.0-rc.1
+          git bundle create ../candidate.bundle refs/tags/v0.3.0-rc.1 ^eaad7ab52f854155ea47312963913f8192c7a6f3
+      - name: Check bootstrap, regressions and packaged executables
+        working-directory: candidate
+        run: |
+          make -j2 bootstrap-check test
+          python3 bench/grep.py --libc musl --self-test
+          bash ../release/package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate
+          path: |
+            candidate.bundle
+            candidate/build/release/assets/
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate
+      - name: Publish the verified tag and Linux archives as a prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git bundle verify candidate.bundle
+          git fetch candidate.bundle refs/tags/v0.3.0-rc.1:refs/tags/v0.3.0-rc.1
+          test "$(git rev-parse refs/tags/v0.3.0-rc.1)" = 67f33a43412ba02ffad799ce19e5cf47e2876e19
+          test "$(git rev-parse origin/main)" = eaad7ab52f854155ea47312963913f8192c7a6f3
+          (cd candidate/build/release/assets && sha256sum -c SHA256SUMS)
+          git push origin refs/tags/v0.3.0-rc.1
+          gh release create v0.3.0-rc.1 --verify-tag --prerelease --title 'FastHs v0.3.0-rc.1' --notes-file release/notes.md candidate/build/release/assets/*
