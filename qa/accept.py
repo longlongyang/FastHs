@@ -18,7 +18,7 @@ def check_stream(directory, report, seconds):
     require_steps(report, ["replay", *e.ENTRIES])
     replay = e.read(directory / "replay.json")
     compiler = report["artifact_sha256"]
-    e.replay(replay, compiler, e.EVENTS, seconds)
+    e.replay(replay, compiler, e.EVENTS, seconds, directory / "replay-elf")
     images = set()
     for entry in e.ENTRIES:
         app = e.read(directory / (entry + ".json"))
@@ -28,12 +28,19 @@ def check_stream(directory, report, seconds):
                   "different stream or revision")
         images.add(app["artifact_sha256"])
     e.require(len(images) == 1, "inconsistent native image")
-    return images.pop(), replay["llvm_ir_sha256"]
+    return (images.pop(), replay["llvm_ir_sha256"], replay["instrumented_ir_sha256"],
+            replay["artifact_sha256"])
 
 
 def check_release(directory, report):
     require_steps(report, ["llvm", "parallel", "address", "memory", "series", "mutation", "benchmark",
                            "kuda-cpu", *("unit-" + name for name in gate.CONTROL_SUITES)])
+    e.parallel(e.read(directory / "parallel.json"), report["artifact_sha256"])
+    for suite in gate.CONTROL_SUITES:
+        name = "unit-" + suite
+        counts = gate.Job.check_units((directory / (name + ".log")).read_text(errors="replace"))
+        e.require(all(report["properties"][name].get(k) == v for k, v in counts.items()),
+                  "inconsistent unit test counts: " + name)
     for sanitizer in ("address", "memory"):
         runtime = e.read(directory / (sanitizer + ".json"))
         e.runtime(runtime, sanitizer, e.EVENTS)
