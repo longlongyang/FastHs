@@ -1152,20 +1152,31 @@ isTotalPureScalarOp g gts =
      strEq g "FastPrelude.ord" || strEq g "FastPrelude.strLen"
 
 isTrivialPureExp :: Exp -> Bool
-isTrivialPureExp (Exp _ _ nd) =
+isTrivialPureExp (Exp ty _ nd) =
   case nd of
     CVar _          -> True
-    CLocalInst _ _  -> True
-    CGlobal _ _     -> True
+    -- A scalar global or a polymorphic instantiation can run a computation.
+    -- Moving a strict list binding past it can change the first trap.
+    CLocalInst _ _  -> isFunTy ty
+    CGlobal _ _     -> isFunTy ty
     CCon _ _        -> True
     CLit _          -> True
     CChar _         -> True
     CStr _          -> True
     CLam _ _ _ _    -> True
     CAnn _ e        -> isTrivialPureExp e
+    CLet _ r b      -> isTrivialPureExp r && isTrivialPureExp b
+    CIf c t e       -> isTrivialPureExp c && isTrivialPureExp t && isTrivialPureExp e
     CApp fn args    ->
       case stripCAnn fn of
         Exp _ _ (CGlobal g gts) | isTotalPureScalarOp g gts -> all isTrivialPureExp args
+        Exp _ _ (CGlobal g [t]) | isIntTy t && (strEq g "FastPrelude.quot" || strEq g "FastPrelude.rem") ->
+          case args of
+            [a, b] ->
+              case peelIntLitArg b of
+                Just (Left k) -> k /= 0 && k /= -1 && isTrivialPureExp a
+                _ -> False
+            _ -> False
         Exp _ _ (CGlobal g gts) | strEq g "FastPrelude.fromInteger" && all isPrimScalarTy gts ->
           case args of
             [e1] ->
@@ -1176,6 +1187,34 @@ isTrivialPureExp (Exp _ _ nd) =
             _ -> False
         _ -> False
     _               -> False
+
+-- A lambda is trivial to construct, but calling it is a separate question.
+-- Restrict reordering to callbacks we can establish are total and pure.
+totalFusionCallback :: Exp -> Bool
+totalFusionCallback fn =
+  case stripCAnn fn of
+    Exp _ _ (CLam _ _ _ body) -> isPrimScalarTy (eTy body) && isTrivialPureExp body
+    Exp _ _ (CGlobal g ts) -> isTotalPureScalarOp g ts || strEq g "FastPrelude.id"
+    _ -> False
+
+-- Strict producers finish before their consumer runs. A forward traversal
+-- may interleave two stages if at least one cannot have observable effects.
+-- A right fold additionally reverses the producer's own evaluation order.
+fusionPreservesOrder :: Str -> [Ty] -> [Exp] -> Bool
+fusionPreservesOrder g ts args =
+  let stages backwards op xs =
+        let compatible fs = (not backwards && totalFusionCallback op) || all totalFusionCallback fs
+        in case stripCAnn xs of
+             Exp _ _ (CApp (Exp _ _ (CGlobal p _)) [f, _])
+               | elemStr p ["FastPrelude.map", "FastPrelude.filter", "FastPrelude.concatMap"] -> compatible [f]
+             Exp _ _ (CApp (Exp _ _ (CGlobal p _)) [f, h, _])
+               | elemStr p ["FastPrelude.mapFilter", "FastPrelude.filterMap"] -> compatible [f, h]
+             _ -> True
+  in case args of
+       [op, xs] | strEq g "FastPrelude.map" || strEq g "FastPrelude.filter" -> stages False op xs
+       [op, _, xs] | isListFoldlFn g ts -> stages False op xs
+       [op, _, xs] | isListFoldrFn g ts -> stages True op xs
+       _ -> True
 
 countFreeVar :: Str -> Exp -> Int
 countFreeVar target (Exp _ _ nd) =
@@ -1371,7 +1410,8 @@ fuseParallelSum loc xs st =
 
 fuseListCall :: SLoc -> Ty -> Str -> [Ty] -> [Exp] -> SpecState -> Maybe (Exp, SpecState)
 fuseListCall loc ty g gts args st =
-  if strEq g "FastPrelude.reverse" then
+  if not (fusionPreservesOrder g gts args) then Nothing
+  else if strEq g "FastPrelude.reverse" then
     case args of
       [xs0] ->
         case stripCAnn xs0 of
