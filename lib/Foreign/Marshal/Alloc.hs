@@ -15,25 +15,23 @@ module Foreign.Marshal.Alloc
 import FastPrelude
 import Foreign.Ptr
 import Foreign.Storable
+import Foreign.Marshal.Buffer
 
 -- Region-backed FFI memory allocation (zero libc malloc; reclaimed on region exit).
 mallocBytes :: Int -> IO (Ptr a)
-mallocBytes n = IO (\w -> addrToPtr (primAllocaBytes (if n <= 0 then 8 else n) w))
+mallocBytes n = allocAligned n 8
 
 mallocWith :: Storable a => a -> IO (Ptr a)
-mallocWith x = mallocBytes (sizeOf x)
+mallocWith x = allocAligned (byteCount 1 (sizeOf x)) (alignment x)
 
 malloc :: Storable a => IO (Ptr a)
 malloc = mallocWith (primZeroVal ())
 
 callocBytes :: Int -> IO (Ptr a)
-callocBytes n = do
-  p <- mallocBytes n
-  IO (\w -> primFillMem (ptrToAddr p) 0 n w)
-  return p
+callocBytes n = zeroAligned n 8
 
 callocWith :: Storable a => a -> IO (Ptr a)
-callocWith x = callocBytes (sizeOf x)
+callocWith x = zeroAligned (byteCount 1 (sizeOf x)) (alignment x)
 
 calloc :: Storable a => IO (Ptr a)
 calloc = callocWith (primZeroVal ())
@@ -45,26 +43,21 @@ allocaBytes n f = do
 
 allocaBytesAligned :: Int -> Int -> (Ptr a -> IO b) -> IO b
 allocaBytesAligned n align f = do
-  let extra = if align > 8 then align else 0
-  raw <- mallocBytes (n + extra)
-  f (alignPtr raw align)
+  p <- allocAligned n align
+  f p
 
 allocaWith :: Storable a => a -> (Ptr a -> IO b) -> IO b
-allocaWith x f = allocaBytesAligned (sizeOf x) (alignment x) f
+allocaWith x f = allocaBytesAligned (byteCount 1 (sizeOf x)) (alignment x) f
 
 alloca :: Storable a => (Ptr a -> IO b) -> IO b
 alloca f = allocaWith (primZeroVal ()) f
 
 reallocBytes :: Ptr a -> Int -> IO (Ptr b)
-reallocBytes p n =
-  if n <= 0 then return nullPtr
-  else do
-    np <- mallocBytes n
-    if p /= nullPtr then IO (\w -> primCopyMem (ptrToAddr np) (ptrToAddr p) n w) else return ()
-    return np
+-- p must be null or the original live base of a Foreign.Marshal allocation.
+reallocBytes p n = resizeAligned p n 8
 
 reallocWith :: Storable b => b -> Ptr a -> IO (Ptr b)
-reallocWith x p = reallocBytes p (sizeOf x)
+reallocWith x p = resizeAligned p (byteCount 1 (sizeOf x)) (alignment x)
 
 realloc :: Storable b => Ptr a -> IO (Ptr b)
 realloc p = reallocWith (primZeroVal ()) p

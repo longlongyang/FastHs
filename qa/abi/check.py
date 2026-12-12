@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -50,11 +51,92 @@ def build(report, name, directory, level, sources, home=ROOT):
     return binary
 
 
+def signatures(ir, names, c_side):
+    """Compare narrow argument and result attributes with Clang's C lowering."""
+    def value(item):
+        fields = item.split()
+        types = [x for x in fields if x in {"i8", "i16", "i32", "i64", "float", "double", "ptr"}]
+        attributes = [x for x in fields if x in ("signext", "zeroext")]
+        if len(types) != 1 or len(attributes) > 1:
+            raise RuntimeError(f"unsupported probe signature {item!r}")
+        return " ".join(types + attributes)
+
+    results = {}
+    pattern = r"^(define|declare) (.+?) @(abi_\w+)\(([^)]*)\)"
+    for kind, result, symbol, arguments in re.findall(pattern, ir, re.MULTILINE):
+        if symbol in results or symbol not in names or (kind == "define") != (names[symbol] == c_side):
+            raise RuntimeError(f"unexpected declaration {symbol}")
+        results[symbol] = [value(result), *[value(a) for a in arguments.split(",") if a]]
+    if set(results) != set(names):
+        raise RuntimeError(f"missing ABI probes {set(names) - set(results)}")
+    return results
+
+
 def probe(report, directory):
+    contract = json.loads((HERE / "probes.json").read_text(encoding="utf-8"))
+    names = {name: True for name in contract["imports"]}
+    names.update({name: False for name in contract["exports"]})
+    clang = run([CLANG, "-ffreestanding", "-O0", "-S", "-emit-llvm", HERE / "probe.c", "-o", "-"])
+    clang.check_returncode()
+    expected = signatures(clang.stdout.decode(), names, True)
+    report["c_signatures"] = expected
+    report["probe_contract_sha256"] = sha(HERE / "probes.json")
     for level in LEVELS:
         binary = build(report, "abi", directory, level, [HERE / "Probe.hs", HERE / "probe.c"])
         if binary:
+            ir = (directory / ("abi" + level + ".ll")).read_text(encoding="utf-8")
+            actual = signatures(ir, names, False)
+            row = {"name": "abi" + level + "/signatures",
+                   "status": "statically_established" if expected == actual else "failed"}
+            if actual != expected:
+                row["actual"] = actual
+            report["checks"].append(row)
             observe(report, "abi" + level + "/call-return", run([binary]), OUTPUT)
+
+
+# Each entry is (probe name, exact stdout for success, exact diagnostic for panic).
+CASES = [
+    ("grow-shrink-alignment", b"42\n42\n0\n1\n1\n0\n123\n0\n25\n4\n0\n0\n", b""),
+    ("negative-malloc", b"", b"negative allocation size\n"),
+    ("header-overflow", b"", b"allocation size overflow\n"),
+    ("zero-alignment", b"", b"invalid allocation alignment\n"),
+    ("odd-alignment", b"", b"invalid allocation alignment\n"),
+    ("alignment-overflow", b"", b"allocation size overflow\n"),
+    ("negative-count", b"", b"negative array length\n"),
+    ("count-overflow", b"", b"array size overflow\n"),
+    ("terminator-overflow", b"", b"array size overflow\n"),
+    ("negative-realloc", b"", b"negative allocation size\n"),
+    ("realloc-overflow", b"", b"array size overflow\n"),
+    ("copy-overflow", b"", b"array size overflow\n"),
+    ("offset-underflow", b"", b"array size overflow\n"),
+    ("copy-control", b"", b"unexpected copy extent\n"),
+    ("header-one-short", b"", b"region capacity exceeded\n"),
+    ("header-exact", b"1\n", b""),
+    ("move-overflow", b"", b"array size overflow\n"),
+    ("alloca-terminator-overflow", b"", b"array size overflow\n"),
+    ("negative-alignment", b"", b"invalid allocation alignment\n"),
+    ("negative-calloc", b"", b"negative allocation size\n"),
+    ("realloc-terminator-overflow", b"", b"array size overflow\n"),
+]
+
+
+def marshal(report, directory):
+    # Use a private FASTHS_DIR so neither the normal runtime nor a cached
+    # runtime object can hide which byte count the generated program copies.
+    runtime = directory / "rt"
+    runtime.mkdir()
+    shutil.copytree(ROOT / "lib", directory / "lib")
+    for source in (ROOT / "rt").glob("*.inc"):
+        shutil.copyfile(source, runtime / source.name)
+    shutil.copyfile(ROOT / "rt/list.ll", runtime / "list.ll")
+    shutil.copyfile(ROOT / "rt/fastrt.c", runtime / "original_fastrt.c")
+    shutil.copyfile(HERE / "watch_copy.c", runtime / "fastrt.c")
+    for level in LEVELS:
+        binary = build(report, "marshal", directory, level, [HERE / "Marshal.hs"], directory)
+        if binary:
+            for index, (name, stdout, stderr) in enumerate(CASES):
+                proc = run([binary], directory, f"{index}\n".encode())
+                observe(report, "marshal" + level + "/" + name, proc, stdout, stderr, int(bool(stderr)))
 
 
 def main():
@@ -78,12 +160,14 @@ def main():
         else:
             with tempfile.TemporaryDirectory(prefix="fasths-abi-") as tmp:
                 probe(report, Path(tmp))
-            report["status"] = "dynamically_tested" if len(report["checks"]) == len(LEVELS) * 2 else "failed"
+                marshal(report, Path(tmp))
+            required = len(LEVELS) * (4 + len(CASES))
+            report["status"] = "dynamically_tested" if len(report["checks"]) == required else "failed"
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         report["detail"] = str(error)
         if not isinstance(error, FileNotFoundError) or report["checks"]:
             report["status"] = "failed"
-    report["passed"] = sum(c["status"] == "dynamically_tested" for c in report["checks"])
+    report["passed"] = sum(c["status"] in ("dynamically_tested", "statically_established") for c in report["checks"])
     report["failed"] = len(report["checks"]) - report["passed"]
     if report["failed"]:
         report["status"] = "failed"

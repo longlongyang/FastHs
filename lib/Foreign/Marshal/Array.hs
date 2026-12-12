@@ -28,43 +28,44 @@ import Foreign.Ptr
 import Foreign.Storable
 import Foreign.Marshal.Alloc
 import Foreign.Marshal.Utils
+import Foreign.Marshal.Buffer
 
 mallocArrayWith :: Storable a => a -> Int -> IO (Ptr a)
-mallocArrayWith x n = mallocBytes (n * sizeOf x)
+mallocArrayWith x n = allocAligned (byteCount n (sizeOf x)) (alignment x)
 
 mallocArray :: Storable a => Int -> IO (Ptr a)
 mallocArray n = mallocArrayWith (primZeroVal ()) n
 
 mallocArray0 :: Storable a => Int -> IO (Ptr a)
-mallocArray0 n = mallocArray (n + 1)
+mallocArray0 n = mallocArray (withTerminator n)
 
 allocaArrayWith :: Storable a => a -> Int -> (Ptr a -> IO b) -> IO b
-allocaArrayWith x n = allocaBytesAligned (n * sizeOf x) (alignment x)
+allocaArrayWith x n = allocaBytesAligned (byteCount n (sizeOf x)) (alignment x)
 
 allocaArray :: Storable a => Int -> (Ptr a -> IO b) -> IO b
 allocaArray n = allocaArrayWith (primZeroVal ()) n
 
 allocaArray0 :: Storable a => Int -> (Ptr a -> IO b) -> IO b
-allocaArray0 n = allocaArray (n + 1)
+allocaArray0 n = allocaArray (withTerminator n)
 
 reallocArray :: Storable a => Ptr a -> Int -> IO (Ptr a)
-reallocArray ptr n = reallocBytes ptr (n * sizeOfPtr ptr)
+reallocArray ptr n = resizeAligned ptr (byteCount n (sizeOfPtr ptr)) (alignmentPtr ptr)
 
 reallocArray0 :: Storable a => Ptr a -> Int -> IO (Ptr a)
-reallocArray0 ptr n = reallocArray ptr (n + 1)
+reallocArray0 ptr n = reallocArray ptr (withTerminator n)
 
 callocArrayWith :: Storable a => a -> Int -> IO (Ptr a)
-callocArrayWith x n = callocBytes (n * sizeOf x)
+callocArrayWith x n = zeroAligned (byteCount n (sizeOf x)) (alignment x)
 
 callocArray :: Storable a => Int -> IO (Ptr a)
 callocArray n = callocArrayWith (primZeroVal ()) n
 
 callocArray0 :: Storable a => Int -> IO (Ptr a)
-callocArray0 n = callocArray (n + 1)
+callocArray0 n = callocArray (withTerminator n)
 
 peekArray :: Storable a => Int -> Ptr a -> IO [a]
 peekArray n ptr
-  | n <= 0    = return []
+  | byteCount n (sizeOfPtr ptr) == 0 = return []
   | otherwise =
       let go i acc
             | i < 0     = return acc
@@ -119,10 +120,10 @@ withArrayLen0 marker xs f =
   in allocaArray0 n (\ptr -> do { pokeArray0 marker ptr xs; f n ptr })
 
 copyArray :: Storable a => Ptr a -> Ptr a -> Int -> IO ()
-copyArray dst src n = copyBytes dst src (n * sizeOfPtr dst)
+copyArray dst src n = copyBytes dst src (byteCount n (sizeOfPtr dst))
 
 moveArray :: Storable a => Ptr a -> Ptr a -> Int -> IO ()
-moveArray dst src n = moveBytes dst src (n * sizeOfPtr dst)
+moveArray dst src n = moveBytes dst src (byteCount n (sizeOfPtr dst))
 
 lengthArray0 :: (Storable a, Eq a) => a -> Ptr a -> IO Int
 lengthArray0 marker ptr = go 0
@@ -132,4 +133,4 @@ lengthArray0 marker ptr = go 0
       if e == marker then return i else go (i + 1)
 
 advancePtr :: Storable a => Ptr a -> Int -> Ptr a
-advancePtr ptr i = plusPtr ptr (i * sizeOfPtr ptr)
+advancePtr ptr i = plusPtr ptr (byteOffset i (sizeOfPtr ptr))
