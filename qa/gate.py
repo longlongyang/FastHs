@@ -57,6 +57,12 @@ def result_counts(log):
     return {"passed": passed, "failed": failed}
 
 
+def unit_command(suite):
+    # Collection tests intentionally print blocked results. Let unittest
+    # release buffered diagnostics only on failure, leaving the summary last.
+    return [PY, "-m", "unittest", "discover", "-v", "-b", "-s", "qa/" + suite]
+
+
 class Job:
     def __init__(self, args):
         self.args = args
@@ -151,8 +157,7 @@ class Job:
             return
         if lvl in ("pr", "nightly", "release"):
             for suite in CONTROL_SUITES:
-                self.step("unit-" + suite, [PY, "-m", "unittest", "discover", "-v", "-s", "qa/" + suite],
-                          self.check_units)
+                self.step("unit-" + suite, unit_command(suite), self.check_units)
             self.step("llvm", [os.environ.get("OPT", "opt"), "-passes=verify", "-disable-output", "bin/fhs.ll"])
             self.json_step("parallel", ["qa/runtime/parallel.py"],
                            lambda data: e.parallel(data, compiler))
