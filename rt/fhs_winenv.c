@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 /* Compiler-only helper for zero-config Windows MSVC / Windows SDK discovery.
    Linked only into bin/fhs (never into user programs or rt/fastrt.o).
    When LIB or INCLUDE is unset (e.g. a fresh PowerShell or cmd.exe without
@@ -205,6 +209,69 @@ void fhs_ensure_msvc_env(void) {}
 #ifdef __linux__
 #include <sys/resource.h>
 
+#if defined(__x86_64__) || defined(__aarch64__)
+#include <signal.h>
+#include <stdint.h>
+#include <sys/auxv.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+/* The self-hosted compiler runs on the original, downward-growing Linux
+   process stack. Keep its emergency stack and handler out of applications.
+   Only a synchronous, unmapped fault just across the finite stack limit
+   with the saved SP there as well can be reported as exhaustion. */
+_Alignas(16) static unsigned char fhs_emergency_stack[64u * 1024u];
+static uintptr_t fhs_stack_bottom;
+
+static void fhs_stack_fault(int sig, siginfo_t *info, void *context) {
+    const ucontext_t *uc = context;
+#if defined(__x86_64__)
+    uintptr_t sp = (uintptr_t)uc->uc_mcontext.gregs[REG_RSP];
+#else
+    uintptr_t sp = (uintptr_t)uc->uc_mcontext.sp;
+#endif
+    uintptr_t address = (uintptr_t)info->si_addr;
+    const uintptr_t frame = 65536u; /* compiler MIR per-frame limit */
+    if (info->si_code == SEGV_MAPERR &&
+        address < fhs_stack_bottom && fhs_stack_bottom - address <= frame &&
+        (sp < address ? address - sp : sp - address) <= frame) {
+        static const char msg[] = "fhs: compiler stack exhausted\n";
+        (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        _exit(1);
+    }
+    /* SA_RESETHAND has restored SIG_DFL. Preserve unrelated failures as
+       signals, including an explicitly raised SIGSEGV. */
+    (void)raise(sig);
+}
+
+static void fhs_install_stack_guard(rlim_t limit) {
+    if (limit == RLIM_INFINITY) return;
+    /* Linux puts the terminating byte of AT_EXECFN in the top stack page.
+       Using it avoids guessing the size of argv, the environment and auxv. */
+    uintptr_t end = (uintptr_t)getauxval(AT_EXECFN);
+    uintptr_t page = (uintptr_t)getauxval(AT_PAGESZ);
+    if (!end || !page) return;
+    while (*(const char *)end) end++;
+    uintptr_t top = (end + page) & ~(page - 1);
+    if (limit >= top) return;
+    fhs_stack_bottom = top - limit;
+
+    struct sigaction previous;
+    stack_t current;
+    if (sigaction(SIGSEGV, NULL, &previous) != 0 || previous.sa_handler != SIG_DFL ||
+        sigaltstack(NULL, &current) != 0 || !(current.ss_flags & SS_DISABLE)) return;
+    stack_t emergency = {.ss_sp = fhs_emergency_stack, .ss_size = sizeof(fhs_emergency_stack)};
+    struct sigaction action = {.sa_sigaction = fhs_stack_fault,
+                               .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESETHAND};
+    sigemptyset(&action.sa_mask);
+    if (sigaltstack(&emergency, NULL) != 0 || sigaction(SIGSEGV, &action, NULL) != 0) {
+        static const char msg[] = "fhs: cannot install compiler stack guard\n";
+        (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        _exit(1);
+    }
+}
+#endif
+
 /* The recursive lexer can exhaust the usual 8 MiB Linux stack when a
    standalone fhs invocation loads the FFI and tensor modules. Match the
    compiler stack on macOS and Windows, respecting the caller's hard limit.
@@ -216,6 +283,9 @@ __attribute__((constructor)) static void fhs_compiler_stack(void) {
         lim.rlim_cur = lim.rlim_max < wanted ? lim.rlim_max : wanted;
         (void)setrlimit(RLIMIT_STACK, &lim);
     }
+#if defined(__x86_64__) || defined(__aarch64__)
+    if (getrlimit(RLIMIT_STACK, &lim) == 0) fhs_install_stack_guard(lim.rlim_cur);
+#endif
 }
 #endif
 
