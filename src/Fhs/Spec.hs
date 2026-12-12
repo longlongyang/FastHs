@@ -313,7 +313,10 @@ specExports [] st = ([], st)
 specExports ((loc, cname, qnm, ty) : rs) st =
   let tbl = spTables st
       te  = tblTypeEnv tbl
-      (argDescs, retDesc, isIO) = splitFfiType loc te ty
+      actual = headType tbl (HGlobal qnm [])
+      (argDescs, retDesc, isIO) =
+        if tyEq actual ty then splitFfiType loc te ty
+        else dieLoc loc (strConcat ["foreign export type mismatch for ", qnm, ": ", showTy actual, " vs ", showTy ty])
       dummyArgs = map ffiDummyVal argDescs ++ (if isIO then [VAtom AUnit] else [])
       (res, st1) = callInst False (HGlobal qnm []) dummyArgs st
       fn = case res of
@@ -440,6 +443,34 @@ freshEtaUid (SpecState cp ls lm ds memo hc fs nf nv ne) =
 -- Monomorphic Type Representation & Layout Registration
 -- =========================================================================
 
+-- The ABI erases these newtypes to i64. Inspect their nominal types while
+-- still available, including non-parametric fields of user-defined wrappers.
+-- Boxed values and Ref are already rejected by isRegionFree. Explicit Int
+-- casts lose provenance and therefore stay outside the --safe profile.
+hasAddress :: Tables -> Ty -> Bool
+hasAddress tbl ty =
+  let te = tblTypeEnv tbl
+      go depth t =
+        if depth > maxDataDepth then True
+        else case t of
+          TCon name args ->
+            let field c =
+                  case lookupConInfo tbl c of
+                    Nothing -> True
+                    Just ci ->
+                      let sub = zip (ciTyVars ci) args
+                      in any (\f -> go (depth + 1) (substTy sub f)) (ciFields ci)
+            in if elemStr name ["Foreign.Ptr.Ptr", "Foreign.Ptr.FunPtr", "Foreign.Ptr.IntPtr",
+                                "Foreign.Ptr.WordPtr", "Foreign.StablePtr.StablePtr"] then True
+               else case smLookup name (newtypeReps te) of
+                 Just (vs, rep) -> go (depth + 1) (expandTy noLoc te (substTy (zip vs args) rep))
+                 Nothing ->
+                   case lookupDataInfo tbl name of
+                     Just di -> not (diBoxed di) && any field (diCons di)
+                     Nothing -> False
+          _ -> False
+  in go 0 ty
+
 mtyOf :: SLoc -> Ty -> SpecState -> (MTy, SpecState)
 mtyOf loc ty st =
   case ty of
@@ -454,7 +485,8 @@ mtyOf loc ty st =
     TCon c [et] ->
       if strEq c tyConRef then
         let (emt, st1) = mtyOf loc et st
-        in (MRef emt, st1)
+        in if hasAddress (spTables st) et then dieLoc loc "Ref contents must be region-free"
+           else (MRef emt, st1)
       else mtyOfData loc ty c [et] st
     TCon d args ->
       mtyOfData loc ty d args st
@@ -2092,7 +2124,7 @@ transCAppGlobal env ty loc f g gts args vs st =
                 let te = tblTypeEnv (spTables st)
                     retTy = case unwrapRepTy te ty of { TFun _ r -> r; _ -> ty }
                     (retMTy, st1) = mtyOf loc retTy st
-                in if not (isRegionFree (spLayouts st1) retMTy)
+                in if not (isRegionFree (spLayouts st1) retMTy) || hasAddress (spTables st) retTy
                    then dieLoc loc (strConcat ["value of type ", showTy retTy, " escapes region"])
                    else
                      let (capV, binds, st2) = transVal env capExp st1
@@ -2433,9 +2465,9 @@ callClo inReg loc h vs st =
              [capV, actV, wV] ->
                let capA = expectAtom eloc "withRegion capacity must be an Int" capV
                    _    = expectAtom eloc "withRegion world token must be unit" wV
-                   (_, retTy) = repArrows (tblTypeEnv (spTables st)) ty
+                   retTy = dropRepArrows (tblTypeEnv (spTables st)) 3 ty
                    (retMTy, st1) = mtyOf eloc retTy st
-               in if not (isRegionFree (spLayouts st1) retMTy)
+               in if not (isRegionFree (spLayouts st1) retMTy) || hasAddress (spTables st) retTy
                   then dieLoc eloc (strConcat ["value of type ", showTy retTy, " escapes region"])
                   else
                     let (body, st2) = applyVal True eloc actV [wV] st1
@@ -2457,7 +2489,7 @@ callClo inReg loc h vs st =
              let atoms = map (expectAtom eloc "function value passed to newRef") vs
              in case atoms of
                   [valA, _] ->
-                    if not (isRegionFree (spLayouts st) (atomMTy valA))
+                    if not (isRegionFree (spLayouts st) (atomMTy valA)) || hasAddress (spTables st) (nth (fst (tyArrows ty)) 0)
                     then dieLoc eloc "Ref contents must be region-free"
                     else (FPrim "fast.newRef" atoms, st)
                   _ -> dieLoc eloc "internal error: fast.newRef arity mismatch"
@@ -2465,7 +2497,7 @@ callClo inReg loc h vs st =
            let atoms = map (expectAtom eloc "function value passed to writeRef") vs
            in case atoms of
                 [_, valA, _] ->
-                  if not (isRegionFree (spLayouts st) (atomMTy valA))
+                  if not (isRegionFree (spLayouts st) (atomMTy valA)) || hasAddress (spTables st) (nth (fst (tyArrows ty)) 1)
                   then dieLoc eloc "Ref contents must be region-free"
                   else (FPrim "fast.writeRef" atoms, st)
                 _ -> dieLoc eloc "internal error: fast.writeRef arity mismatch"
