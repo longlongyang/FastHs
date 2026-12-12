@@ -317,11 +317,15 @@ addDeclTable tbl@(Tables te sigs fcns prims cons datas ce fo md fe) d =
           allFns = foldr (\(mf, _) acc -> case mf of { Just f -> f : acc; Nothing -> acc }) [] fts
           fo1 = addFieldOwners loc qd [qc] allFns fo
       in Tables te sigs fcns prims (smInsert qc ci cons) datas1 ce fo1 md fe
+    DForeignImport loc conv _ _ _ | not (strEq conv "ccall") ->
+      dieLoc loc (strAppend "unsupported foreign calling convention: " conv)
     DForeignImport loc _ ent qnm pty ->
       let sc = ptypeToScheme loc te [] pty
           sigs1 = smInsert qnm sc sigs
           prims1 = smInsert qnm (strAppend "ffi.import:" ent) prims
       in Tables te sigs1 fcns prims1 cons datas ce fo md fe
+    DForeignExport loc conv _ _ _ | not (strEq conv "ccall") ->
+      dieLoc loc (strAppend "unsupported foreign calling convention: " conv)
     DForeignExport loc _ cname qnm pty ->
       let ty = expandTy loc te (ptypeToTy pty)
       in Tables te sigs fcns prims cons datas ce fo md ((loc, cname, qnm, ty) : fe)
