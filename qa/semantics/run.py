@@ -202,6 +202,8 @@ class Campaign:
         self.report["compiler_sha256"] = hashlib.sha256(self.fhs.read_bytes()).hexdigest()
         if not self.ranges["valid"]:
             return
+        if self.args.require_ghc and not self.ghc:
+            raise FileNotFoundError("GHC required but unavailable (set GHC)")
         if not self.opt:
             raise FileNotFoundError("missing LLVM opt (set OPT)")
         result = self.call("opt-version", [self.opt, "--version"])
@@ -225,8 +227,12 @@ class Campaign:
         src.write_text(source(case), encoding="utf-8")
         if kind in ("negative", "parser"):
             flag = "-S" if kind == "negative" else "--dump-ast"
-            result = self.call(kind, [self.fhs, flag, src, "-o", "negative.ll"])
+            ll = self.work / "negative.ll"
+            ll.unlink(missing_ok=True)
+            result = self.call(kind, [self.fhs, flag, src, "-o", ll])
             check_frontend(kind, case, result)
+            if ll.exists():
+                raise Failure("unexpected_ir", kind, "frontend-only check emitted LLVM IR")
             return
         if kind == "upstream":
             expected = Observation(0, (ROOT / "tests/ok/ghc_compat.out").read_text(encoding="utf-8"), "")
@@ -336,9 +342,10 @@ class Campaign:
             ghc = self.report["ghc"]
             if ghc["tested"]:
                 ghc["status"] = OK
-            if ghc["required"] and self.report["valid"] > ghc["tested"] + ghc["incompatible"]:
-                self.report["reason"] = "GHC required but unavailable"
-                return 2
+            if ghc["required"] and self.report["valid"]:
+                if not ghc["tested"] or self.report["valid"] != ghc["tested"] + ghc["incompatible"]:
+                    self.report["reason"] = "no complete compatible GHC comparison on this shard"
+                    return 2
             self.report["status"] = OK
             return 0
         except Failure as failure:
