@@ -40,6 +40,10 @@ make qa-release QA_PARTS=build/parts
 make qa-accept QA_PARTS=build/parts
 ~~~
 
+A push to the public `hardening/p0-acceptance` branch runs the PR profile and the native matrix. A literal `[p0-corpus]` in the head commit message also starts the 64 Debian 13 shards. Each shard has three isolated workers and invokes GHC separately for each compatible program. The collector reconstructs ordered inputs, feature counts, normalized shapes and expected GHC observations from the pinned seed. It checks execution reports against those expectations and counts distinct source hashes across all shards. No reconstructed test counts as an execution. Each shard has to pass on its own.
+
+The `p0-matrix-*` artifact holds the collected job folders and `partial.json`. A successful hosted collection requires the exact 67 hosted jobs. It still reports `pending` with Linux release and soak missing. Check the downloaded archive against the Actions artifact digest before importing its folders. Reproduce the partial result with `python3 qa/accept.py --parts build/collected --out build/partial.json` and expect exit 2. Compare commits, toolchain, seed and compiler hashes before collecting the other two jobs.
+
 The manual release workflow runs from main and reads a completed soak directory from `$FASTHS_SOAK_ROOT/$GITHUB_SHA` on the isolated `fasths-acceptance` runner. Provision the same Linux toolchain as the shard runners. Preserve the soak manifest and binaries unchanged. The native harness checks each counter transition and rolling checksum against C. A monotonic clock measures continuous process lifetime. It never adds disjoint runs. Timing samples include two calls and clock overhead every 1,024 events. The upper histogram bin starts at 16,383 ns. The workload is synthetic. No latency bound, real production trace coverage or termination proof follows from it.
 
 ## Production boundary and trusted inputs
