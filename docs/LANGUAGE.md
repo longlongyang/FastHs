@@ -127,7 +127,12 @@ All `newtype` declarations are **uniformly nominal** during typechecking and ins
   - Every region allocation (boxed constructors, `strAppend`/`showInt`/`readFile`/`newRef`, etc.) must occur inside an active region;
   - `withRegion` can return **region-free** values including `Int`, `Float`, `Double`, `Bool`, `()`, and unboxed ADTs containing only region-free fields.
   - Local variables defined inside a region go out of scope upon exiting the region.
-- `Ref a`: region-allocated mutable reference (`newRef` / `readRef` / `writeRef`); element type `a` must be region-free (enforced by static rule R10), preventing dangling pointers.
+- `Ref a` is a mutable cell in a region. Rule R10 requires its element type to be region-free for `newRef`, `readRef` and `writeRef`.
+- `Ptr`, `FunPtr`, `IntPtr`, `WordPtr` and `StablePtr` are conservatively excluded from both `withRegion` results and `Ref` contents. This restriction follows newtype wrappers and the fields of unboxed ADTs.
+
+In ordinary mode, converting a pointer to an `Int` erases its provenance. A saved number cannot extend an allocation's lifetime. The caller must keep addresses from `Foreign.Marshal.Alloc` within the owning region and ensure that any foreign code respects each buffer's bounds, alignment and lifetime.
+
+The [production profile](../qa/README.md) uses `--safe` to exclude raw pointer modules, user-defined primitives and foreign imports. Only exports whose C arguments and return value lower to `i64` and whose result is outside `IO` are eligible. The compiler also checks reachable effects. Explicit resource budgets require separate entry-point analysis.
 
 ### Modules, Foreign Function Interface (FFI), & Standard Library (31/31 Haskell 2010 Modules)
 
@@ -138,12 +143,11 @@ All `newtype` declarations are **uniformly nominal** during typechecking and ins
 
 ## 2. Explicitly Rejected Features & Strict / No-GC Boundary
 
-FastHs implements **100% of Strict Haskell 2010**. Only lazy/GC-only constructs or features violating static no-allocation and region-safety invariants are rejected during lexing, parsing, desugaring, specialization, or MIR checking (at both `-O0` and `-O2`):
+These diagnostics apply at every optimization level. A `~pat` pattern is accepted for source compatibility and matched strictly.
 
 | Unsupported Feature | Error Message (substring) | Test |
 |---|---|---|
 | Infinite list ranges (`[1..]`, `[1,2..]`) | `infinite list ranges are not supported` | Parser |
-| Irrefutable lazy patterns (`~pat`) | `irrefutable patterns` / parser | Parser |
 | Deriving `Enum` for constructors with fields | `deriving Enum requires constructors with no fields` | `tests/err/derive_enum.hs` |
 | Deriving `Ix` for multi-constructor types with fields | `deriving Ix requires an enumeration or a single constructor` | `tests/err/derive_ix.hs` |
 | Ambiguous `Num` under `default ()` | `ambiguous class constraint: FastPrelude.Num` | `tests/err/default_ambiguous.hs` |
@@ -156,9 +160,11 @@ FastHs implements **100% of Strict Haskell 2010**. Only lazy/GC-only constructs 
 | Function values escaping into ADTs or tuples | `escapes into data` | `tests/err/escape_data.hs`, `escape_tuple.hs` |
 | Unbounded recursive closure/type growth | `unbounded specialization` | `tests/err/escape_grow.hs` |
 | Allocation outside any region | `allocation outside of any region` | `tests/err/alloc_outside.hs`, `list_comp_region.hs` |
-| Region-backed values escaping `withRegion` | `escapes region` | `tests/err/region_escape.hs` |
-| Storing region-backed values inside `Ref` | `Ref contents must be region-free` | `tests/err/ref_boxed.hs` |
-| Function stack frame exceeding `--max-frame` | `exceeds the stack frame limit` | `tests/err/frame.hs` |
+| Region-backed values escaping `withRegion` | `escapes region` | `tests/err/region_escape.hs`, `tests/err/region_ptr.hs` |
+| Storing region-backed values inside `Ref` | `Ref contents must be region-free` | `tests/err/ref_boxed.hs`, `tests/err/ref_ptr.hs` |
+| Inconsistent foreign declarations | `conflicting foreign signatures` | `tests/err/ffi_conflicting_import.hs` |
+| Export signature differs from definition | `foreign export type mismatch` | `tests/err/ffi_export_mismatch.hs` |
+| MIR frame estimate exceeding `--max-frame` | `exceeds the stack frame limit` | `tests/err/frame.hs` |
 
 ## 3. `FastPrelude` & Standard Library Modules
 

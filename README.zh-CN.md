@@ -8,7 +8,7 @@
 
 **FastHs** 是一门**严格求值、无通用堆分配（no-`malloc`）、无追踪 GC（no-GC）**的 Haskell 方言及其**完全自举（self-hosted）**原生编译器。它将源代码经由带类型与存储信息的中间表示（MIR）编译为 LLVM IR，并通过 `clang` 生成原生可执行文件。
 
-FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型、可静态特化的高阶函数与捕获局部变量的 lambda。所有闭包都在编译期消除，动态对象由显式 LIFO 区域（`withRegion`）管理，在 `-O0` 下也会执行完整的静态安全检查（MirCheck R1–R11）。
+FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型、可静态特化的高阶函数与捕获局部变量的 lambda。所有闭包都在编译期消除，动态对象由显式 LIFO 区域（`withRegion`）管理。即使在 `-O0` 下也会执行 MirCheck R1–R11。[生产验证指南](qa/README.md)介绍了 `--safe` 的额外限制和独立的资源上界检查。
 
 用 `class` 与 `instance` 声明单参数与多参数类型类，支持函数依赖（`| a -> b`）、类型等式约束（`a ~ b`）、高阶类型（HKT）与 Kind 推导/检查、灵活上下文与灵活实例、Rank-2 CPS `newtype`、内置 CPP 预处理（`-D`）、以及完整的 `Semigroup`/`Monoid`/`Functor`/`Applicative`/`Alternative`/`Monad`/`MonadFail`/`MonadPlus`/`Foldable`/`Traversable` 层次。现已可直接编译真实上游 Hackage 库 `dlist-1.0`、`filepath-1.4.2.2`、`transformers-0.6.1.1` 与 `parsec-3.1.18.0`。[类型类与高阶类型](docs/LANGUAGE.zh-CN.md#类型类高阶类型与-monad)
 
@@ -172,15 +172,17 @@ Windows PowerShell（无需手动设置 `FASTHS_DIR`）
 
 - 在原生 Windows x64（i7-13700，LLVM clang 23.1.7 `-O2`）上，四项核心基准全部达到或超越 C（`fib 41` 0.95x、`loop 500M` 0.91x、`adt 500k` 1.00x、`lists 200k` **0.31x** 即比 C 快 3.26x），单文件编译降至 **201–239 ms**（比优化前快约 **4x**），生成 PE 可执行文件仅 **12.8–13.8 KB**；在 4000 万元素多阶段 `let` 列表管道上实现 **0 堆分配**、纯计算 **19.04x 提速**。[完整双平台对比与历史测量](docs/BENCHMARKS.zh-CN.md) · [列表存储与追加](docs/LANGUAGE.zh-CN.md#列表存储与追加)
 
-## 项目状态与无分配保证
+## 验证与内存分配
 
-- FastHs **编译自身的所有模块**（`src/Main.hs` 和 `src/Fhs/*.hs`），stage2 与 stage3 在 Linux/macOS/Windows 上输出的 LLVM IR 逐字节完全一致。stage0 的历史快照保留在 Git 标签 `stage0-microhs`。
+- FastHs 能编译自身的所有模块。运行 `make bootstrap-check` 或 `.\bootstrap\build.ps1 -Check`，可将第二、三阶段的 LLVM IR 与仓库中的自举种子逐字节比较。每个目标平台都需要独立运行。
 - 所有 FastHs 动态对象均由定容区域池管理。测试分别检查 ELF、Mach-O 和 PE 的外部符号，并校验整数程序已剔除浮点运行时函数。[运行时设计](docs/DESIGN.zh-CN.md)
-- **正确性保障与测试套件**（Linux x86-64 上实测 245 项检查，`make test` / `.\bootstrap\build.ps1 -Test`）涵盖：`MirCheck` 16/16 负例自检（完整覆盖规则 R1–R11）、`-O0` 与 `-O2` 差分位级等价测试（含 IEEE-754 非结合性与严格求值除零异常保留）、LLVM IR 优化回归守卫（验证零分配融合与直接 `sdiv`/`srem`/`fastcc`）、确定性随机属性测试（`props_verify.hs`）、与 Python `zlib`/`gzip` 的双向动态 Huffman 互通校验、Windows ConPTY / POSIX PTY 交互式终端测试、编译期诊断、运行时陷阱与无分配符号审计。
+- 运行 `make test` 或 `.\bootstrap\build.ps1 -Test` 进行回归测试。MirCheck 自检要求 20 个负例都触发预期诊断，并接受一个有效的导出函数。测试还会检查不同优化级别下的输出和异常顺序、LLVM 优化、C 和 Python 互操作、交互式工具及二进制文件的导入符号。
+- 区域分配也计入入口函数的分配预算。[应用验证器](qa/profile/README.md)可针对指定入口检查零动态分配、原生栈占用和活动区域容量。
 
 ## 已知限制
 
-- 无限列表区间与 `foreign`/`default` 声明会在编译期报错（与严格求值、有限区域语义保持一致）；为兼容上游库源码，`~p` 模式按严格模式解析。
+- 普通编译模式支持 `foreign import ccall` 和 `foreign export ccall`。将地址显式转换为 `Int` 后，编译器无法追踪指针来源。使用原始指针前请阅读[区域和 FFI 限制](docs/LANGUAGE.zh-CN.md)。
+- 无限列表区间会在编译期报错。`~p` 模式按严格模式解析。
 - 局部 `let`/`where` 绑定保持单态（不支持局部多态，需提升到顶层）；递归局部绑定仅限函数。
 - 传入 `-Wall` 可开启编译期模式完备性与冗余分支警告。
 - 深层嵌套模式匹配的回退调用会消耗原生栈。Linux 的构建与测试会提高栈限制，macOS 和 Windows 链接的可执行文件预留 256 MiB 主线程栈。

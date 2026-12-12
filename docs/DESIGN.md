@@ -46,7 +46,7 @@ Stage responsibilities:
    - Performs linear single-use `CLet` list-pipeline fusion (inside active regions while strictly preserving evaluation and trap order) across `map`, `filter`, `filterMap`, `mapFilter`, `reverse`, `concatMap`, `sum`, `product`, `length`, `foldl`, `foldr`, and integer ranges, and lowers primitive `Int`/`Char`/`Str` class methods directly;
    - Enforces closure-escape rejection, region allocation contexts, region-free return/Ref checks, and specialization bounds (5000 per head, 1,000,000 total, shape/type depth 30).
 7. **Storage-Annotated MIR (`Fhs.Mir`)**: explicitly annotates 4 storage classes (`SReg`, `SSlot`, `SParamVal`, `SParamRef`) and lowers self-tail-recursive functions with scalar or small unboxed value-ADT (`<= 64` bytes) parameters to `SLoop`/`SContinue`.
-8. **MIR Safety Verifier (`Fhs.MirCheck`)**: unconditionally enforces rules R1–R11 at both `-O0` and `-O2`, failing compilation on any violation (verified by built-in `--selftest-mircheck` **16/16** negative suite covering all rules R1–R11, backed by `-O0`/`-O2` bit-exact differential equivalence tests, strict trap-preservation tests, LLVM IR optimization regression guards, and deterministic property checks).
+8. **MIR safety verification** runs in `Fhs.MirCheck` at `-O0`, `-O1` and `-O2`. The `--selftest-mircheck` command checks 16 negative cases for R1–R11, four negative export ABI cases and one valid wrapper.
 9. **Streaming LLVM IR Emitter (`Fhs.LLVM`)**: streams instructions function-by-function directly to the output file descriptor (`hPutStrLn`) without concatenating the whole module in memory; emits `fastcc` + `nounwind` on parameterized internal functions, `inlinehint` on tiny non-recursive leaf functions, by-value register return for unboxed ADTs `<= 16` bytes, inline `<= 8`-byte literal & pointer-equality fast paths for `strEq`, and deterministic counters + `StrMap`/insertion-order lists guaranteeing byte-identical bootstrap fixpoints across all platforms.
 
 ## 2. MIR Safety Rules (R1–R11)
@@ -62,8 +62,14 @@ Stage responsibilities:
 | **R7** | `RPrim`, `RCall`, `RCon`, `RField`, and `RTag` argument types, arities, tags, and return types must match. |
 | **R8** | Region allocations (`RAlloc`, allocating primitives, calls to `inRegion` functions) are allowed only inside an active region. |
 | **R9** | `SRegion` result type must be region-free; `SReturn`/`SContinue` are forbidden inside `SRegion`; all inner locals go out of scope upon exiting `SRegion`, leaving only the destination variable live. |
-| **R10** | `Ref` creation, read, and write element types must be region-free, preventing dangling references. |
+| **R10** | `Ref` creation, read and write require region-free element types. |
 | **R11** | [Parallel tasks](CONCURRENCY.md) borrow inputs read-only. Check worker signatures, region-free results, capture size, nested `Ref`s and the effects of all reachable functions. |
+
+Before machine lowering, `Fhs.Spec` checks for pointer types in region results and `Ref` contents, including fields in value ADTs and newtype wrappers. The MIR representation alone loses this distinction because `Ptr` and `Int` both lower to `MInt`. Explicit conversion of an address to `Int` loses provenance in ordinary mode.
+
+The verifier checks each export against its specialized function, including the extra world argument for IO. It rejects duplicate exports, reserved runtime symbols and conflicting direct call signatures. The source declaration and the external implementation still need to agree on the C ABI, ownership and lifetime.
+
+With `--safe`, the loader restricts user primitive definitions and foreign imports. MirCheck walks calls from main and every export and rejects unapproved primitives and parallel scopes. A successful check alone establishes no native stack or region capacity bound. See the [verification guide](../qa/README.md) for the separate entry-point analysis and its trusted components.
 
 ## 3. Regions, ABI & Zero-Heap Runtime
 
