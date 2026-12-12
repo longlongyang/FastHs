@@ -1,7 +1,7 @@
 # Native x64 Windows build with LLVM clang, the MSVC libraries and the Windows SDK.
 # Zero MSYS2 required: auto-discovers LLVM clang and Visual Studio / Windows SDK.
 [CmdletBinding()]
-param([switch]$Check, [switch]$Test)
+param([switch]$Check, [switch]$Test, [switch]$EnvironmentOnly)
 
 $ErrorActionPreference = 'Stop'
 $previousFastHsDir = $env:FASTHS_DIR
@@ -75,6 +75,10 @@ function Get-Sha256Hex([string]$Path) {
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
     Import-VcVarsIfNeeded
+    if ($EnvironmentOnly) {
+        if (-not ($env:INCLUDE -and $env:LIB)) { throw "MSVC and Windows SDK not found" }
+        return
+    }
     $clang = Find-Clang
     $env:CLANG = $clang
     $pool = if ($env:POOL) { $env:POOL } else { '4294967296' }
