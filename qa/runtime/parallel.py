@@ -15,6 +15,8 @@ FHS = ROOT / "bin/fhs"
 PASS = "dynamically_tested"
 FLAGS = {"address": "-fsanitize=address,undefined", "thread": "-fsanitize=thread"}
 OUTPUTS = {"runtime": b"parallel runtime OK\n", "program": b"parallel SIMD OK\n"}
+CONTROL_RUNS = 8
+CONTROLS = {"thread-race": [], "thread-ordered": ["ordered"]}
 CASES = [f"{tool}-{case}" for tool in FLAGS for case in OUTPUTS]
 
 
@@ -48,10 +50,12 @@ def environment(folder):
 
 def check_control(code, log):
     finding = b"WARNING: ThreadSanitizer: data race"
+    records = re.findall(rb"^[ \t]*(Write|Previous write) of size 4 at (0x[0-9a-f]+) by "
+                         rb"(main thread|thread T1):[ \t]*$", log, re.M)
     require(code == 86 and log.count(finding) == log.count(b"WARNING:") == 1
             and log.count(b"SUMMARY: ThreadSanitizer: data race") == 1
-            and b"Write of size 4" in log and b"Previous write of size 4" in log
-            and b"by main thread" in log and b"by thread T1" in log
+            and len(records) == 2 and records[0][0] == b"Write" and records[1][0] == b"Previous write"
+            and records[0][1] == records[1][1] and {r[2] for r in records} == {b"main thread", b"thread T1"}
             and b"ERROR:" not in log and b"FATAL:" not in log,
             f"missing or unexpected race diagnostic, exit {code}: {log[:1200]!r}")
 
@@ -104,16 +108,28 @@ def run(folder, report):
 
     report.update(compiler_sha256=digest(FHS.read_bytes()),
                   options={k: v for k, v in env.items() if k.endswith("SAN_OPTIONS")})
-    row = report["controls"]["thread-race"]
     control = folder / "race"
+    source = ROOT / "qa/runtime/race.c"
+    source_hash = digest(source.read_bytes())
     build = launch([cc, *flags("thread"), "qa/runtime/race.c", "-o", control])
     require(build.returncode == 0 and not build.stderr, f"TSan control build: {build.stderr[:1200]!r}")
-    probe = launch([control])
-    row.update(artifact_sha256=digest(control.read_bytes()), log_sha256=digest(probe.stderr),
-               flags=flags("thread"), exit=probe.returncode)
-    require(not probe.stdout, "unexpected race control output")
-    check_control(probe.returncode, probe.stderr)
-    row.update(status=PASS, diagnostic=probe.stderr.decode())
+    image_hash = digest(control.read_bytes())
+    for name, arguments in CONTROLS.items():
+        row = report["controls"][name]
+        row.update(artifact_sha256=image_hash, source_sha256=source_hash,
+                   flags=flags("thread"), arguments=arguments, runs=[])
+        for _ in range(CONTROL_RUNS):
+            probe = launch([control, *arguments], timeout=15)
+            row["runs"].append(dict(exit=probe.returncode, log_sha256=digest(probe.stderr),
+                                    stdout_sha256=digest(probe.stdout), diagnostic=probe.stderr.decode()))
+            require(not probe.stdout, "unexpected TSan control output")
+            if name == "thread-race":
+                check_control(probe.returncode, probe.stderr)
+            else:
+                require(probe.returncode == 0 and not probe.stderr, "ordered TSan control failed")
+        require(digest(control.read_bytes()) == image_hash and digest(source.read_bytes()) == source_hash,
+                "TSan control changed")
+        row["status"] = PASS
 
     script = launch(["sh", "tests/sanitize_parallel.sh"], timeout=420)
     print((script.stdout + script.stderr).decode(errors="replace"), end="")
@@ -155,7 +171,7 @@ def main():
     path = parser.parse_args().report
     path.parent.mkdir(parents=True, exist_ok=True)
     report = {"kind": "parallel-sanitizers", "status": "pending",
-              "controls": {"thread-race": {"status": "pending"}},
+              "controls": {name: {"status": "pending"} for name in CONTROLS},
               "cases": {name: {"status": "pending"} for name in CASES}}
     path.write_text(json.dumps(report))
     try:
@@ -163,8 +179,10 @@ def main():
             run(Path(folder), report)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         report.update(status="pending" if isinstance(error, FileNotFoundError) else "failed", detail=str(error))
-        if report["controls"]["thread-race"]["status"] != PASS:
-            report["controls"]["thread-race"]["status"] = report["status"]
+        for control in report["controls"].values():
+            if control["status"] != PASS:
+                control["status"] = report["status"]
+                break
         print(error, file=sys.stderr)
     statuses = [row["status"] for row in report["cases"].values()]
     report.update(passed=statuses.count(PASS), failed=statuses.count("failed"))

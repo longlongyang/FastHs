@@ -21,10 +21,14 @@ The parallel gate runs `tests/sanitize_parallel.sh` in a fresh directory.
 It checks exact compiler arguments and outputs, rejects unexpected diagnostics
 even with a zero exit code, and inspects the linked scheduler and SIMD range
 functions for instrumented reads and writes. The four clean executions are
-counted separately from the isolated pthread race in `race.c`. That positive
-control must produce one TSan data-race report and exit 86. Its expected
-diagnostic is recorded separately in the JSON report. No failing run is
-retried. The launcher sets its own sanitizer options, preserving only an
+counted separately from two controls in the same `race.c` executable.
+The worker writes first, then signals readiness. Relaxed atomics avoid
+simultaneous accesses to TSan metadata while deliberately leaving the two
+data writes unordered in the C memory model. Release/acquire orders the same
+writes in the second mode. The first mode requires exactly one report of the
+two four-byte writes at the same address and exit 86. The second requires
+empty output and exit 0. All eight trials in each mode must match, including
+the recorded diagnostic and image hashes. No failing run is retried. The launcher sets its own sanitizer options, preserving only an
 explicit `ASAN_OPTIONS=detect_leaks=0` and recording the effective values.
 
 The runtime tests require an exact exit status, diagnostic and allocation
