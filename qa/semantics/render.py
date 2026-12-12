@@ -156,3 +156,24 @@ withRegion :: Int -> IO a -> IO a
 withRegion _ io = io
 """
     return glue + text[len(prefix):]
+
+
+def render_batch(cases):
+    """Share the GHC adapter and declarations, preserving every generated RHS."""
+    header = "module Main where\n" + GHC + DECLARATIONS + "main = "
+    if not cases or len({i for i, _ in cases}) != len(cases):
+        raise ValueError("expected distinct GHC case indices")
+    declarations = ["module Main where", "import qualified System.Environment as E",
+                    "import qualified System.Exit as X", GHC + DECLARATIONS,
+                    "main = do", "  args <- E.getArgs", "  case args of"]
+    bodies = []
+    for index, case in cases:
+        if type(index) is not int or index < 0 or case.family == "strict-trap":
+            raise ValueError("invalid GHC batch member")
+        source = render(case, ghc=True)
+        if not source.startswith(header):
+            raise ValueError("unexpected GHC entry declaration")
+        declarations.append(f'    ["{index}"] -> run{index}')
+        bodies.append(f"run{index} :: IO ()\nrun{index} = " + source[len(header):])
+    declarations.append("    _ -> X.exitWith (X.ExitFailure 73)")
+    return "\n".join(declarations + bodies)

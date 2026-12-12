@@ -17,7 +17,7 @@ import time
 
 from generate import negative, program, smaller, Source, syntax
 from model import Action, Expr, interpret, Observation, Program
-from render import ghc_compat, render
+from render import ghc_compat, render, render_batch
 
 ROOT = Path(__file__).resolve().parents[2]
 EXE = ".exe" if os.name == "nt" else ""
@@ -171,6 +171,8 @@ class Campaign:
         self.opt = tool("OPT", ["opt"] + [f"opt-{n}" for n in range(24, 17, -1)])
         self.counters, self.features = Counter(), Counter()
         self.digest = hashlib.sha256()
+        self.ghc_digest = hashlib.sha256()
+        self.batch_size = args.ghc_batch_size
         self.shapes = {"valid": set(), "negative": set()}
         self.start = time.monotonic()
         self.ranges = {name: range(args.shard_index, getattr(args, name), args.shards)
@@ -180,7 +182,9 @@ class Campaign:
                        "requested": {k: len(v) for k, v in self.ranges.items()},
                        "totals": {k: getattr(args, k) for k in GENERATORS},
                        "ghc": {"status": "Pending", "tested": 0, "incompatible": 0,
-                               "required": args.require_ghc},
+                               "mode": "batch-native" if self.batch_size else "individual",
+                               "batch_size": self.batch_size, "batches": 0,
+                               "required": args.require_ghc or bool(self.batch_size)},
                        "failures": [], "mismatches": 0, "crashes": 0, "hangs": 0,
                        "llvm_failures": 0, "valid": 0, "negative": 0, "parser": 0}
 
@@ -188,6 +192,8 @@ class Campaign:
         self.report.update(coverage=dict(self.features), checks=dict(self.counters),
                            distinct_shapes={k: len(v) for k, v in self.shapes.items()},
                            digest=self.digest.hexdigest(), seconds=round(time.monotonic() - self.start, 3))
+        if self.report["ghc"]["tested"]:
+            self.report["ghc"]["observations_sha256"] = self.ghc_digest.hexdigest()
         dump(self.args.out, self.report)
 
     def call(self, stage, cmd, data=""):
@@ -202,7 +208,7 @@ class Campaign:
         self.report["compiler_sha256"] = hashlib.sha256(self.fhs.read_bytes()).hexdigest()
         if not self.ranges["valid"]:
             return
-        if self.args.require_ghc and not self.ghc:
+        if self.report["ghc"]["required"] and not self.ghc:
             raise FileNotFoundError("GHC required but unavailable (set GHC)")
         if not self.opt:
             raise FileNotFoundError("missing LLVM opt (set OPT)")
@@ -222,7 +228,45 @@ class Campaign:
                 raise Failure("tool_error", "ghc-version", asdict(version))
             self.report["ghc"]["version"] = version.stdout.strip()
 
-    def check(self, kind, case):
+    def compile_batch(self, members, trial=False):
+        prefix = "Reduced" if trial else "Oracle"
+        hs = self.work / (prefix + ".hs")
+        app = self.work / (prefix + EXE)
+        app.unlink(missing_ok=True)
+        hs.write_text(render_batch(members), encoding="utf-8")
+        result = self.call("ghc-build", [self.ghc, "-ignore-dot-ghci", "-v0", "-j1", "-O0",
+                                          "-fforce-recomp", hs, "-o", app])
+        if result != Observation(0, "", "") or not app.is_file():
+            raise Failure("tool_error", "ghc-build", asdict(result))
+        # An unknown selector must never accidentally execute a real test.
+        control = self.call("ghc-selector", [app, "-1"])
+        if control != Observation(73, "", ""):
+            raise Failure("tool_error", "ghc-selector", asdict(control))
+        if not trial:
+            self.report["ghc"]["batches"] += 1
+        return app
+
+    def cases(self, kind, indices):
+        if kind != "valid" or not self.batch_size:
+            for index in indices:
+                yield index, GENERATORS[kind](self.args.seed, index), None
+            return
+        for start in range(0, len(indices), self.batch_size):
+            group = [(i, program(self.args.seed, i)) for i in indices[start:start + self.batch_size]]
+            compatible = [(i, c) for i, c in group if c.family != "strict-trap"]
+            app = None
+            if compatible:
+                try:
+                    app = self.compile_batch(compatible)
+                except (Failure, OSError):
+                    folder = self.args.out.parent / (self.args.out.stem + ".failures") / f"batch-{group[0][0]}"
+                    dump(folder / "inputs.json", {i: c.stdin for i, c in compatible})
+                    (folder / "Oracle.hs").write_text(render_batch(compatible), encoding="utf-8")
+                    raise
+            for index, case in group:
+                yield index, case, app
+
+    def check(self, kind, case, ghc_cmd=None):
         src = self.work / "Main.hs"
         src.write_text(source(case), encoding="utf-8")
         if kind in ("negative", "parser"):
@@ -262,10 +306,17 @@ class Campaign:
             self.counters["ghc_upstream_lines"] += len(shared_observations(actual).stdout.splitlines())
             self.report["ghc"]["excluded_upstream"] = "Lines 28–31: nonfinite and signed-zero Rational"
         if kind == "valid" and case.family != "strict-trap" and self.ghc:
-            hs = self.work / "Compatible.hs"
-            hs.write_text(render(case, ghc=True), encoding="utf-8")
-            cmd = [self.ghc, "-ignore-dot-ghci", "-v0", hs, "-e", "main"]
-            compare(expected, self.call("ghc", cmd, data), "ghc")
+            if self.batch_size:
+                if ghc_cmd is None:
+                    # During reduction the AST changes on each trial.
+                    ghc_cmd = [self.compile_batch([(0, case)], trial=True), "0"]
+            else:
+                hs = self.work / "Compatible.hs"
+                hs.write_text(render(case, ghc=True), encoding="utf-8")
+                ghc_cmd = [self.ghc, "-ignore-dot-ghci", "-v0", hs, "-e", "main"]
+            actual = self.call("ghc", ghc_cmd, data)
+            compare(expected, actual, "ghc")
+            return actual
 
     def preserve(self, kind, index, case, failure):
         folder = self.args.out.parent / (self.args.out.stem + ".failures") / f"{kind}-{index}"
@@ -288,14 +339,22 @@ class Campaign:
                     (folder / (name + ".ghc.hs")).write_text(render(value, ghc=True), encoding="utf-8")
 
         store_case("original", case)
+        if (self.batch_size and kind == "valid" and case.family != "strict-trap"
+                and (self.work / "Oracle.hs").exists()):
+            shutil.copyfile(self.work / "Oracle.hs", folder / "Oracle.hs")
         if kind != "upstream":
             budget = 2 if failure.kind == "hangs" else 40
             reduced = minimize(case, failure.signature, lambda x: self.check(kind, x), budget)
             store_case("reduced", reduced)
 
-    def run_case(self, kind, index, case):
+    def run_case(self, kind, index, case, batch_app=None):
         try:
-            self.check(kind, case)
+            if self.batch_size and kind == "valid" and case.family != "strict-trap":
+                if not batch_app:
+                    raise Failure("tool_error", "ghc-build", "missing batch executable")
+                actual = self.check(kind, case, [batch_app, str(index)])
+            else:
+                actual = self.check(kind, case)
         except Failure as error:
             self.preserve(kind, index, case, error)
             raise
@@ -318,6 +377,10 @@ class Campaign:
             if case.family == "strict-trap":
                 self.report["ghc"]["incompatible"] += 1
             elif self.ghc:
+                if not isinstance(actual, Observation):
+                    raise Failure("tool_error", "ghc", "missing observation")
+                record = [index, case.stdin, actual.code, actual.stdout, actual.stderr]
+                self.ghc_digest.update((json.dumps(record) + "\n").encode())
                 self.report["ghc"]["tested"] += 1
         if kind == "upstream":
             self.counters["upstream_derived"] += 1
@@ -332,8 +395,8 @@ class Campaign:
                 compat = ROOT / "tests/ok/ghc_compat.hs"
                 self.run_case("upstream", 0, Source("ghc_compat", compat.read_text(encoding="utf-8")))
             for kind, indices in self.ranges.items():
-                for offset, index in enumerate(indices, 1):
-                    self.run_case(kind, index, GENERATORS[kind](self.args.seed, index))
+                for offset, (index, case, app) in enumerate(self.cases(kind, indices), 1):
+                    self.run_case(kind, index, case, app)
                     if offset % 256 == 0:
                         self.save()
                 self.save()
@@ -342,14 +405,15 @@ class Campaign:
             ghc = self.report["ghc"]
             if ghc["tested"]:
                 ghc["status"] = OK
-            if ghc["required"] and self.report["valid"]:
-                if not ghc["tested"] or self.report["valid"] != ghc["tested"] + ghc["incompatible"]:
-                    self.report["reason"] = "no complete compatible GHC comparison on this shard"
-                    return 2
+            if ghc["required"] and (not ghc["tested"] or
+                                    self.report["valid"] != ghc["tested"] + ghc["incompatible"]):
+                self.report["reason"] = "no complete compatible GHC comparison on this shard"
+                return 2
             self.report["status"] = OK
             return 0
         except Failure as failure:
             if not self.report["failures"]:
+                self.report[failure.kind] = self.report.get(failure.kind, 0) + 1
                 self.report["failures"].append({"stage": failure.stage, "reason": failure.kind,
                                                 "detail": failure.detail})
             self.report["status"] = "Failed"
@@ -372,7 +436,11 @@ def main():
     parser.add_argument("--timeout", type=int, default=30)
     parser.add_argument("--out", type=Path, default=ROOT / "build/qa/semantics.json")
     parser.add_argument("--require-ghc", action="store_true")
+    parser.add_argument("--ghc-batch-size", type=int, default=0,
+                        help="native GHC cases per build (2..128, 0 keeps individual checks)")
     args = parser.parse_args()
+    if args.ghc_batch_size and not 2 <= args.ghc_batch_size <= 128:
+        parser.error("expected batch size 0 or 2..128")
     totals = [getattr(args, k) for k in GENERATORS]
     if (min(totals) < 0 or args.timeout <= 0 or not 0 <= args.shard_index < args.shards
             or args.shard_index >= max(totals)):

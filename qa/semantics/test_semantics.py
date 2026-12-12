@@ -11,8 +11,8 @@ from unittest.mock import patch
 from generate import FAMILIES, emit, integer, lit, negative, program, syntax, var
 from model import (Action, Expr, MAX, MIN, Observation, Program, Trap, division,
                    evaluate, fp_div, from_bits, interpret, signed, to_bits)
-from render import render
-from run import (Campaign, Failure, check_frontend, compare, minimize, observe,
+from render import render, render_batch
+from run import (EXE, Campaign, Failure, check_frontend, compare, minimize, observe,
                  shared_observations)
 
 
@@ -98,8 +98,72 @@ class GateTests(unittest.TestCase):
         self.work = Path(tmp.name)
         args = argparse.Namespace(valid=1, negative=1, parser=1, seed=419,
                                   shards=1, shard_index=0, timeout=2,
-                                  require_ghc=True, out=self.work / "report.json")
+                                  ghc_batch_size=0, require_ghc=True, out=self.work / "report.json")
         self.runner = Campaign(args, self.work)
+
+    def test_batch_preserves_each_ghc_body(self):
+        cases = [(i, program(419, i)) for i in range(11)]
+        text = render_batch(cases)
+        for i, case in cases:
+            rhs = render(case, ghc=True).split("\nmain = ", 1)[1]
+            self.assertIn(f"run{i} = " + rhs, text)
+            self.assertEqual(text.count(f'["{i}"] -> run{i}\n'), 1)
+        for bad in ([], [cases[0], cases[0]], [(11, program(419, 11))]):
+            with self.assertRaises(ValueError):
+                render_batch(bad)
+
+    def test_batch_requires_fresh_executable_and_selector_control(self):
+        member = [(0, program(419, 0))]
+        app = self.work / ("Oracle" + EXE)
+        app.touch()
+        with patch.object(self.runner, "call", return_value=Observation(0, "", "")):
+            with self.assertRaises(Failure) as caught:
+                self.runner.compile_batch(member)
+        self.assertEqual(caught.exception.stage, "ghc-build")
+        self.assertFalse(app.exists())
+
+        def wrong_selector(stage, cmd):
+            if stage == "ghc-build":
+                app.touch()
+            return Observation(0, "", "")
+
+        with patch.object(self.runner, "call", side_effect=wrong_selector), self.assertRaises(Failure) as caught:
+            self.runner.compile_batch(member)
+        self.assertEqual(caught.exception.stage, "ghc-selector")
+        self.assertEqual(self.runner.report["ghc"]["batches"], 0)
+
+    def test_batch_preserves_shard_indices_and_individual_evidence(self):
+        indices = range(2, 100, 3)
+        args = self.runner.args
+        args.ghc_batch_size, args.require_ghc = 8, False
+        batched = Campaign(args, self.work)
+        self.assertTrue(batched.report["ghc"]["required"])
+        reports = []
+        for runner in (self.runner, batched):
+            runner.ghc = "ghc"
+            with patch.object(runner, "compile_batch", return_value=Path("batch")) as compile_group:
+                for i, case, app in runner.cases("valid", indices):
+                    with patch.object(runner, "check", return_value=interpret(case)) as check:
+                        runner.run_case("valid", i, case, app)
+                        if runner.batch_size and case.family != "strict-trap":
+                            check.assert_called_once_with("valid", case, [Path("batch"), str(i)])
+                if runner.batch_size:
+                    compiled = [i for call in compile_group.call_args_list for i, _ in call.args[0]]
+                    self.assertEqual(compiled, [i for i in indices if program(419, i).family != "strict-trap"])
+            runner.save()
+            reports.append((runner.report["valid"], runner.report["digest"],
+                            runner.report["ghc"]["observations_sha256"], runner.report["ghc"]["tested"]))
+        self.assertEqual(reports[0], reports[1])
+        self.assertEqual(reports[0][0], len(indices))
+
+    def test_batch_build_failure_preserves_reproducer(self):
+        self.runner.batch_size = 4
+        with patch.object(self.runner, "compile_batch", side_effect=Failure("hangs", "ghc-build", "timeout")):
+            with self.assertRaises(Failure):
+                list(self.runner.cases("valid", range(2)))
+        folder = self.work / "report.failures" / "batch-0"
+        self.assertIn("run1 :: IO ()", (folder / "Oracle.hs").read_text())
+        self.assertEqual(json.loads((folder / "inputs.json").read_text())["1"], program(419, 1).stdin)
 
     def test_rejection_is_specific(self):
         for kind, item in (("negative", negative(9, 0)), ("parser", syntax(9, 1))):
@@ -135,6 +199,15 @@ class GateTests(unittest.TestCase):
             self.assertEqual(self.runner.run(), 2)
             call.assert_not_called()
         self.assertEqual(self.runner.report["status"], "Pending")
+
+    def test_batch_cannot_pass_when_no_valid_programs_are_requested(self):
+        args = self.runner.args
+        args.ghc_batch_size, args.valid, args.require_ghc = 32, 0, False
+        runner = Campaign(args, self.work)
+        runner.fhs = Path(sys.executable)
+        with patch.object(runner, "check"):
+            self.assertEqual(runner.run(), 2)
+            self.assertEqual(runner.report["status"], "Pending")
 
     def test_strict_only_shard_cannot_claim_ghc_coverage(self):
         args = self.runner.args
@@ -190,7 +263,7 @@ class GateTests(unittest.TestCase):
 
     def test_changed_compiler_invalidates_evidence(self):
         self.runner.fhs = Path(sys.executable)
-        with patch.object(self.runner, "prepare"), patch.object(self.runner, "check"):
+        with patch.object(self.runner, "prepare"), patch.object(self.runner, "check", return_value=Observation(0, "", "")):
             self.runner.report.update(compiler_sha256="changed")
             self.assertEqual(self.runner.run(), 1)
             self.assertEqual(self.runner.report["failures"][0]["reason"], "compiler_changed")
