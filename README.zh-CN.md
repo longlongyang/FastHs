@@ -12,7 +12,7 @@ FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型�
 
 `data` 和 `newtype` 可以用 `deriving (Eq, Ord, Show, Read, Enum, Bounded)` 自动派生结构化实例。所有 `newtype` 均为统一的标称类型且运行时零开销。[自动派生实例](docs/LANGUAGE.zh-CN.md#自动派生实例)
 
-`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算，提供完整的 `Num`/`Real`/`Integral`/`Fractional`/`RealFrac` 以及零 `libm` 依赖的纯 IEEE-754 `Floating` 数学函数。`lib/` 下不仅提供完整 31/31 Haskell 2010 标准库，还直接**开箱即用内置了日常开发常用库**（共 **123 个模块**，全部零 `malloc`、零 GC、跨 Linux/macOS/Windows 原生运行，可在 `fhsi` 中 Tab 自动补全）：
+`Float` 和 `Double` 分别支持 IEEE 754 单精度和双精度运算，提供完整的 `Num`/`Real`/`Integral`/`Fractional`/`RealFrac` 以及零 `libm` 依赖的纯 IEEE-754 `Floating` 数学函数。`lib/` 下不仅提供完整 31/31 Haskell 2010 标准库，还直接**开箱即用内置了日常开发常用库**（核心库共 **123 个模块**，全部零 `malloc`、零 GC、跨 Linux/macOS/Windows 原生运行，可在 `fhsi` 中 Tab 自动补全）：
 
 - **容器、算法与 Monad Transformers**：`Data.Map`、`Data.Set`、`Data.IntMap`、`Data.Sequence`、`Data.DList`、`Data.Heap`（左偏优先队列与堆排序）、`Data.Graph`（BFS/DFS/拓扑排序/Kosaraju SCC/Dijkstra）、`Data.Trie`（前缀树与最长前缀匹配）、`System.FilePath`、`Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
 - **解析、文本与格式化**：`Text.Parsec`（零分配 Rank-2 CPS 组合子）、`Text.Regex`、`Text.Pretty`（Wadler-Leijen 排版组合子）、`Data.CSV`、`Data.TOML`（TOML v1.0 解析与序列化）
@@ -27,6 +27,27 @@ FastHs 支持类型推导、代数数据类型（ADT）、模式匹配、泛型�
 在 x86-64 上，默认 `-O2` 会为并行循环按 CPU 能力选择指令集。可使用 `-march=native` 或固定 x86-64 目标编译。对 `Int` 求和时，`sum (parMap w f xs)` 可以直接归约，省去映射结果数组。
 
 在支持的平台上，运行时默认分散绑定辅助线程，通道等待使用 UMWAIT，窃取任务时尝试 TSX RTM。运行 `FASTHS_HW=off ./app` 可切回系统调度、软件等待、CAS 和基础版 SIMD。也可以分别设置 `FASTHS_AFFINITY=off`、`FASTHS_WAIT=off` 或 `FASTHS_STEAL=off`，仅关闭其中一项。各平台限制见[运行时选项](docs/CONCURRENCY.zh-CN.md)。
+
+## GPU 并行与原生语言模型
+
+Linux 和 WSL2 可选用 [KUDA](docs/KUDA.zh-CN.md)。`make kuda-examples` 构建静态库和两个示例。编译器会为使用 `withKUDA` 的程序自动链接库。默认使用首张可见且计算能力达到 7.0 的 NVIDIA 显卡，缺少兼容驱动或设备时使用 CPU。原有 `Control.Concurrent` 仍在 CPU 上执行。
+
+| 模块 | 入门 |
+|---|---|
+| `Control.KUDA` | [张量、设备选择、CPU/GPU 实测](docs/KUDA.zh-CN.md) |
+| `AI.LLM` | [用 FastHs 从零训练一个字符级 Transformer](docs/LLM_FROM_SCRATCH.zh-CN.md) |
+| `AI.Qwen` | [在 6 GB 显卡上对 Qwen3.5-2B 做 LoRA 后训练](docs/QWEN_LORA.zh-CN.md) |
+
+```sh
+make kuda-examples
+build/tiny
+make test-kuda
+# 有兼容显卡时
+make test-kuda-gpu
+python3 bench/kuda.py
+```
+
+三个扩展模块共用外部 KUDA 驱动层。它管理原生句柄、CPU 模拟缓冲区和显存，会使用 C 分配器与 libm。核心运行时的零堆分配保证只覆盖 FastHs 管理的对象。Qwen 示例需要另外下载权重且要求 CUDA。
 
 ## 快速开始
 

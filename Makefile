@@ -77,3 +77,5 @@ update-seed: bin/fhs
 
 clean:
 	rm -rf bin build bench/build rt/fastrt.o rt/parallel.o
+
+include rt/kuda/kuda.mk

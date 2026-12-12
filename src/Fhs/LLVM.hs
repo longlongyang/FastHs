@@ -256,7 +256,7 @@ splitFfiSep sep s =
         else go (i + 1) start acc
   in if n == 0 then [] else go 0 0 []
 
-collectFfiDecls :: [MFun] -> [FExport] -> ([Str], [Str])
+collectFfiDecls :: [MFun] -> [FExport] -> ([Str], [Str], StrMap ())
 collectFfiDecls funs exports =
   let expSet = foldl (\m (FExport cname _ _ _ _) -> smInsert cname () m) smEmpty exports
       addStmts (fSeen, fAcc, gSeen, gAcc) [] = (fSeen, fAcc, gSeen, gAcc)
@@ -286,7 +286,7 @@ collectFfiDecls funs exports =
       (fSeenAll, fRev, _, gSymsRev) = foldl (\st fn -> addStmts st (mfBody fn)) (smEmpty, [], smEmpty, []) funs
       gDecls = map (\sym -> strConcat ["@", sym, " = external global i8"])
                    (filter (\sym -> not (smMember sym fSeenAll) && not (smMember sym expSet)) (reverse gSymsRev))
-  in (reverse fRev, gDecls)
+  in (reverse fRev, gDecls, fSeenAll)
 
 emitForeignExport :: Int -> StrMap () -> FExport -> IO ()
 emitForeignExport fd fastCc (FExport cname hsFn retD argDs isIO) = do
@@ -332,16 +332,18 @@ emitForeignExport fd fastCc (FExport cname hsFn retD argDs isIO) = do
   else emitLn fd (strConcat ["ret ", llRet, " %hr"])
   hPutStrLn fd "}"
 
-emitLLVMToFile :: Int -> Str -> Str -> MProg -> IO ()
+-- Return the reachable foreign calls for platform and optional library linking.
+emitLLVMToFile :: Int -> Str -> Str -> MProg -> IO (StrMap ())
 emitLLVMToFile width rtDir path prog = do
   fd <- openOut path
-  emitLLVMToFd width rtDir fd prog
+  calls <- emitLLVMToFd width rtDir fd prog
   hClose fd
+  return calls
 
-emitLLVMToFd :: Int -> Str -> Int -> MProg -> IO ()
+emitLLVMToFd :: Int -> Str -> Int -> MProg -> IO (StrMap ())
 emitLLVMToFd width rtDir fd (MProg layouts funs mainFn exports) = do
   emitHeader fd
-  let (ffiFunDecls, ffiGlobDecls) = collectFfiDecls funs exports
+  let (ffiFunDecls, ffiGlobDecls, calls) = collectFfiDecls funs exports
   mapM_ (hPutStrLn fd) ffiFunDecls
   mapM_ (hPutStrLn fd) ffiGlobDecls
   if any (\ly -> case listElement ly of { Just _ -> True; Nothing -> False }) layouts
@@ -352,6 +354,9 @@ emitLLVMToFd width rtDir fd (MProg layouts funs mainFn exports) = do
   let fastCc = foldl (\m fn -> if not (null (mfParams fn)) then smInsert (mfName fn) () m else m) smEmpty funs
       st0 = EmitState layouts MUnit 0 0 smEmpty [] smEmpty [] smEmpty [] smEmpty [] False Nothing smEmpty smEmpty "entry" fastCc
   let sites = parallelSites funs
+      -- KUDA's CPU matrix kernel also uses the scoped worker pool.
+      needsPool = not (null sites) || smMember "fast_kuda_begin" calls
+  when needsPool $ hPutStrLn fd "declare void @fast_rt_parallel_shutdown()"
   when (not (null sites)) $ do
     mapM_ (hPutStrLn fd)
       [ "declare void @fast_rt_parallel(i64, i64, ptr, ptr, ptr, i64)"
@@ -362,7 +367,6 @@ emitLLVMToFd width rtDir fd (MProg layouts funs mainFn exports) = do
       , "declare i64 @llvm.vector.reduce.add.v2i64(<2 x i64>)"
       , "declare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)"
       , "declare i64 @llvm.vector.reduce.add.v8i64(<8 x i64>)"
-      , "declare void @fast_rt_parallel_shutdown()"
       , "declare i64 @fast_rt_channel_send(i64)"
       , "declare i64 @fast_rt_channel_receive()"
       , "declare i64 @fast_rt_channel_received()"
@@ -381,10 +385,11 @@ emitLLVMToFd width rtDir fd (MProg layouts funs mainFn exports) = do
   hPutStrLn fd "entry:"
   hPutStrLn fd "  call void @fast_rt_init(i32 %argc, ptr %argv)"
   hPutStrLn fd (strConcat ["  %_main_res = call ", callCcStr fastCc mainFn, "i8 @", mainFn, "(i8 0)"])
-  when (not (null sites)) $ emitLn fd "call void @fast_rt_parallel_shutdown()"
+  when needsPool $ emitLn fd "call void @fast_rt_parallel_shutdown()"
   hPutStrLn fd "  call void @fast_rt_flush()"
   hPutStrLn fd "  ret i32 0"
   hPutStrLn fd "}"
+  return calls
 
 -- The caller owns one packed result allocation. A separate entry block
 -- bounds the lifetime of the capture record even inside a tail loop. The

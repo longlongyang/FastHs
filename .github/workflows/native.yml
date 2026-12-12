@@ -27,6 +27,11 @@ jobs:
         run: |
           sh tests/sanitize_parallel.sh
           python3 tests/check_series.py
+      - name: Test KUDA CPU fallback and language model training
+        if: runner.os == 'Linux'
+        run: |
+          ulimit -S -s 8192
+          make test-kuda
       - name: Measure standard native workloads against C
         shell: bash
         env:

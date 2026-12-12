@@ -202,6 +202,23 @@ void fhs_ensure_msvc_env(void) {
 void fhs_ensure_msvc_env(void) {}
 #endif
 
+#ifdef __linux__
+#include <sys/resource.h>
+
+/* The recursive lexer can exhaust the usual 8 MiB Linux stack when a
+   standalone fhs invocation loads the FFI and tensor modules. Match the
+   compiler stack on macOS and Windows, respecting the caller's hard limit.
+   This helper is absent from the generated application. */
+__attribute__((constructor)) static void fhs_compiler_stack(void) {
+    struct rlimit lim;
+    const rlim_t wanted = 256u * 1024u * 1024u;
+    if (getrlimit(RLIMIT_STACK, &lim) == 0 && lim.rlim_cur < wanted) {
+        lim.rlim_cur = lim.rlim_max < wanted ? lim.rlim_max : wanted;
+        (void)setrlimit(RLIMIT_STACK, &lim);
+    }
+}
+#endif
+
 /* Distinguish Intel and Apple Silicon without embedding the build host in
    the bootstrap seed. This helper is linked only into the compiler. */
 #include <stdint.h>

@@ -12,7 +12,7 @@ Use `class` and `instance` for single- and multi-parameter type classes, functio
 
 `data` and `newtype` can derive structural instances with `deriving (Eq, Ord, Show, Read, Enum, Bounded)`. All `newtype` declarations are uniformly nominal with zero runtime representation overhead. [Deriving instances](docs/LANGUAGE.md#deriving-instances)
 
-`Float` and `Double` support IEEE 754 single and double precision with `Num`, `Real`, `Fractional`, `RealFrac`, and pure IEEE-754 `Floating` (zero `libm` dependency). Beyond the full 31/31 Haskell 2010 standard library, `lib/` ships **batteries-included built-in libraries** (**123 modules total**, zero `malloc`, zero GC, native across Linux, macOS, and Windows, auto-completed in `fhsi`):
+`Float` and `Double` support IEEE 754 single and double precision with `Num`, `Real`, `Fractional`, `RealFrac`, and pure IEEE-754 `Floating` (zero `libm` dependency). Beyond the full 31/31 Haskell 2010 standard library, `lib/` ships **batteries-included built-in libraries** (**123 core modules**, zero `malloc`, zero GC, native across Linux, macOS, and Windows, auto-completed in `fhsi`):
 
 - **Containers, Algorithms & Monad Transformers**: `Data.Map`, `Data.Set`, `Data.IntMap`, `Data.Sequence`, `Data.DList`, `Data.Heap` (leftist Min/Max priority queues & `heapSort`), `Data.Graph` (BFS/DFS/topSort/Kosaraju SCC/Dijkstra), `Data.Trie` (prefix tree & longest-prefix match), `System.FilePath`, `Control.Monad.Trans.{Class,Reader,State,Writer,Except,Maybe}`
 - **Parsing, Text & Pretty-Printing**: `Text.Parsec` (zero-allocation Rank-2 CPS), `Text.Regex`, `Text.Pretty` (Wadler-Leijen combinators), `Data.CSV`, `Data.TOML` (TOML v1.0 parser & serializer)
@@ -27,6 +27,27 @@ Use `class` and `instance` for single- and multi-parameter type classes, functio
 On x86-64, the default `-O2` build selects parallel kernels at runtime. Use `-march=native` or an explicit x86-64 target for a fixed deployment. An `Int` sum over `parMap` can reduce directly without allocating the mapped list.
 
 The runtime automatically spreads helper threads across allowed CPUs, waits with UMWAIT and tries TSX RTM for work stealing where supported. Run `FASTHS_HW=off ./app` to use OS scheduling, software waits, CAS and baseline SIMD. Set `FASTHS_AFFINITY=off`, `FASTHS_WAIT=off` or `FASTHS_STEAL=off` to disable just one of the three new defaults. See [runtime options](docs/CONCURRENCY.md) for platform limits.
+
+## GPU parallelism and native language models
+
+On Linux and WSL2, run `make kuda-examples` to build the optional [KUDA library](rt/kuda/README.md) and two native examples. Programs using `withKUDA` link it automatically. The default selects CUDA on the first visible NVIDIA GPU with compute capability 7.0 or higher, with CPU fallback when the driver or a compatible device is absent. Existing `Control.Concurrent` operations stay on the CPU.
+
+| Module | Guide in Chinese |
+|---|---|
+| `Control.KUDA` | [Tensors, device selection and measurements](docs/KUDA.zh-CN.md) |
+| `AI.LLM` | [Train a character Transformer from scratch](docs/LLM_FROM_SCRATCH.zh-CN.md) |
+| `AI.Qwen` | [Post-train Qwen3.5-2B with LoRA on a 6 GB GPU](docs/QWEN_LORA.zh-CN.md) |
+
+```sh
+make kuda-examples
+build/tiny
+make test-kuda
+# With a compatible GPU
+make test-kuda-gpu
+python3 bench/kuda.py
+```
+
+These three additional modules use the external KUDA driver layer, which manages native handles, CPU simulation buffers and device memory and uses the C allocator and libm. The core allocation guarantee applies to FastHs-managed objects. The Qwen example requires a separate weight download and CUDA.
 
 ## Quick Start
 

@@ -145,25 +145,10 @@ hostCppDefs host =
   else if host == 1 then [("darwin_HOST_OS", "1"), ("__APPLE__", "1")]
   else [("linux_HOST_OS", "1"), ("__linux__", "1")]
 
-mprogHasFfiSym :: Str -> MProg -> Bool
-mprogHasFfiSym target (MProg _ funs _ _) =
-  let prefix = strConcat ["ffi.call:", target, ":"]
-      inStmts [] = False
-      inStmts (s:ss) = inStmt s || inStmts ss
-      inStmt s =
-        case s of
-          SSet _ (RPrim p _) -> strStartsWith prefix p
-          SIf _ t e          -> inStmts t || inStmts e
-          SSwitch _ as d     -> any (\(_, bs) -> inStmts bs) as || inStmts d
-          SLoop bs           -> inStmts bs
-          SRegion _ _ bs     -> inStmts bs
-          _                  -> False
-  in any (\fn -> inStmts (mfBody fn)) funs
-
-winAutoLibs :: MProg -> [Str]
-winAutoLibs mprog =
-  let needWs2 = mprogHasFfiSym "WSAStartup" mprog || mprogHasFfiSym "closesocket" mprog
-      needBcr = mprogHasFfiSym "BCryptGenRandom" mprog
+winAutoLibs :: StrMap () -> [Str]
+winAutoLibs calls =
+  let needWs2 = smMember "WSAStartup" calls || smMember "closesocket" calls
+      needBcr = smMember "BCryptGenRandom" calls
   in (if needWs2 then ["-lws2_32"] else []) ++ (if needBcr then ["-lbcrypt"] else [])
 
 foreign import ccall "fhs_target_x64" fhsTargetX64 :: Int -> Int
@@ -196,7 +181,7 @@ linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
               else 1
   when (not x64 && any (strStartsWith "-march=x86-64") extras) $
     die "x86-64 target requires an x86-64 host"
-  emitLLVMToFile width rtDir llPath mprog
+  calls <- emitLLVMToFile width rtDir llPath mprog
   if not onlyLL then do
     cc <- getEnv "CLANG"
     let rtSrc = pathJoin rtDir "fastrt.c"
@@ -206,15 +191,24 @@ linkAndEmit host windows fastHsDir rtDir lvl onlyLL mPool extras out mprog = do
     useObj <- case mPool of
                 Nothing -> fileExists rtObj
                 _       -> return False
-    let threaded = not (null (parallelSites (mpFuns mprog)))
+    let kuda = smMember "fast_kuda_begin" calls
+        archive = pathJoin fastHsDir "build/libkuda.a"
+        custom = elemStr "-lkuda" extras || any (strEndsWith "libkuda.a") extras
+        threaded = not (null (parallelSites (mpFuns mprog)))
         parObj = pathJoin rtDir "parallel.o"
+    when (kuda && not custom) $ do
+      when (host /= 0) $ die "Control.KUDA currently requires Linux or WSL2"
+      built <- fileExists archive
+      when (not built) $ die "Control.KUDA requires the optional library. Run make kuda in the FastHs directory."
     useParObj <- if threaded then fileExists parObj else return False
     let rtPath = if useObj then rtObj else rtSrc
         poolArgs =
           case mPool of
             Just sz -> [strConcat ["-DFAST_POOL_SIZE=", showInt sz, "ULL"]]
             Nothing -> []
-        autoLibs = if windows then winAutoLibs mprog else []
+        autoLibs = if windows then winAutoLibs calls
+                   else if kuda then (if custom then [] else [archive]) ++ ["-ldl", "-lm", "-pthread"]
+                   else []
         parallelArgs = if threaded then [if useParObj then parObj else pathJoin rtDir "parallel.c"] ++
                                          (if windows then [] else ["-pthread"])
                        else []
