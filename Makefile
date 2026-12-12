@@ -79,3 +79,23 @@ clean:
 	rm -rf bin build bench/build rt/fastrt.o rt/parallel.o
 
 include rt/kuda/kuda.mk
+
+# Each invocation uses a fresh evidence directory. A partial job cannot certify a release.
+QA_OUT ?= build/qa-$(shell date -u +%Y%m%dT%H%M%SZ)
+QA_PARTS ?= build/parts
+QA_SEED ?= 419
+.PHONY: qa-pr qa-nightly qa-native qa-release qa-release-linux qa-soak qa-shard qa-accept
+qa-pr qa-nightly qa-native qa-soak:
+	python3 qa/gate.py $(patsubst qa-%,%,$@) --seed $(QA_SEED) --out "$(QA_OUT)"
+
+qa-release-linux:
+	python3 qa/gate.py release --out "$(QA_PARTS)/release"
+
+qa-release: qa-release-linux
+	python3 qa/accept.py --parts "$(QA_PARTS)" --out "$(QA_OUT)/acceptance.json"
+
+qa-shard:
+	python3 qa/gate.py shard --index "$(SHARD)" --out "$(QA_OUT)"
+
+qa-accept:
+	python3 qa/accept.py --parts "$(QA_PARTS)" --out "$(QA_OUT)/acceptance.json"

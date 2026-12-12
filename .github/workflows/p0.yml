@@ -1,0 +1,139 @@
+name: FastHs P0 verification
+on:
+  pull_request:
+  schedule:
+    - cron: '19 1 * * *'
+  workflow_dispatch:
+    inputs:
+      level:
+        description: Release requires an isolated acceptance runner with precomputed soak evidence
+        type: choice
+        options: [pr, nightly, release]
+        default: pr
+        required: true
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    if: inputs.level != 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Provision native tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 llvm-19 libclang-rt-19-dev ghc time python3-venv
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/qa"
+          "$RUNNER_TEMP/qa/bin/pip" install z3-solver==4.13.3.0
+          echo "$RUNNER_TEMP/qa/bin" >> "$GITHUB_PATH"
+      - name: Execute the selected profile
+        env:
+          LEVEL: ${{ inputs.level || (github.event_name == 'schedule' && 'nightly' || 'pr') }}
+        run: |
+          seed=419
+          if [ "$LEVEL" = nightly ]; then seed=$(date -u +%Y%m%d); fi
+          python3 qa/gate.py "$LEVEL" --seed "$seed" --out build/proof
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: compiler-validation-${{ github.sha }}-${{ github.run_attempt }}
+          path: build/proof
+          if-no-files-found: error
+
+  platforms:
+    if: inputs.level == 'release' || github.event_name == 'schedule' || inputs.level == 'nightly'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Native bootstrap, regressions and C ABI
+        if: runner.os != 'Windows'
+        run: python3 qa/gate.py native --out build/proof
+      - name: Native bootstrap, regressions and C ABI on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:CLANG = "$env:ProgramFiles\LLVM\bin\clang.exe"
+          python qa/gate.py native --out build/proof
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-${{ matrix.os }}
+          path: build/proof
+          if-no-files-found: error
+
+  plan:
+    if: github.event_name == 'workflow_dispatch' && inputs.level == 'release'
+    runs-on: ubuntu-24.04
+    outputs:
+      indices: ${{ steps.indices.outputs.indices }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: indices
+        run: |
+          test "$GITHUB_REF" = refs/heads/main
+          python3 -c 'import json, qa.evidence as e; print("indices=" + json.dumps(list(range(e.SHARDS))))' >> "$GITHUB_OUTPUT"
+
+  corpus:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        index: ${{ fromJSON(needs.plan.outputs.indices) }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Provision pinned major toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 llvm-19 ghc
+          echo /usr/lib/llvm-19/bin >> "$GITHUB_PATH"
+      - run: python3 qa/gate.py shard --index ${{ matrix.index }} --out build/proof
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shard-${{ matrix.index }}
+          path: build/proof
+          if-no-files-found: error
+
+  acceptance:
+    # Only trusted manual runs can use this isolated runner. No release or write credentials.
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.level == 'release' && github.ref == 'refs/heads/main'
+    needs: [platforms, corpus]
+    runs-on: [self-hosted, linux, x64, fasths-acceptance]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: build/parts
+      - name: Import the independent, uninterrupted soak on this exact revision
+        run: |
+          if [ -n "$FASTHS_SOAK_ROOT" ] && [ -d "$FASTHS_SOAK_ROOT/$GITHUB_SHA" ]; then
+            cp -r "$FASTHS_SOAK_ROOT/$GITHUB_SHA" build/parts/soak
+          fi
+      - name: Validate the Linux candidate including Alive2
+        run: python3 qa/gate.py release --out build/parts/release
+      - name: Require every acceptance target
+        if: always()
+        run: python3 qa/accept.py --parts build/parts --out build/acceptance.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: acceptance-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            build/acceptance.json
+            build/parts/release
+            build/parts/soak
+          if-no-files-found: error
