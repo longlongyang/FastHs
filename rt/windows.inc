@@ -13,7 +13,7 @@ int wmain(int argc, wchar_t **argv, wchar_t **envp) {
     win_env = envp;
     /* Keep pipes, redirected files and LLVM output byte-exact. */
     for (int fd = 0; fd < 3; fd++) _setmode(fd, _O_BINARY);
-    return fast_main(argc, 0);
+    return run_main(argc, 0);
 }
 
 static size_t to_wide(const char *p, int64_t len) {

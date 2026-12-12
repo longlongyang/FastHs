@@ -187,7 +187,12 @@ define internal %fast.list @fh_list_alloc(i64 %n, i64 %stride) alwaysinline noun
 ret_empty:
   ret %fast.list zeroinitializer
 chk_fast:
-  %small = icmp ule i64 %n, 1048576
+  ; Check both factors before computing the allocation. Oversized strides
+  ; must reach list_storage's division guard before any multiplication.
+  %small_n = icmp ule i64 %n, 1048576
+  %stride_m1 = sub i64 %stride, 1
+  %small_stride = icmp ult i64 %stride_m1, 1048576
+  %small = and i1 %small_n, %small_stride
   br i1 %small, label %fast, label %slow
 fast:
   %elems = mul i64 %n, %stride
