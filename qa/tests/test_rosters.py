@@ -156,10 +156,14 @@ class Rosters(unittest.TestCase):
 
     def test_parallel_instrumentation_and_race_witness(self):
         from runtime import parallel as probe
-        message = ("WARNING: ThreadSanitizer: data race\nWrite of size 4 by main thread\n"
-                   "Previous write of size 4 by thread T1\nSUMMARY: ThreadSanitizer: data race\n")
-        control = dict(status=e.DYNAMIC, flags=probe.flags("thread"), exit=86, artifact_sha256=OTHER,
-                       diagnostic=message, log_sha256=probe.digest(message.encode()))
+        message = ("WARNING: ThreadSanitizer: data race\nWrite of size 4 at 0x1010 by main thread:\n"
+                   "Previous write of size 4 at 0x1010 by thread T1:\nSUMMARY: ThreadSanitizer: data race\n")
+        def control(args, code, log):
+            return dict(status=e.DYNAMIC, flags=probe.flags("thread"), artifact_sha256=OTHER,
+                        arguments=args, source_sha256=e.sha(e.ROOT / "qa/runtime/race.c"),
+                        runs=[dict(exit=code, diagnostic=log, log_sha256=probe.digest(log.encode()),
+                                   stdout_sha256=probe.digest(b"")) for _ in range(probe.CONTROL_RUNS)])
+        controls = {"thread-race": control([], 86, message), "thread-ordered": control(["ordered"], 0, "")}
         cases = {}
         for name in probe.CASES:
             tool, case = name.split("-")
@@ -169,7 +173,7 @@ class Rosters(unittest.TestCase):
         options = dict(TSAN_OPTIONS="halt_on_error=1:exitcode=86", ASAN_OPTIONS="halt_on_error=1",
                        UBSAN_OPTIONS="halt_on_error=1")
         data = dict(kind="parallel-sanitizers", compiler_sha256=HASH, input_ir_sha256=OTHER,
-                    cases=cases, controls={"thread-race": control}, options=options,
+                    cases=cases, controls=controls, options=options,
                     status=e.DYNAMIC, passed=4, failed=0)
         e.parallel(data, HASH)
         for delta in [dict(instrumented=["scheduler"]), dict(exit=86), dict(log_sha256=HASH),
@@ -179,5 +183,16 @@ class Rosters(unittest.TestCase):
             with self.assertRaises(ValueError):
                 e.parallel(altered, HASH)
         for delta in [dict(diagnostic=""), dict(exit=0), dict(log_sha256=HASH)]:
+            bad = copy.deepcopy(data)
+            bad["controls"]["thread-race"]["runs"][-1].update(delta)
             with self.assertRaises(ValueError):
-                e.parallel(dict(data, controls={"thread-race": dict(control, **delta)}), HASH)
+                e.parallel(bad, HASH)
+        with self.assertRaises(ValueError):
+            e.parallel(dict(data, controls={"thread-race": controls["thread-race"]}), HASH)
+        for delta in (dict(artifact_sha256=HASH), dict(source_sha256=HASH), dict(arguments=[]),
+                      dict(runs=controls["thread-ordered"]["runs"][:-1]),
+                      dict(runs=controls["thread-race"]["runs"])):
+            bad = copy.deepcopy(data)
+            bad["controls"]["thread-ordered"].update(delta)
+            with self.assertRaises(ValueError):
+                e.parallel(bad, HASH)

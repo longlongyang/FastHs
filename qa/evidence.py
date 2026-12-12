@@ -344,12 +344,24 @@ def parallel(data, compiler):
     require(opts["TSAN_OPTIONS"] in {"halt_on_error=1:exitcode=86", "halt_on_error=1:exitcode=86:symbolize=0"}
             and opts["ASAN_OPTIONS"] in {"halt_on_error=1", "halt_on_error=1:detect_leaks=0"}
             and opts["UBSAN_OPTIONS"] == "halt_on_error=1", "unexpected sanitizer options")
-    control = data["controls"]["thread-race"]
-    log = control["diagnostic"].encode()
-    require(control["status"] == DYNAMIC and control["flags"] == probe.flags("thread")
-            and digest(control["artifact_sha256"]) and control["log_sha256"] == probe.digest(log),
-            "unbound parallel control")
-    probe.check_control(control["exit"], log)
+    controls = data["controls"]
+    require(set(controls) == set(probe.CONTROLS), "missing TSan control")
+    for name, arguments in probe.CONTROLS.items():
+        control = controls[name]
+        require(control["status"] == DYNAMIC and control["flags"] == probe.flags("thread")
+                and control["arguments"] == arguments and len(control["runs"]) == probe.CONTROL_RUNS
+                and control["source_sha256"] == sha(ROOT / "qa/runtime/race.c")
+                and digest(control["artifact_sha256"])
+                and control["artifact_sha256"] == controls["thread-race"]["artifact_sha256"],
+                "unbound parallel control")
+        for trial in control["runs"]:
+            log = trial["diagnostic"].encode()
+            require(trial["stdout_sha256"] == probe.digest(b"") and trial["log_sha256"] == probe.digest(log),
+                    "inconsistent TSan output")
+            if name == "thread-race":
+                probe.check_control(trial["exit"], log)
+            else:
+                require(trial["exit"] == 0 and not log, "unclean ordered control")
     for name, row in data["cases"].items():
         tool, case = name.split("-")
         scopes = ["scheduler"] if case == "runtime" else ["range", "scheduler"]

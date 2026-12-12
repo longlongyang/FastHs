@@ -17,12 +17,14 @@ class ParallelGate(unittest.TestCase):
 
     def test_control_requires_a_specific_real_diagnostic(self):
         race = (b"WARNING: ThreadSanitizer: data race\n"
-                b"Write of size 4 by main thread\nPrevious write of size 4 by thread T1\n"
+                b"Write of size 4 at 0x1010 by main thread:\nPrevious write of size 4 at 0x1010 by thread T1:\n"
                 b"SUMMARY: ThreadSanitizer: data race\n")
         parallel.check_control(86, race)
         for code, log in [(0, race), (86, b""), (86, race * 2), (86, race + b"ERROR: extra"),
                           (86, b"FATAL: ThreadSanitizer: unexpected memory mapping"),
-                          (86, race.replace(b"thread T1", b"main thread"))]:
+                          (86, race.replace(b"thread T1", b"main thread")),
+                          (86, race.replace(b"T1:", b"T10:")),
+                          (86, race.replace(b"0x1010", b"0x2020", 1)), (0, b"")]:
             with self.subTest(code=code), self.assertRaises(ValueError):
                 parallel.check_control(code, log)
 
