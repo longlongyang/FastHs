@@ -6,7 +6,7 @@ Run from the repository root on Linux with Clang and its sanitizer runtimes.
 make bin/fhs
 python3 qa/runtime/check.py --sanitizer address --operations 100000000 --seed 12345 --report build/asan.json
 python3 qa/runtime/check.py --sanitizer memory --operations 100000000 --seed 67890 --report build/msan.json
-sh tests/sanitize_parallel.sh
+python3 qa/runtime/parallel.py --report build/parallel.json
 ~~~
 
 The first run instruments C with ASan and UBSan. The second uses MSan,
@@ -16,6 +16,16 @@ LLVM address or memory sanitizer attributes. UBSan does not add source-level
 checks to pre-existing LLVM IR. The separate parallel script exercises the
 scheduler and generated SIMD under TSan and ASan. LeakSanitizer can require a
 less restricted host. If it is disabled, record that separately.
+
+The parallel gate runs `tests/sanitize_parallel.sh` in a fresh directory.
+It checks exact compiler arguments and outputs, rejects unexpected diagnostics
+even with a zero exit code, and inspects the linked scheduler and SIMD range
+functions for instrumented reads and writes. The four clean executions are
+counted separately from the isolated pthread race in `race.c`. That positive
+control must produce one TSan data-race report and exit 86. Its expected
+diagnostic is recorded separately in the JSON report. No failing run is
+retried. The launcher sets its own sanitizer options, preserving only an
+explicit `ASAN_OPTIONS=detect_leaks=0` and recording the effective values.
 
 The runtime tests require an exact exit status, diagnostic and allocation
 telemetry for controlled panics. Positive controls must produce the specified
