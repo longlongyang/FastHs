@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 from pathlib import Path
+import subprocess
 import sys
 
 import evidence as e
@@ -49,6 +50,7 @@ def collect(parts, commit):
     totals, coverage = Counter(), Counter()
     evidence = {}
     problems = []
+    pending = {}
     for path in sorted(parts.rglob("compiler-validation.json")):
         directory = path.parent
         try:
@@ -87,6 +89,8 @@ def collect(parts, commit):
             e.require(key not in jobs, "duplicate evidence " + key)
             jobs[key] = report
             evidence[key] = e.sha(directory / "manifest.json")
+        except e.PendingJob as exc:
+            pending[str(directory)] = str(exc)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as exc:
             problems.append(f"{directory}: {exc}")
 
@@ -105,26 +109,51 @@ def collect(parts, commit):
     if not missing and (totals != e.COUNTS or native != e.TARGETS or len(images) != 1
                         or len(shards) != e.SHARDS or set(jobs) != expected):
         problems.append("incomplete coverage")
-    status = "failed" if problems else "pending" if missing else e.DYNAMIC
+    status = "failed" if problems else "pending" if missing or pending else e.DYNAMIC
     return {"kind": "release-acceptance", "source_commit": commit, "status": status, "errors": problems,
-            "missing": missing, "manifest_sha256": evidence, "totals": dict(totals),
+            "missing": missing, "pending": pending, "manifest_sha256": evidence, "totals": dict(totals),
             "hosts": sorted(native), "coverage": dict(coverage), "release_certified": status == e.DYNAMIC,
             "scope": "engineering acceptance only, Linux x86-64 resource profile, synthetic event workload",
             "execution_time": "unknown"}
 
 
+def execute(parts, out, run_linux=False):
+    # Invalidate old evidence before starting the producer or inspecting inputs.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    result = {"kind": "release-acceptance", "status": "pending", "release_certified": False}
+    e.write(out, result)
+    try:
+        commit = gate.revision()
+        result["source_commit"] = commit
+        e.require(not gate.dirty(), "acceptance requires a clean checkout")
+        if run_linux:
+            path = parts / "release"
+            e.require(not path.exists(), "existing Linux job, use fresh parts or qa-accept")
+            rc = subprocess.run([sys.executable, gate.ROOT / "qa/gate.py", "release", "--out", path]).returncode
+            e.require(rc in (0, 2), f"Linux verification exited {rc}")
+            report = e.read(path / "compiler-validation.json")
+            e.require(report["level"] == "release" and
+                      report["status"] == ("pending" if rc == 2 else e.DYNAMIC),
+                      "inconsistent Linux job exit status")
+        result = collect(parts, commit)
+        e.require(gate.revision() == commit and not gate.dirty(), "source changed during collection")
+        if run_linux and rc:
+            e.require(not result["release_certified"], "unverified Linux job")
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        result.update(status="failed", release_certified=False, errors=[str(exc)])
+    e.write(out, result)
+    print(result["status"], len(result.get("missing", [])), "missing job artifacts",
+          result.get("pending", {}), result.get("errors", []))
+    return {e.DYNAMIC: 0, "failed": 1, "pending": 2}[result["status"]]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--parts", required=True, type=Path)
-    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--run-linux", action="store_true", help="invalidate result then run a fresh release job")
     args = p.parse_args()
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    e.write(args.out, {"status": "pending", "release_certified": False})
-    e.require(not gate.dirty(), "acceptance requires a clean checkout")
-    result = collect(args.parts, gate.revision())
-    e.write(args.out, result)
-    print(result["status"], len(result["missing"]), "missing job artifacts", result["errors"])
-    return {e.DYNAMIC: 0, "failed": 1, "pending": 2}[result["status"]]
+    return execute(args.parts, args.out, args.run_linux)
 
 
 if __name__ == "__main__":
