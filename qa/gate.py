@@ -40,6 +40,19 @@ def result_counts(log):
     e.require(passed >= 245 and not failed and "PASS MirCheck self-test" in log
               and len(re.findall("^PASS ", log, re.M)) == passed and not re.search("^FAIL", log, re.M),
               "inconsistent regression totals")
+    root = ROOT / "tests"
+    labels = [row.replace("\\", "/") for row in log.splitlines() if row.startswith("PASS ")]
+    expected = []
+    for group in ("ok", "rt"):
+        for source in (root / group).iterdir():
+            if source.suffix in (".hs", ".lhs"):
+                expected.extend(f"PASS {group}/{source.name} (-O{level})" for level in (0, 2))
+    for source in (root / "err").glob("*.hs"):
+        expected.append("PASS err/" + source.name)
+        if source.stem.startswith("parallel_"):
+            expected.append("PASS err/" + source.name + " (-O0)")
+    for label in expected:
+        e.require(labels.count(label) == 1, "missing or duplicate regression: " + label)
     return {"passed": passed, "failed": failed}
 
 
@@ -132,7 +145,7 @@ class Job:
         expanded = lvl in ("nightly", "release")
         if lvl not in ("shard", "soak"):
             self.step("regression", [PY, "-u", "tests/run.py"], result_counts)
-            self.json_step("abi", ["qa/abi/check.py"], lambda data: self.check_abi(data, compiler))
+            self.json_step("abi", ["qa/abi/check.py"], lambda data: e.abi(data, compiler))
         if lvl == "native":
             return
         if lvl in ("pr", "nightly", "release"):
@@ -149,7 +162,7 @@ class Job:
                 if tool == "memory" and not expanded:
                     continue
                 self.json_step(tool, ["qa/runtime/check.py", "--sanitizer", tool, "--operations", str(n),
-                                      "--seed", str(seed)], lambda data: e.runtime(data, tool, n))
+                                      "--seed", str(seed)], lambda data: e.runtime(data, tool, n, compiler))
             if expanded:
                 self.step("kuda-cpu", ["make", "test-kuda"])
                 self.step("benchmark", [PY, "bench/run.py"],
@@ -177,11 +190,6 @@ class Job:
         e.require(len(matches) == 1 and int(matches[0]) > 0 and log.rstrip().endswith("\nOK")
                   and " ... skipped " not in log, "empty, incomplete or skipped checks")
         return {"passed": int(matches[0]), "failed": 0}
-
-    @staticmethod
-    def check_abi(data, compiler):
-        e.require(data["status"] == e.DYNAMIC and data["passed"] >= 78 and data["failed"] == 0 and
-                  data["compiler_sha256"] == compiler, "incomplete ABI checks")
 
     def check_stream(self, compiler):
         for entry in e.ENTRIES:

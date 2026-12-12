@@ -23,7 +23,7 @@ def check_stream(directory, report, seconds):
         app = e.read(directory / (entry + ".json"))
         e.application(app, entry, compiler, directory / entry)
         e.require(app["llvm_ir_sha256"] == replay["llvm_ir_sha256"]
-                  and app["source_commit"] == report["source_commit"] and app["source_dirty"] is False,
+                  and all(app[k] == report[k] for k in ("target", "llvm_version", "compiler_version", "source_commit")) and app["source_dirty"] is False,
                   "different stream or revision")
         images.add(app["artifact_sha256"])
     e.require(len(images) == 1, "inconsistent native image")
@@ -44,7 +44,7 @@ def check_release(directory, report):
 def collect(parts, commit):
     jobs = {}
     native = set()
-    shards = set()
+    shards, digests, tools = set(), set(), set()
     images = set()
     totals, coverage = Counter(), Counter()
     evidence = {}
@@ -76,6 +76,9 @@ def collect(parts, commit):
                 e.require(type(i) is int and 0 <= i < e.SHARDS and i not in shards, "duplicate or invalid shard")
                 e.semantics(data, report["artifact_sha256"], e.COUNTS, e.SHARDS, i, e.SEED)
                 key += "-" + str(i)
+                e.require(data["digest"] not in digests, "duplicate input corpus")
+                digests.add(data["digest"])
+                tools.add((data["ghc"]["version"], data["llvm"]))
                 shards.add(i)
                 totals.update({k: data[k] for k in e.COUNTS})
                 coverage.update(data["coverage"])
@@ -90,6 +93,8 @@ def collect(parts, commit):
     expected = ({"release", "soak"} | {"shard-" + str(i) for i in range(e.SHARDS)}
                 | {"native-" + h for h in e.TARGETS - {"Linux-x86_64"}})
     missing = sorted(expected - set(jobs))
+    if len(tools) > 1:
+        problems.append("inconsistent GHC or LLVM versions")
     if len(images) > 1:
         problems.append("different application images or LLVM across soak and release")
     if len({r["seed_ir_sha256"] for r in jobs.values()}) > 1:
