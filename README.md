@@ -8,7 +8,7 @@
 
 **FastHs** is a **strict, no-general-heap-allocation (no-`malloc`), no-tracing-GC** Haskell dialect and its **fully self-hosted** native compiler. It compiles source code through a typed, storage-annotated intermediate representation (MIR) to LLVM IR and links native executables with `clang`.
 
-FastHs supports type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. All closures are eliminated at compile time, all dynamic objects live in explicit LIFO regions (`withRegion`), and full static safety verification (MirCheck R1–R11) runs unconditionally even at `-O0`.
+FastHs supports type inference, algebraic data types (ADTs), pattern matching, polymorphism, statically specialized higher-order functions, and capturing local lambdas. Closures are eliminated at compile time and dynamic objects live in explicit LIFO regions (`withRegion`). MirCheck R1–R11 runs even at `-O0`. The [production profile](qa/README.md) adds `--safe` restrictions and separate checks for resource bounds.
 
 Use `class` and `instance` for single- and multi-parameter type classes, functional dependencies (`| a -> b`), type equalities (`a ~ b`), higher-kinded type classes (`Semigroup`, `Monoid`, `Functor`, `Applicative`, `Alternative`, `Monad`, `MonadFail`, `MonadPlus`, `Foldable`, `Traversable` with generic `do` notation), flexible contexts/instances, Rank-2 CPS `newtype`s, built-in CPP (`-D`), and kind checking. FastHs compiles unmodified upstream Hackage packages including `dlist-1.0`, `filepath-1.4.2.2`, `transformers-0.6.1.1`, and `parsec-3.1.18.0`. [Type classes & HKT](docs/LANGUAGE.md#type-classes-higher-kinded-types--monads)
 
@@ -172,15 +172,17 @@ Measured on December 11, 2026 on Intel Core i7-13700 after adding linear `let`-b
 
 - On native Windows x64 (i7-13700, LLVM clang 23.1.7 `-O2`), FastHs matches or beats C across all four core benchmarks (`fib 41` 0.95x, `loop 500M` 0.91x, `adt 500k` 1.00x, `lists 200k` **0.31x** = 3.26x faster than C), compiles single files in **201–239 ms** (~4x faster than before), emits **12.8–13.8 KB** PE binaries, and achieves **0 list allocations / 19.04x pure-compute speedup** on a 40M-element multi-stage `let` list pipeline. [Full cross-platform & historical benchmarks](docs/BENCHMARKS.md) · [List storage and append](docs/LANGUAGE.md#list-storage-and-append)
 
-## Status & No-Allocation Guarantee
+## Verification and allocation
 
-- FastHs **compiles all its own modules** (`src/Main.hs` and `src/Fhs/*.hs`). Stage2 and stage3 emit byte-identical LLVM IR across Linux, macOS, and Windows. The stage0 snapshot is preserved under Git tag `stage0-microhs`.
+- FastHs compiles its own modules. Run `make bootstrap-check` or `.\bootstrap\build.ps1 -Check` to compare stage 2 and stage 3 LLVM IR byte for byte against the checked-in seed. Each target platform needs its own run.
 - FastHs allocates dynamic objects from a fixed-capacity region pool. The suite audits external symbols on ELF, Mach-O and PE and checks that integer programs omit floating-point runtime functions. [Runtime design](docs/DESIGN.md)
-- **Correctness & verification suite** (245 checks on Linux x86-64 via `make test` / `.\bootstrap\build.ps1 -Test`): 16/16 `MirCheck` negative self-tests covering all rules R1–R11, `-O0` vs `-O2` bit-exact differential equivalence (including IEEE-754 non-associativity and strict divide-by-zero trap preservation under fusion), LLVM IR optimization regression guards, deterministic property-based verification (`props_verify.hs`), two-way Python `zlib`/`gzip` dynamic-Huffman interop, Windows ConPTY & POSIX PTY interactive tests, compile-time diagnostics, runtime traps, and zero-`malloc` binary audits.
+- Run `make test` or `.\bootstrap\build.ps1 -Test` for regressions. The suite requires all 20 negative MirCheck self-tests to produce their expected diagnostics and a valid export to pass. It also checks output and trap order across optimization levels, LLVM optimization guards, C and Python interop, interactive tools and binary imports.
+- A region allocation still counts toward an entry's allocation budget. Use the [application verifier](qa/profile/README.md) to check a named entry for zero dynamic allocation, native stack usage and live region capacity.
 
 ## Known Limitations
 
-- Infinite list ranges and `foreign`/`default` declarations are explicitly rejected at compile time (matching strict, finite-region semantics); `~p` patterns are accepted as strict patterns for upstream library compatibility.
+- Ordinary compilation supports `foreign import ccall` and `foreign export ccall`. Explicit address conversions to `Int` erase pointer provenance. See [region and FFI restrictions](docs/LANGUAGE.md) before using raw pointers.
+- Infinite list ranges are rejected. FastHs treats `~p` patterns as strict patterns.
 - Local `let`/`where` bindings are monomorphic (polymorphic helpers must be lifted to top level); recursive local bindings must be functions.
 - Pass `-Wall` to enable compile-time pattern exhaustiveness and redundancy warnings.
 - Fall-through calls from deeply nested pattern matches consume native stack. The Linux build and tests raise the stack limit. macOS and Windows executables reserve a 256 MiB main-thread stack.

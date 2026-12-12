@@ -127,7 +127,12 @@ main = withRegion 4096 $ do
   - 任何区域分配（装箱构造子、`strAppend`/`showInt`/`readFile`/`newRef` 等）必须在活动区域内进行；
   - `withRegion` 可以返回**区域无关（region-free）**类型，包括 `Int`、`Float`、`Double`、`Bool`、`()` 和仅含区域无关字段的非装箱 ADT。
   - 区域内定义的局部变量离开区域后立即失效。
-- `Ref a`：区域内分配的可变引用（`newRef` / `readRef` / `writeRef`），元素类型 `a` 必须为区域无关类型（静态规则 R10 强制检查），彻底杜绝悬空指针。
+- `Ref a` 是区域内分配的可变单元。规则 R10 要求 `newRef`、`readRef` 和 `writeRef` 操作的元素类型 `a` 必须与区域无关。
+- 编译器保守地禁止 `withRegion` 返回值和 `Ref` 元素含有 `Ptr`、`FunPtr`、`IntPtr`、`WordPtr` 或 `StablePtr`。检查会穿透 `newtype` 包装和非装箱 ADT 的字段。
+
+普通模式下，将指针转为 `Int` 会丢失来源信息。保存地址的数值无法延长分配的生命周期。调用方须确保 `Foreign.Marshal.Alloc` 返回的地址只在所属区域存活期间使用，并确保外部代码遵守缓冲区的边界、对齐和生命周期约定。
+
+[生产验证指南](../qa/README.md)介绍了 `--safe` 的限制。该选项禁止使用原始指针模块、用户自定义原语和外部函数导入。导出函数的 C 参数和返回值都必须降为 `i64`，且结果不能是 `IO` 类型。编译器还会检查所有可达函数的副作用。验证资源预算需要独立分析指定入口。
 
 ### 模块、外部函数接口（FFI）与标准库（31/31 Haskell 2010 模块）
 
@@ -138,12 +143,11 @@ main = withRegion 4096 $ do
 
 ## 2. 明确拒绝的特性与严格求值 / 零 GC 边界
 
-FastHs 已实现 **100% 的 Strict Haskell 2010**。仅惰性/GC 专属特性或违背静态无分配与区域安全不变量的特性会在词法、语法、核心降级、静态特化或 MIR 验证阶段明确拒绝（无论 `-O0` 还是 `-O2`）：
+以下诊断适用于所有优化级别。为兼容已有源码，FastHs 接受 `~pat` 模式并按严格模式匹配。
 
 | 不支持的特性 | 报错信息（子串） | 对应测试 |
 |---|---|---|
 | 无限列表区间（`[1..]`、`[1,2..]`） | `infinite list ranges are not supported` | 语法解析器 |
-| 惰性不可反驳模式（`~pat`） | `irrefutable patterns` / 语法解析器 | 语法解析器 |
 | 为带字段的构造子派生 `Enum` | `deriving Enum requires constructors with no fields` | `tests/err/derive_enum.hs` |
 | 为含字段的多构造子类型派生 `Ix` | `deriving Ix requires an enumeration or a single constructor` | `tests/err/derive_ix.hs` |
 | `default ()` 下的歧义 `Num` 约束 | `ambiguous class constraint: FastPrelude.Num` | `tests/err/default_ambiguous.hs` |
@@ -156,9 +160,11 @@ FastHs 已实现 **100% 的 Strict Haskell 2010**。仅惰性/GC 专属特性或
 | 函数值逃逸到 ADT 或元组 | `escapes into data` | `tests/err/escape_data.hs`、`escape_tuple.hs` |
 | 递归导致闭包/类型无限增长 | `unbounded specialization` | `tests/err/escape_grow.hs` |
 | 区域外分配（装箱构造子/字符串/列表推导式/Ref） | `allocation outside of any region` | `tests/err/alloc_outside.hs`、`list_comp_region.hs` |
-| 区域指针/装箱值/字符串逃逸出 `withRegion` | `escapes region` | `tests/err/region_escape.hs` |
-| `Ref` 存放含区域引用的值 | `Ref contents must be region-free` | `tests/err/ref_boxed.hs` |
-| 单函数栈帧超过 `--max-frame` 上限 | `exceeds the stack frame limit` | `tests/err/frame.hs` |
+| 区域指针/装箱值/字符串逃逸出 `withRegion` | `escapes region` | `tests/err/region_escape.hs`、`tests/err/region_ptr.hs` |
+| `Ref` 存放含区域引用的值 | `Ref contents must be region-free` | `tests/err/ref_boxed.hs`、`tests/err/ref_ptr.hs` |
+| 同一外部符号的函数声明冲突 | `conflicting foreign signatures` | `tests/err/ffi_conflicting_import.hs` |
+| 导出签名与函数定义不一致 | `foreign export type mismatch` | `tests/err/ffi_export_mismatch.hs` |
+| MIR 单函数栈帧估算值超过 `--max-frame` 上限 | `exceeds the stack frame limit` | `tests/err/frame.hs` |
 
 ## 3. `FastPrelude` 与标准库模块概览
 
