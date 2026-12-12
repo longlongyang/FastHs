@@ -103,7 +103,8 @@ def collect(parts, commit):
         problems.append("different application images or LLVM across soak and release")
     if len({r["seed_ir_sha256"] for r in jobs.values()}) > 1:
         problems.append("non-identical bootstrap IR")
-    if len({(r["artifact_sha256"], r["llvm_version"], r["target"])
+    if len({(r["artifact_sha256"], r["llvm_version"], r["target"],
+             tuple(sorted(r["properties"]["bootstrap"]["runtime_objects"].items())))
             for r in jobs.values() if r["host"] == "Linux-x86_64"}) > 1:
         problems.append("inconsistent validation toolchain")
     if not missing and (totals != e.COUNTS or native != e.TARGETS or len(images) != 1

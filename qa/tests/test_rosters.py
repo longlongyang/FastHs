@@ -19,12 +19,14 @@ class Rosters(unittest.TestCase):
         seed = gzip.decompress((e.ROOT / "bootstrap/fhs.ll.gz").read_bytes())
         digest = hashlib.sha256(seed).hexdigest()
         files = {name: e.sha(e.ROOT / name) for name in e.INPUTS}
-        report = dict(kind="compiler-validation", level="shard", source_commit="fixture", source_dirty=False,
+        report = dict(kind="compiler-validation", level="shard", host="Linux-x86_64", source_commit="fixture", source_dirty=False,
                       status=e.DYNAMIC, artifact_sha256=HASH, compiler_version=seed.split(None, 5)[4].decode(),
                       target="fixture", llvm_version="fixture", input_preconditions=["test"],
                       trusted_components=dict(status="trusted_assumption", files=files),
                       seed_ir_sha256=digest,
-                      properties=dict(bootstrap=dict(status=e.DYNAMIC, exit=0, ir_sha256=digest)))
+                      properties=dict(bootstrap=dict(status=e.DYNAMIC, exit=0, ir_sha256=digest,
+                          runtime_objects={name: HASH for name in e.OBJECTS},
+                          command=["make", "-B", "bootstrap-check", "all"])))
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             (root / "bootstrap.log").write_text("fixture")
@@ -35,6 +37,15 @@ class Rosters(unittest.TestCase):
                 e.verify_folder(root, "fixture")
 
             verify()
+            bootstrap = report["properties"]["bootstrap"]
+            bootstrap["command"].remove("-B")
+            with self.assertRaisesRegex(ValueError, "clean bootstrap"):
+                verify()
+            bootstrap["command"].insert(1, "-B")
+            bootstrap["runtime_objects"].pop("rt/fastrt.o")
+            with self.assertRaisesRegex(ValueError, "missing runtime object"):
+                verify()
+            bootstrap["runtime_objects"]["rt/fastrt.o"] = HASH
             report["properties"]["bootstrap"]["ir_sha256"] = HASH
             with self.assertRaisesRegex(ValueError, "bootstrap"):
                 verify()
