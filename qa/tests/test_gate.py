@@ -47,22 +47,28 @@ class Acceptance(unittest.TestCase):
         data = dict(part, status="Dynamically tested", seed=42, shards=2, shard_index=0,
                     totals=totals, requested=part, compiler_sha256="A", failures=[], mismatches=0,
                     crashes=0, hangs=0, llvm_failures=0, coverage={k + ".one": n for k, n in part.items()},
-                    ghc=dict(status="Dynamically tested", required=True, tested=50, incompatible=0),
-                    checks=dict(llvm_verified=153, llvm_invalid_control=1, O0=51, O1=51, O2=51, ghc_upstream_lines=32))
+                    digest="d"*64, llvm="LLVM test fixture", distinct_shapes=dict(valid=12, negative=10),
+                    ghc=dict(status="Dynamically tested", required=True, tested=50, incompatible=0, version="9.6"),
+                    checks=dict(llvm_verified=153, llvm_invalid_control=1, O0=51, O1=51, O2=51,
+                                ghc_upstream_lines=32, upstream_derived=1))
         e.semantics(data, "A", totals, 2, 0, 42)
         for delta in (dict(valid=51), dict(negative=74), dict(parser=0), dict(seed=43),
                       dict(shard_index=1), dict(status="Pending"), dict(compiler_sha256="B"),
                       dict(ghc=dict(data["ghc"], tested=49)), dict(checks=dict(data["checks"], O2=0)),
-                      dict(llvm_failures=1), dict(crashes=1), dict(hangs=1)):
+                      dict(llvm_failures=1), dict(crashes=1), dict(hangs=1), dict(digest=""),
+                      dict(distinct_shapes=dict(valid=0, negative=10)), dict(llvm="")):
             with self.subTest(delta=delta), self.assertRaises(ValueError):
                 e.semantics(dict(data, **delta), "A", totals, 2, 0, 42)
 
     def test_soak_not_extrapolated(self):
-        data = dict(baseline=False, status=e.DYNAMIC, compiler_sha256="A", events=e.EVENTS,
+        data = dict(kind="stream-replay", baseline=False, status=e.DYNAMIC, compiler_sha256="A", events=e.EVENTS,
+                    required_events=e.EVENTS, samples=(e.EVENTS + 1023)//1024, flags=["-DFAST_RT_TRACK"],
+                    seed=e.SEED, input_sha256=e.sha(e.STREAM), options=["--safe", "-O2", "-S"],
+                    llvm_ir_sha256="a"*64, artifact_sha256="b"*64,
                     elapsed_ns=e.SOAK*10**9, required_seconds=e.SOAK, kinds=[e.EVENTS//4]*4,
                     allocations=0, region_peak_bytes=0, region_depth=0)
         e.replay(data, "A", e.EVENTS, e.SOAK)
-        for field in ("events", "required_seconds", "elapsed_ns", "allocations"):
+        for field in ("events", "required_seconds", "elapsed_ns", "allocations", "samples", "required_events"):
             trial = copy.deepcopy(data)
             trial[field] += 1 if field == "allocations" else -1
             with self.assertRaises(ValueError):
